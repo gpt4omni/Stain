@@ -11,3 +11,12 @@ jobject stain_java_configuration();
 jobject stain_java_surface();
 bool stain_app_ready();
 bool stain_in_game();
+
+// One atomic snapshot. A join can start and finish between two presents.
+struct alignas(8) StainFrameState {
+    enum class Phase : unsigned { Startup, Menu, Joining, Game, Failed, Left };
+    Phase phase{};
+    unsigned attempt{};
+    bool operator==(const StainFrameState&) const = default;
+};
+StainFrameState stain_frame_state();

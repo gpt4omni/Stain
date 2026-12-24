@@ -163,6 +163,40 @@ static void test_vulkan(void* window) {
     lookup<void (*)(VkInstance, const void*)>("vkDestroyInstance")(instance, nullptr);
 }
 
+static void test_cursor(SDL_WindowID id) {
+    auto send = [](SDL_WindowID window, Uint32 type) {
+        SDL_Event e{};
+        e.type = type;
+        e.window.windowID = window;
+        CHECK(SDL_PushEvent(&e) && stain_pump());
+    };
+    send(id, SDL_EVENT_WINDOW_FOCUS_GAINED);
+    send(id, SDL_EVENT_WINDOW_MOUSE_ENTER);
+    CHECK(SDL_CursorVisible()); // loading or startup failure
+    stain_display_client_ready(true);
+    CHECK(!SDL_CursorVisible());
+    send(UINT32_MAX, SDL_EVENT_WINDOW_MOUSE_LEAVE); // IME popup
+    CHECK(!SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_FOCUS_LOST);
+    CHECK(SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_FOCUS_GAINED);
+    CHECK(!SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_MOUSE_LEAVE);
+    CHECK(SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_MOUSE_ENTER);
+    CHECK(!SDL_CursorVisible());
+    stain_display_client_ready(false);
+    CHECK(SDL_CursorVisible());
+    stain_display_client_ready(true);
+    CHECK(!SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_MINIMIZED);
+    CHECK(SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_MOUSE_ENTER);
+    CHECK(SDL_CursorVisible());
+    send(id, SDL_EVENT_WINDOW_FOCUS_GAINED);
+    CHECK(!SDL_CursorVisible());
+}
+
 int main(int argc, char** argv) {
     test_extents();
     test_present_count();
@@ -217,9 +251,11 @@ int main(int argc, char** argv) {
     event.window.windowID = main_id;
     CHECK(SDL_PushEvent(&event));
     CHECK(stain_pump() && resized && width(window) == 321 && height(window) == 123);
+    test_cursor(main_id);
     event.type = SDL_EVENT_QUIT;
     CHECK(SDL_PushEvent(&event));
     CHECK(!stain_pump());
+    CHECK(SDL_CursorVisible());
     stain_display_close();
     CHECK(stain_display_refresh_rate() == 0);
     CHECK(!stain_pump());

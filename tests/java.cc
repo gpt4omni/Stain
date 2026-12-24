@@ -1,5 +1,6 @@
 // Exercise the Java adapter through the JNI method and field tables.
 #include "activity.h"
+#include "connectivity.h"
 #include "ime.h"
 #include "input.h"
 #include "java.h"
@@ -14,6 +15,8 @@
 #include <string>
 
 static unsigned notifications;
+static stain::Link fixture;
+stain::Link stain::default_link() { return fixture; }
 void stain_activity_bootstrap() { notifications |= 1; }
 void stain_activity_flags_loaded() { notifications |= 8; }
 void stain_activity_flags_failed() { notifications |= 2; }
@@ -56,6 +59,91 @@ void check_context(jobject activity, const std::string& files) {
     auto own = env->CallObjectMethod(manager, info, env->NewStringUTF("com.roblox.client"), 0);
     assert(own && number(own, "versionCode") == 42);
     assert(!env->CallObjectMethod(manager, info, env->NewStringUTF("test.another"), 0));
+}
+
+void check_network(jobject activity) {
+    auto context = env->FindClass("android/content/Context");
+    auto field = env->GetStaticFieldID(context, "CONNECTIVITY_SERVICE", "Ljava/lang/String;");
+    auto key = env->GetStaticObjectField(context, field);
+    assert(text(key) == "connectivity");
+    auto service = method(activity, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    auto cm = env->CallObjectMethod(activity, service, key);
+    auto class_service = method(activity, "getSystemService", "(Ljava/lang/Class;)Ljava/lang/Object;");
+    assert(cm && cm == env->CallObjectMethod(activity, class_service,
+                                            env->FindClass("android/net/ConnectivityManager")));
+    auto network = [&] { return call(cm, "getActiveNetwork", "()Landroid/net/Network;"); };
+    auto info = [&] { return call(cm, "getActiveNetworkInfo", "()Landroid/net/NetworkInfo;"); };
+    auto caps = [&](jobject net) {
+        auto id = method(cm, "getNetworkCapabilities",
+                         "(Landroid/net/Network;)Landroid/net/NetworkCapabilities;");
+        return env->CallObjectMethod(cm, id, net);
+    };
+    auto params = stain_object("com/roblox/engine/jni/model/DeviceParams");
+    auto transport = [&] {
+        auto field = env->GetFieldID(env->GetObjectClass(params), "networkType", "Ljava/lang/String;");
+        return text(env->GetObjectField(params, field));
+    };
+    assert(!network() && !info() && !caps(nullptr) && transport().empty());
+
+    // Supply Linux route rows and interface addresses without inspecting the host.
+    sockaddr_in ip{};
+    ip.sin_family = AF_INET;
+    ip.sin_addr.s_addr = htonl(0xc0000201);
+    sockaddr_in6 ip6{};
+    ip6.sin6_family = AF_INET6;
+    ip6.sin6_addr.s6_addr[0] = 0x20;
+    sockaddr_ll ethernet{};
+    ethernet.sll_family = AF_PACKET;
+    ethernet.sll_hatype = ARPHRD_ETHER;
+    char wired[] = "test0", wifi[] = "test1";
+    ifaddrs interfaces[4]{};
+    interfaces[0].ifa_addr = reinterpret_cast<sockaddr*>(&ip);
+    interfaces[1].ifa_addr = reinterpret_cast<sockaddr*>(&ethernet);
+    interfaces[2].ifa_addr = reinterpret_cast<sockaddr*>(&ip);
+    interfaces[3].ifa_addr = reinterpret_cast<sockaddr*>(&ip6);
+    for (int i = 0; i < 4; ++i) {
+        interfaces[i].ifa_name = i < 2 ? wired : wifi;
+        interfaces[i].ifa_flags = IFF_UP | IFF_RUNNING;
+        if (i < 3) interfaces[i].ifa_next = &interfaces[i + 1];
+    }
+    auto select = [&](const char* routes, const char* v6 = "") {
+        std::istringstream ipv4(routes), ipv6(v6);
+        fixture = stain::select_link(interfaces, ipv4, ipv6,
+                                      [](const char* name) { return !std::strcmp(name, "test1"); });
+    };
+    constexpr char routes[] =
+        "test0 00000000 00000000 0001 0 0 100 00000000\n"
+        "test1 00000000 00000000 0003 0 0 10 00000000\n";
+    select(routes);
+    auto first = network();
+    auto legacy = info();
+    auto properties = caps(first);
+    assert(first && legacy && properties && transport() == "wifi");
+    assert(env->CallBooleanMethod(legacy, method(legacy, "isConnected", "()Z")));
+    assert(env->CallIntMethod(legacy, method(legacy, "getType", "()I")) == 1);
+    auto has = method(properties, "hasTransport", "(I)Z");
+    auto capable = method(properties, "hasCapability", "(I)Z");
+    assert(env->CallBooleanMethod(properties, has, 1));
+    assert(!env->CallBooleanMethod(properties, has, 3));
+    assert(!env->CallBooleanMethod(properties, capable, 16)); // No validation probe.
+
+    interfaces[2].ifa_flags = IFF_UP; // Not running. Fall back to the other route.
+    select(routes);
+    assert(network() && network() != first && !caps(first));
+    assert(transport() == "ethernet");
+    assert(env->CallIntMethod(info(), method(info(), "getType", "()I")) == 9);
+    assert(env->CallBooleanMethod(caps(network()), has, 3));
+    interfaces[0].ifa_flags |= IFF_LOOPBACK;
+    select(routes);
+    assert(!network() && !info());
+
+    select("", "00000000000000000000000000000000 00 00000000000000000000000000000000 00 "
+               "00000000000000000000000000000000 000000ff 00000000 00000000 00000001 test1\n");
+    assert(network() && transport() == "wifi");
+    interfaces[2].ifa_flags |= IFF_RUNNING;
+    select("test1 00000000 00000000 0201 0 0 10 00000000\n"
+           "test1 00000000 00000000 0001 0 0 10 000000ff\n");
+    assert(!network() && !info());
 }
 
 void check_display(jobject activity) {
@@ -194,9 +282,38 @@ void check_callbacks(jobject activity) {
     env->CallVoidMethod(helper, method(helper, "gameActivity_onAppReady", "(Ljava/lang/String;)V"),
                         env->NewStringUTF("ready"));
     assert(stain_app_ready() && !stain_in_game());
-    env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStart", "()V"));
+
+    using Phase = StainFrameState::Phase;
+    auto gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
+    auto start = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStart", "()V")); };
+    auto stop = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStop", "(D)V"), 0.5); };
+    auto loaded = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onGameLoaded", "(J)V"), jlong(1)); };
+    auto leave = [&] { env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameDidLeave", "()V")); };
+    loaded(); // Menu startup can send the same callback as a completed join.
+    assert(stain_frame_state().phase == Phase::Menu);
+    start();
+    assert(stain_frame_state().phase == Phase::Joining && !stain_in_game());
+    env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "exitGameWithError", "(I)V"), 524);
+    leave();
+    stop();
+    loaded();
+    assert(stain_frame_state().phase == Phase::Failed && !stain_in_game());
+    start();
+    stop();
+    loaded();
+    assert(stain_frame_state().phase == Phase::Left && !stain_in_game());
+    start();
+    env->CallVoidMethod(helper, method(helper, "gameActivity_onGameLoaded", "()V"));
+    assert(stain_frame_state().phase == Phase::Joining);
+    loaded();
     assert(stain_app_ready() && stain_in_game());
-    env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStop", "(D)V"), 0.5);
+    auto previous = stain_frame_state();
+    leave();
+    assert(stain_frame_state().phase == Phase::Left);
+    start();
+    env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameLoadedCallback", "(J)V"), jlong(1));
+    assert(stain_in_game() && previous.attempt != stain_frame_state().attempt);
+    stop();
     assert(stain_app_ready() && !stain_in_game());
 }
 } // namespace
@@ -210,6 +327,7 @@ int main() {
     env = stain_env();
     auto activity = stain_object("com/roblox/client/startup/MainGameActivity");
     check_context(activity, files);
+    check_network(activity);
     check_display(activity);
     check_java();
     check_bytes();

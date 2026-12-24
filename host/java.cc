@@ -1,4 +1,5 @@
 #include "android_api.h"
+#include "connectivity.h"
 #include "java.h"
 #include "jni_vm.h"
 #include "input.h"
@@ -28,13 +29,14 @@ namespace fs = std::filesystem;
 using std::string;
 using std::string_view;
 constexpr char package[] = "com.roblox.client";
+static_assert(std::atomic<StainFrameState>::is_always_lock_free);
 struct Platform {
     fs::path apk, files, lib, data;
     string version_name;
     std::atomic<jint> width, height;
     jint version;
     bool trace;
-    std::atomic<bool> ready{}, experience{};
+    std::atomic<StainFrameState> timing{};
 } app{};
 
 void unsupported(string_view type, string_view name, string_view sig) {
@@ -200,10 +202,85 @@ struct Service {
     const char *key, *type;
 };
 constexpr Service services[] = {
+    {"CONNECTIVITY_SERVICE", "connectivity", "android/net/ConnectivityManager"},
     {"WINDOW_SERVICE", "window", "android/view/WindowManager"},
     {"DISPLAY_SERVICE", "display", "android/hardware/display/DisplayManager"},
     {"ACTIVITY_SERVICE", "activity", "android/app/ActivityManager"},
 };
+
+// Keep one set of JNI handles per observed default link. Callers retaining
+// an old Network must not query its replacement.
+struct Network {
+    stain::Link link;
+    jobject network{}, info{}, capabilities{};
+};
+
+Network active_network() {
+    static std::mutex mutex;
+    static Network active;
+    std::lock_guard lock(mutex);
+    auto link = stain::default_link();
+    if (link != active.link) {
+        active = {link};
+        if (!link.device.empty()) {
+            active.network = stain_object("android/net/Network");
+            active.capabilities = stain_object("android/net/NetworkCapabilities");
+            if (link.transport != stain::Transport::Unknown)
+                active.info = stain_object("android/net/NetworkInfo");
+        }
+    }
+    return active;
+}
+
+jvalue network_query(JNIEnv* env, jobject obj, string_view type, string_view name,
+                     string_view sig, const jvalue* args) {
+    constexpr jint wifi = 1, ethernet = 9;
+    constexpr jint wifi_transport = 1, ethernet_transport = 3;
+    if (type == "android/net/ConnectivityManager") {
+        if (name == "TYPE_WIFI") return integer(wifi);
+        if (name == "TYPE_ETHERNET") return integer(ethernet);
+    }
+    if (type == "android/net/NetworkCapabilities") {
+        if (name == "TRANSPORT_WIFI") return integer(wifi_transport);
+        if (name == "TRANSPORT_ETHERNET") return integer(ethernet_transport);
+        if (name == "hasCapability") return boolean(false);
+    }
+    if (app.trace && app.data.filename() == "smoke" && type == "android/net/ConnectivityManager" &&
+        (name == "getActiveNetwork" || name == "getActiveNetworkInfo" ||
+         name == "getNetworkInfo" || name == "getNetworkCapabilities")) {
+        static std::once_flag notice;
+        std::call_once(notice, [] { std::fputs("stain: ConnectivityManager queried\n", stderr); });
+    }
+    auto active = active_network();
+    auto transport = active.link.transport;
+    auto legacy_type = transport == stain::Transport::Wifi ? wifi :
+                       transport == stain::Transport::Ethernet ? ethernet : -1;
+    if (type == "android/net/ConnectivityManager") {
+        if (name == "getActiveNetwork") return ref(active.network);
+        if (name == "getActiveNetworkInfo") return ref(active.info);
+        if (name == "getNetworkCapabilities" && args)
+            return args[0].l == active.network ? ref(active.capabilities) : none;
+        if (name == "getNetworkInfo" && args) {
+            if (sig == "(I)Landroid/net/NetworkInfo;")
+                return args[0].i == legacy_type ? ref(active.info) : none;
+            if (sig == "(Landroid/net/Network;)Landroid/net/NetworkInfo;")
+                return args[0].l == active.network ? ref(active.info) : none;
+        }
+    } else if (type == "android/net/NetworkInfo") {
+        bool current = active.info && obj == active.info;
+        if (name == "isConnected" || name == "isConnectedOrConnecting" || name == "isAvailable")
+            return boolean(current);
+        if (name == "getType") return integer(current ? legacy_type : -1);
+        if (name == "getTypeName" && current)
+            return ref(env->NewStringUTF(legacy_type == wifi ? "WIFI" : "ETHERNET"));
+    } else if (type == "android/net/NetworkCapabilities" && name == "hasTransport" && args) {
+        return boolean(active.capabilities && obj == active.capabilities &&
+            ((transport == stain::Transport::Wifi && args[0].i == wifi_transport) ||
+             (transport == stain::Transport::Ethernet && args[0].i == ethernet_transport)));
+    }
+    unsupported(type, name, sig);
+    return none;
+}
 
 struct Box {
     const char *type, *descriptor, *unbox;
@@ -248,8 +325,7 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     app.files = files;
     app.lib = libdir;
     app.data = app.files.parent_path();
-    app.ready = false;
-    app.experience = false;
+    app.timing.store({});
     stain_java_resize(width, height);
     auto trace = std::getenv("STAIN_JNI_TRACE");
     app.trace = trace && string_view(trace) == "1";
@@ -262,8 +338,9 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     if (parsed.ec != std::errc() || parsed.ptr != end || app.version < 0) app.version = 0;
 }
 
-bool stain_app_ready() { return app.ready.load(); }
-bool stain_in_game() { return app.experience.load(); }
+StainFrameState stain_frame_state() { return app.timing.load(); }
+bool stain_app_ready() { return stain_frame_state().phase != StainFrameState::Phase::Startup; }
+bool stain_in_game() { return stain_frame_state().phase == StainFrameState::Phase::Game; }
 jobject stain_java_assets() { return singleton("android/content/res/AssetManager"); }
 jobject stain_java_surface() { return singleton("android/view/Surface"); }
 jobject stain_java_configuration() {
@@ -414,6 +491,8 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             return {.j = ec ? 0 : static_cast<jlong>(size)};
         }
     }
+    if (type == "android/net/ConnectivityManager" || type == "android/net/NetworkCapabilities" ||
+        type == "android/net/NetworkInfo") return network_query(env, obj, type, name, sig, args);
     if (type == "android/content/Context" || type == "android/content/ContextWrapper" ||
         type == "android/app/Application" || type.ends_with("Activity")) {
         for (const auto& service : services)
@@ -553,17 +632,39 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             return none;
         }
     }
+    using Phase = StainFrameState::Phase;
+    // Only callback order is relevant to timing. The menu sends a load
+    // notification too, so only a pending attempt may become gameplay.
+    if (sig == "(J)V" && ((helper && name == "gameActivity_onGameLoaded") ||
+                         (gl && name == "gameLoadedCallback"))) {
+        auto state = app.timing.load();
+        if (state.phase == Phase::Joining)
+            app.timing.compare_exchange_strong(state, {Phase::Game, state.attempt});
+        return none;
+    }
+    const bool failed = gl && name == "exitGameWithError" && sig == "(I)V";
+    if (failed || (helper && name == "gameActivity_onExperienceStop" && sig == "(D)V") ||
+        (gl && name == "gameDidLeave" && sig == "()V")) {
+        auto state = app.timing.load();
+        const auto attempt = state.attempt;
+        const auto result = failed ? Phase::Failed : Phase::Left;
+        while (state.phase == Phase::Joining || state.phase == Phase::Game ||
+               (failed && state.phase == Phase::Left)) {
+            if (app.timing.compare_exchange_weak(state, {result, attempt}) || state.attempt != attempt) break;
+        }
+        return none;
+    }
     if (helper) {
         if (name == "gameActivity_onAppReady" && sig == "(Ljava/lang/String;)V") {
-            app.ready = true;
+            StainFrameState startup{};
+            app.timing.compare_exchange_strong(startup, {Phase::Menu, 0});
             return none;
         }
         if (name == "gameActivity_onExperienceStart" && sig == "()V") {
-            app.experience = true;
-            return none;
-        }
-        if (name == "gameActivity_onExperienceStop" && sig == "(D)V") {
-            app.experience = false;
+            auto state = app.timing.load();
+            while (state.phase != Phase::Startup) {
+                if (app.timing.compare_exchange_weak(state, {Phase::Joining, state.attempt + 1})) break;
+            }
             return none;
         }
         if (name == "gameActivity_onFlagsLoaded") { stain_activity_flags_loaded(); return none; }
@@ -606,7 +707,12 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "manufacturer") return text("Stain");
         if (name == "socModel") return text("x86_64");
         if (name == "cpu64Bit") return boolean(true);
-        if (name == "networkType") return text("ethernet");
+        if (name == "networkType") {
+            auto transport = stain::default_link().transport;
+            if (transport == stain::Transport::Wifi) return text("wifi");
+            if (transport == stain::Transport::Ethernet) return text("ethernet");
+            return text("");
+        }
         if (name == "appBuildVariant") return text("");
         if (name == "displayResolution") return text(std::to_string(app.width)+"x"+std::to_string(app.height));
         if (name == "displayPhysicalWidthPixels") return integer(app.width);

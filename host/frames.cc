@@ -14,16 +14,22 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
-enum class Phase { Startup, Menu, Game };
-
-Phase current_phase() {
-    if (!stain_app_ready()) return Phase::Startup;
-    return stain_in_game() ? Phase::Game : Phase::Menu;
-}
+using Phase = StainFrameState::Phase;
 
 const char* label(Phase p) {
     if (p == Phase::Game) return "game";
-    return p == Phase::Menu ? "menu" : "startup";
+    if (p == Phase::Joining) return "joining";
+    return p == Phase::Startup ? "startup" : "menu";
+}
+
+const char* join_status(Phase p) {
+    switch (p) {
+        case Phase::Joining: return "joining";
+        case Phase::Game: return "loaded";
+        case Phase::Failed: return "failed";
+        case Phase::Left: return "left";
+        default: return "unknown";
+    }
 }
 
 struct Window {
@@ -36,16 +42,17 @@ struct Window {
 std::atomic<uint64_t> presents{};
 std::mutex sampling;
 Clock::time_point previous;
-Phase phase;
+StainFrameState previous_state;
 uint64_t intervals;
 Window other, game;
 
 struct Report {
     std::string path;
     uint64_t written{};
+    Phase last_status{};
 
-    void publish(const Window& window) {
-        if (path.empty() || written == window.total) return;
+    void publish(const Window& window, Phase status) {
+        if (path.empty() || !window.total || (written == window.total && status == last_status)) return;
         // Blood sorts the window, so wrapped samples need no reordering.
         auto n = std::min<uint64_t>(window.intervals, window.us.size());
         auto s = stain_meter_summary(window.us.data(), n);
@@ -54,14 +61,17 @@ struct Report {
         int fd = mkstemp(tmp.data());
         if (fd < 0) return;
         bool ok = dprintf(fd,
-            "{\"phase\":\"%s\",\"total_frames\":%" PRIu64 ",\"frames\":%" PRIu64
+            "{\"phase\":\"%s\",\"game_loaded\":%s,\"join_status\":\"%s\",\"total_frames\":%" PRIu64 ",\"frames\":%" PRIu64
             ",\"fps\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f}\n",
-            label(window.phase), window.total, s.frames, s.fps,
+            label(window.phase), window.phase == Phase::Game ? "true" : "false",
+            join_status(status), window.total, s.frames, s.fps,
             s.p50_us / 1000., s.p99_us / 1000., s.max_us / 1000.) > 0;
-        if (close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0)
+        if (close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) {
             written = window.total;
-        else
+            last_status = status;
+        } else {
             unlink(tmp.c_str());
+        }
     }
 };
 Report latest, gameplay;
@@ -87,22 +97,22 @@ void stain_present() {
     }
     std::lock_guard guard(sampling);
     const auto now = Clock::now();
-    const auto current = current_phase();
+    const auto current = stain_frame_state();
     const auto total = presents.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto elapsed = now - previous;
     previous = now;
-    if (total == 1 || current != phase) {
-        phase = current;
+    if (total == 1 || current != previous_state) {
+        previous_state = current;
         intervals = 0;
         return;
     }
     if (elapsed <= Clock::duration::zero()) return;
     // Keep the last completed game window until a new game has two presents.
-    auto& window = phase == Phase::Game ? game : other;
+    auto& window = current.phase == Phase::Game ? game : other;
     const auto us = std::chrono::round<std::chrono::microseconds>(elapsed).count();
     window.us[intervals % window.us.size()] = std::clamp<int64_t>(us, 1, UINT32_MAX);
     window.intervals = ++intervals;
-    window.phase = phase;
+    window.phase = current.phase;
     window.total = total;
 }
 
@@ -119,6 +129,8 @@ void stain_checkpoint(bool finish) {
         outside = other;
         inside = game;
     }
-    latest.publish(inside.total > outside.total ? inside : outside);
-    gameplay.publish(inside);
+    // An exit can arrive after the last present. Preserve the measured phase
+    // while reporting the current outcome, even if no further frames arrive.
+    latest.publish(inside.total > outside.total ? inside : outside, stain_frame_state().phase);
+    gameplay.publish(inside, Phase::Game);
 }

@@ -17,7 +17,7 @@ target_link_libraries(platform INTERFACE Threads::Threads PkgConfig::PLATFORM st
 target_compile_options(platform INTERFACE -Wall -Wextra -ffunction-sections -fdata-sections)
 add_executable(stain-runtime host/main.cc host/platform.cc host/assets.cc host/display.cc
     host/activity.cc host/audio.cc host/bionic.cc host/looper.cc host/jni_vm.cc host/ime.cc host/java.cc
-    host/input.cc host/frames.cc)
+    host/input.cc host/frames.cc host/connectivity.cc)
 target_link_libraries(stain-runtime PRIVATE platform stain_loader
     "${CMAKE_SOURCE_DIR}/build/libstain_meter.a" "${CMAKE_SOURCE_DIR}/build/libstain_depot.a")
 target_link_options(stain-runtime PRIVATE -Wl,--gc-sections)

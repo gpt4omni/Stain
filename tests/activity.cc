@@ -156,6 +156,10 @@ jobject stain_java_surface() {
 void stain_on_event(void (*handler)(const SDL_Event&)) {
     dispatch = handler;
 }
+void stain_display_client_ready(bool ready) {
+    assert(dispatch);
+    trace += ready ? '>' : '<';
+}
 void stain_java_resize(int w, int h) {
     assert(w == 960 && h == 540);
 }
@@ -222,6 +226,10 @@ int main() {
     assert(trace == "F");
     stain_activity_tick();
     assert(trace == "FAD");
+    std::thread(stain_activity_engine_ready).join();
+    assert(trace == "FAD");
+    stain_activity_tick();
+    assert(trace == "FAD>M");
     stain_activity_engine_ready();
     stain_activity_tick();
     stain_ime_focus(stain_env(), 0, nullptr);
@@ -229,9 +237,9 @@ int main() {
     e.type = SDL_EVENT_TEXT_INPUT;
     e.text.text = "abc";
     dispatch(e);
-    assert(trace == "FADMU");
+    assert(trace == "FAD>MMU");
     stain_activity_stop();
     stain_activity_stop();
     stain_activity_tick();
-    assert(!dispatch && trace == "FADMU-PXET");
+    assert(!dispatch && trace == "FAD>MMU<-PXET");
 }

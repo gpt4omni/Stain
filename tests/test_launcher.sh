@@ -60,14 +60,26 @@ if ./stain play '1818&something' 2>/dev/null; then exit 1; fi
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
-echo '{"phase":"game"}' >"$root/game.json"
+
+# A failed join could leave an older game.json. Keep it but never display it.
+old='{"phase":"game","frames":300}'
+echo "$old" >"$root/game.json"
+if ./stain report game >output 2>message; then exit 1; else [[ $? == 1 ]]; fi
+[[ ! -s output && $(cat "$root/game.json") == "$old" ]]
+grep -q 'wait for a game to load' message
+echo '{"phase":"joining","game_loaded":false}' >"$root/game.json"
+if ./stain report game >output 2>message; then exit 1; else [[ $? == 1 ]]; fi
+[[ ! -s output ]]
+
+game='{"phase":"game","game_loaded":true,"frames":100,"fps":59.8}'
+echo "$game" >"$root/game.json"
 echo stale >"$root/frames.json"
 ./stain meter >/dev/null
 [[ $(./stain report) == '{"phase":"menu"}' ]]
-[[ $(./stain report game) == '{"phase":"game"}' ]]
+[[ $(./stain report game) == "$game" ]]
 ./stain smoke >/dev/null
 [[ $(./stain report) == '{"phase":"menu"}' ]]
-[[ $(./stain report game) == '{"phase":"game"}' ]]
+[[ $(./stain report game) == "$game" ]]
 mv "$root/smoke" "$root/previous-smoke"
 ln -s . "$root/smoke"
 if ./stain smoke >/dev/null 2>&1; then exit 1; fi

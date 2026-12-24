@@ -24,6 +24,15 @@ test "report accepts only the gameplay selector" {
     assert !valid(["report", "game", "extra"])
 }
 
+test "only a confirmed game load qualifies for a gameplay report" {
+    assert loaded_game("{\"fps\":59.8, \"game_loaded\": true, \"phase\":\"game\", \"frames\":360}")
+    assert !loaded_game("{\"phase\":\"game\"}")
+    assert !loaded_game("{\"phase\":\"game\",\"game_loaded\":false}")
+    assert !loaded_game("{\"phase\":\"joining\",\"game_loaded\":true}")
+    assert !loaded_game("{\"phase\":\"game\",\"game_loaded\":\"true\"}")
+    assert !loaded_game("{\"phase\":\"game\",\"game_loaded\":true")
+}
+
 test "runtime arguments handle spaces without a shell" {
     let argv = runtime_args("/my dir/stain-runtime", "/pkg", "/data path", ["play"])
     assert argv[0] == "/my dir/stain-runtime"

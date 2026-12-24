@@ -261,7 +261,10 @@ void stain_activity_tick() {
             return;
         app.redraw(app.env, app.self, app.code, app.surface);
     }
-    if (events & EngineReady) app.ready = true;
+    if ((events & EngineReady) && !app.ready) {
+        app.ready = true;
+        stain_display_client_ready(true);
+    }
     if (!app.ready && (events & FlagsFailed) && !app.retried) {
         app.retried = true;
         app.retry(app.env, app.env->FindClass(main_activity));
@@ -271,6 +274,7 @@ void stain_activity_tick() {
 
 void stain_activity_stop() {
     if (!app.code) return;
+    if (app.ready) stain_display_client_ready(false);
     stain_on_event(nullptr);
     if (app.focused) event(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
     stain_ime_blur();

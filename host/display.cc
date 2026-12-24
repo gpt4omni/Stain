@@ -49,6 +49,10 @@ int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, st
 
 struct Display {
     SDL_Window* window = nullptr;
+    bool ready = false;
+    bool focused = false;
+    bool mouse_inside = false;
+    bool cursor_hidden = false;
     // The render thread must not observe half of a resize.
     std::atomic<stain::Extent> pixels{};
     std::atomic<float> refresh_rate{};
@@ -60,6 +64,37 @@ struct Display {
     uintptr_t drawable{};
 } screen;
 void (*on_event)(const SDL_Event&);
+
+// SDL cursor visibility belongs to this video subsystem. Never capture the
+// mouse, and restore only the cursor that this window hid.
+void update_cursor() {
+    bool hide = screen.ready && screen.focused && screen.mouse_inside;
+    if (hide && !screen.cursor_hidden && SDL_CursorVisible()) {
+        screen.cursor_hidden = SDL_HideCursor();
+    } else if (!hide && screen.cursor_hidden && SDL_ShowCursor()) {
+        screen.cursor_hidden = false;
+    }
+}
+
+void cursor_event(Uint32 type) {
+    switch (type) {
+        case SDL_EVENT_WINDOW_FOCUS_GAINED: screen.focused = true; break;
+        case SDL_EVENT_WINDOW_FOCUS_LOST: screen.focused = false; break;
+        case SDL_EVENT_WINDOW_MOUSE_ENTER: screen.mouse_inside = true; break;
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE: screen.mouse_inside = false; break;
+        case SDL_EVENT_WINDOW_HIDDEN:
+        case SDL_EVENT_WINDOW_MINIMIZED:
+            screen.focused = screen.mouse_inside = false;
+            break;
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_RESTORED:
+            screen.focused = SDL_GetKeyboardFocus() == screen.window;
+            screen.mouse_inside = SDL_GetMouseFocus() == screen.window;
+            break;
+        default: return;
+    }
+    update_cursor();
+}
 
 void update_refresh_rate() {
     auto display = SDL_GetDisplayForWindow(screen.window);
@@ -290,6 +325,7 @@ void* stain_display(int* width, int* height) {
             return nullptr;
         }
         screen.pixels = {uint32_t(x), uint32_t(y)};
+        cursor_event(SDL_EVENT_WINDOW_SHOWN);
         update_refresh_rate();
         if (SDL_GetWindowFlags(screen.window) & SDL_WINDOW_VULKAN) {
             Uint32 count;
@@ -326,6 +362,12 @@ void* stain_display(int* width, int* height) {
 
 float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
 
+void stain_display_client_ready(bool ready) {
+    if (!screen.window) return;
+    screen.ready = ready;
+    update_cursor();
+}
+
 void stain_on_event(void (*handler)(const SDL_Event&)) { on_event = handler; }
 
 bool stain_pump() {
@@ -337,8 +379,11 @@ bool stain_pump() {
         if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST &&
             event.window.windowID && event.window.windowID != main_id)
             continue;
-        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            stain_display_client_ready(false);
             return false;
+        }
+        cursor_event(event.type);
         if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
             screen.pixels = {uint32_t(event.window.data1), uint32_t(event.window.data2)};
         } else if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
@@ -353,7 +398,9 @@ bool stain_pump() {
 
 void stain_display_close() {
     if (!screen.window) return;
+    stain_display_client_ready(false);
     SDL_DestroyWindow(screen.window);
+    screen.cursor_hidden = false;
     screen.window = nullptr;
     screen.refresh_rate = 0;
     screen.wsi = nullptr;

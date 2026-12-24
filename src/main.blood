@@ -11,13 +11,25 @@ Stain 0.2 · Roblox for Linux x86-64
   stain play                    Open Roblox
   stain meter                   Start Roblox and record frame statistics
   stain report                  Print the latest meter sample as JSON
-  stain report game             Print the latest gameplay sample as JSON
+  stain report game             Print the latest loaded game's frame sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
   stain sync                    Check APKPure for a signed x86-64 update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
   stain smoke                   Run a separate 15-second startup test
 """
+}
+
+@derive(std.Json)
+priv struct ReportPhase {
+    phase: str,
+    game_loaded: bool,
+}
+
+// Older meters could label a denied join as gameplay before loading finished.
+priv fn loaded_game(report: str) -> bool {
+    let sample = std.json.decode<ReportPhase>(report) ?? return false
+    sample.phase == "game" && sample.game_loaded
 }
 
 priv fn number(value: str) -> bool {
@@ -147,9 +159,9 @@ priv fn run(args: Vec<str>) -> u8
         let gameplay = args.len() == 2
         let path = if gameplay { "$root/game.json" } else { "$root/frames.json" }
         let report = std.sys.Fs.read_text(path) ?? ""
-        if report.is_empty() {
+        if report.is_empty() || (gameplay && !loaded_game(report)) {
             if gameplay {
-                std.sys.Stdio.eprintln("No gameplay sample yet. Run stain meter and join a game.")
+                std.sys.Stdio.eprintln("No gameplay sample yet. Run stain meter and wait for a game to load.")
             } else {
                 std.sys.Stdio.eprintln("No frame sample yet. Run stain meter first.")
             }

@@ -64,10 +64,15 @@ then open **Stain** or run `stain` in a terminal.
 | `stain smoke` | Run a 15-second startup test in a separate profile. |
 | `stain meter` | Launch with [frame timing](meter/README.md) enabled. |
 | `stain report` | Print the latest timing window as JSON, including menus. |
-| `stain report game` | Print the latest recorded gameplay window as JSON. |
+| `stain report game` | Print the latest frame sample from a loaded game as JSON. |
 | `stain assets` | Time the mapped asset reader and verify every asset. |
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
+
+Menus and join attempts leave the last gameplay report in place, so it can
+come from an earlier session. `stain report game` ignores older samples that
+lack load confirmation. Run `stain meter` and wait for an experience to load
+to record a new one.
 
 With no valid installation, launching Stain triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
