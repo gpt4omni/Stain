@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <limits>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <thread>
 #include <unistd.h>
@@ -162,7 +163,10 @@ void check_mode_change() {
     auto save = [](int64_t t, void* ptr) { *static_cast<int64_t*>(ptr) = t; };
     int64_t period = 0, delayed = 0;
     AChoreographer_registerRefreshRateCallback(c, save, &period);
-    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && period == 16'666'667);
+    pollfd timer{stain_looper_fd(), POLLIN, 0};
+    CHECK(poll(&timer, 1, 500) == 1 && (timer.revents & POLLIN));
+    CHECK(!period && poll_once(0) == ALOOPER_POLL_CALLBACK && period == 16'666'667);
+    CHECK(poll(&timer, 1, 0) == 0);
     timespec start;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
     AChoreographer_postFrameCallbackDelayed64(c, save, &delayed, 30);
@@ -183,7 +187,7 @@ int main() {
     CHECK(stain_looper("ALooper_prepare") == reinterpret_cast<void*>(&ALooper_prepare));
     CHECK(stain_looper("AChoreographer_postFrameCallback64"));
     CHECK(!stain_looper("ALooper_unknown"));
-    CHECK(!ALooper_forThread() && !AChoreographer_getInstance());
+    CHECK(!ALooper_forThread() && !AChoreographer_getInstance() && stain_looper_fd() == -1);
     CHECK(poll_once(0) == ALOOPER_POLL_ERROR);
     auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     CHECK(l && ALooper_prepare(0) == l && ALooper_forThread() == l);

@@ -7,6 +7,9 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <dlfcn.h>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
@@ -92,9 +95,31 @@ struct Display {
     const char* create_wsi = nullptr;
     EGLenum platform{};
     void* connection = nullptr;
+    int connection_fd = -1;
+    int posted = -1;
+    Uint64 tick_deadline = 0;
+    pollfd sources[3]{};
     uintptr_t drawable{};
 } screen;
 void (*on_event)(const SDL_Event&);
+
+// Borrow only the socket number. SDL retains all protocol and queue ownership.
+int display_fd() {
+    if (!screen.connection) return -1;
+    const bool wayland = screen.platform == EGL_PLATFORM_WAYLAND_KHR;
+    void* lib = dlopen(wayland ? "libwayland-client.so.0" : "libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) return -1;
+    auto get_fd = reinterpret_cast<int (*)(void*)>(
+        dlsym(lib, wayland ? "wl_display_get_fd" : "XConnectionNumber"));
+    int fd = get_fd ? get_fd(screen.connection) : -1;
+    dlclose(lib);
+    return fd;
+}
+
+bool posted_event(void*, SDL_Event*) {
+    if (!SDL_IsMainThread()) eventfd_write(screen.posted, 1);
+    return true;
+}
 
 bool hyprland_session() {
     const char* current = SDL_getenv("XDG_CURRENT_DESKTOP");
@@ -464,6 +489,9 @@ void* stain_display(int* width, int* height) {
             screen.connection = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
             screen.drawable = SDL_GetNumberProperty(native, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
         }
+        screen.connection_fd = display_fd();
+        screen.posted = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (screen.posted >= 0) SDL_AddEventWatch(posted_event, nullptr);
         if (!SDL_StartTextInput(screen.window))
             std::fprintf(stderr, "Stain: SDL text input: %s\n", SDL_GetError());
     }
@@ -519,8 +547,41 @@ bool stain_pump() {
     return true;
 }
 
+bool stain_display_wait(int looper_fd) {
+    const auto now = SDL_GetTicksNS();
+    auto& fds = screen.sources;
+    if (!screen.tick_deadline) {
+        screen.tick_deadline = now + SDL_NS_PER_MS;
+        fds[0] = {screen.connection_fd, POLLIN, 0};
+        fds[1] = {screen.posted, POLLIN, 0};
+        fds[2] = {looper_fd, POLLIN, 0};
+    }
+    if (now < screen.tick_deadline) {
+        timespec left{0, static_cast<long>(screen.tick_deadline - now)};
+        if (ppoll(fds, 3, &left, nullptr) > 0) {
+            if (fds[1].revents & POLLIN) {
+                eventfd_t count;
+                eventfd_read(screen.posted, &count);
+            }
+            // At most one early wake per source per tick. A guest fd left
+            // readable or a backend hangup cannot spin or defer messages.
+            for (auto& fd : fds) if (fd.revents) fd.fd = -1;
+            return false;
+        }
+    }
+    screen.tick_deadline = 0;
+    return true;
+}
+
 void stain_display_close() {
     if (!screen.window) return;
+    screen.connection_fd = -1;
+    screen.tick_deadline = 0;
+    if (screen.posted >= 0) {
+        SDL_RemoveEventWatch(posted_event, nullptr);
+        close(screen.posted);
+        screen.posted = -1;
+    }
     stain_display_client_ready(false);
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;

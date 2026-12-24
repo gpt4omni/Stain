@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -18,7 +19,13 @@
 struct Member {
     std::string owner, name, signature;
     bool is_static;
-    auto operator<=>(const Member&) const = default;
+
+    using Key = std::tuple<std::string_view, std::string_view, std::string_view, bool>;
+    operator Key() const { return {owner, name, signature, is_static}; }
+    struct Less {
+        using is_transparent = void;
+        bool operator()(Key a, Key b) const { return a < b; }
+    };
 };
 
 struct _jmethodID { const Member* member; };
@@ -47,9 +54,9 @@ struct Registry {
     std::mutex lock;
     std::unordered_map<jobject, std::shared_ptr<Object>> objects;
     std::unordered_map<jobject, TemporaryBytes> temporary_bytes;
-    std::unordered_map<std::string, jclass> classes;
-    std::map<Member, _jmethodID> methods;
-    std::map<Member, _jfieldID> fields;
+    std::unordered_map<std::string_view, jclass> classes;
+    std::map<Member, _jmethodID, Member::Less> methods;
+    std::map<Member, _jfieldID, Member::Less> fields;
     std::map<std::pair<jobject, jfieldID>, jvalue> values;
     std::map<std::tuple<std::string, std::string, std::string>, void*> natives;
 
@@ -101,13 +108,25 @@ void raise(const char* type) {
 
 jclass find_class(JNIEnv*, const char* name) {
     if (!name || !*name) return nullptr;
+    // Only interned classes and IDs enter these bounded per-thread caches.
+    // Never retain caller-owned names or temporary object handles.
+    struct Hit { std::string_view name; jclass cls; };
+    thread_local Hit recent[8]{};
+    thread_local unsigned next;
+    const std::string_view key(name);
+    for (const auto& h : recent) if (h.name == key) return h.cls;
     auto& r = registry();
     std::lock_guard guard(r.lock);
-    auto& cls = r.classes[name];
-    if (!cls) {
-        cls = r.create<jclass>(name);
-        r.objects.at(cls)->is_class = true;
+    if (auto it = r.classes.find(key); it != r.classes.end()) {
+        recent[next++ % std::size(recent)] = {it->first, it->second};
+        return it->second;
     }
+    auto cls = r.create<jclass>(name);
+    auto& o = *r.objects.at(cls);
+    o.is_class = true;
+    // Class names are immutable and owned by the interned class object.
+    r.classes.emplace(o.name, cls);
+    recent[next++ % std::size(recent)] = {o.name, cls};
     return cls;
 }
 
@@ -120,15 +139,31 @@ jboolean assignable(JNIEnv* env, jclass sub, jclass parent) {
     return sub && (sub == parent || parent == find_class(env, "java/lang/Object"));
 }
 
-template<class Id, bool Static>
-Id member_id(JNIEnv*, jclass cls, const char* name, const char* sig) {
+template<class Id>
+Id member_id(jclass cls, const char* name, const char* sig, bool is_static) {
     if (!cls || !name || !sig) return nullptr;
-    Member key{stain_class(cls), name, sig, Static};
+    struct Hit { jclass cls; Id id; };
+    thread_local Hit recent[8]{};
+    thread_local unsigned next;
+    const std::string_view method(name), signature(sig);
+    for (const auto& h : recent) {
+        if (h.cls == cls && h.id->member->is_static == is_static &&
+            h.id->member->name == method && h.id->member->signature == signature)
+            return h.id;
+    }
     auto& r = registry();
     std::lock_guard guard(r.lock);
+    auto c = r.objects.find(cls);
+    if (c == r.objects.end()) return nullptr;
+    const auto& owner = c->second->name;
+    Member::Key key{owner, name, sig, is_static};
     auto insert = [&](auto& table) {
-        auto [it, fresh] = table.try_emplace(std::move(key));
-        if (fresh) it->second.member = &it->first;
+        auto it = table.lower_bound(key);
+        if (it == table.end() || table.key_comp()(key, it->first)) {
+            it = table.try_emplace(it, Member{owner, name, sig, is_static});
+            it->second.member = &it->first;
+        }
+        if (c->second->is_class) recent[next++ % std::size(recent)] = {cls, &it->second};
         return &it->second;
     };
     if constexpr (std::is_same_v<Id, jfieldID>) return insert(r.fields);
@@ -526,10 +561,18 @@ JNINativeInterface_ build_table() {
         invoke(e, o, m, args);
         return pending ? nullptr : o;
     };
-    t.GetMethodID = member_id<jmethodID, false>;
-    t.GetStaticMethodID = member_id<jmethodID, true>;
-    t.GetFieldID = member_id<jfieldID, false>;
-    t.GetStaticFieldID = member_id<jfieldID, true>;
+    t.GetMethodID = [](JNIEnv*, jclass c, const char* name, const char* sig) {
+        return member_id<jmethodID>(c, name, sig, false);
+    };
+    t.GetStaticMethodID = [](JNIEnv*, jclass c, const char* name, const char* sig) {
+        return member_id<jmethodID>(c, name, sig, true);
+    };
+    t.GetFieldID = [](JNIEnv*, jclass c, const char* name, const char* sig) {
+        return member_id<jfieldID>(c, name, sig, false);
+    };
+    t.GetStaticFieldID = [](JNIEnv*, jclass c, const char* name, const char* sig) {
+        return member_id<jfieldID>(c, name, sig, true);
+    };
     t.ToReflectedMethod = [](JNIEnv*, jclass, jmethodID id, jboolean) -> jobject {
         if (!id) return nullptr;
         const char* type = id->member->name == "<init>" ? "java/lang/reflect/Constructor"

@@ -13,7 +13,6 @@
 #include <fstream>
 #include <string_view>
 #include <sys/stat.h>
-#include <thread>
 namespace fs=std::filesystem;
 using namespace std::literals;
 using Clock=std::chrono::steady_clock;
@@ -69,19 +68,21 @@ int run(int argc,char** argv){
     if(smoke)fputs("stain: activity started\n",stderr);
     auto start=Clock::now();
     bool announced=false;
+    bool tick=true;
     while(stain_pump()){
         if(auto hz = stain_display_refresh_rate(); hz != refresh) {
             refresh = hz;
             stain_looper_set_refresh_rate(hz);
         }
-        stain_activity_tick();
+        if(tick) stain_activity_tick();
+        else ALooper_pollOnce(0,nullptr,nullptr,nullptr);
         if(smoke && stain_app_ready() && !announced) {
             fprintf(stderr,"stain: app ready after %.3f s\n",std::chrono::duration<double>(Clock::now()-launch).count());
             announced=true;
         }
-        stain_checkpoint(false);
+        if(tick) stain_checkpoint(false);
         if(smoke && Clock::now()-start>15s)break;
-        std::this_thread::sleep_for(1ms);
+        tick=stain_display_wait(stain_looper_fd());
     }
     stain_checkpoint(true);
     const auto frames = stain_frames();

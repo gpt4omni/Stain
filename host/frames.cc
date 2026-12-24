@@ -41,7 +41,8 @@ struct Window {
 
 std::atomic<uint64_t> presents{};
 std::mutex sampling;
-Clock::time_point previous;
+Clock::time_point recording_started, previous;
+double first_present_ms{};
 StainFrameState previous_state;
 uint64_t intervals;
 Window other, game;
@@ -70,9 +71,9 @@ struct Report {
         }
         bool ok = dprintf(fd,
             "{\"phase\":\"%s\",\"game_loaded\":%s,\"join_status\":\"%s\",\"total_frames\":%" PRIu64 ",\"frames\":%" PRIu64
-            ",\"fps\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f%s}\n",
+            ",\"first_present_ms\":%.3f,\"fps\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f%s}\n",
             label(window.phase), window.phase == Phase::Game ? "true" : "false",
-            join_status(status.phase), window.total, s.frames, s.fps,
+            join_status(status.phase), window.total, s.frames, first_present_ms, s.fps,
             s.p50_us / 1000., s.p99_us / 1000., s.max_us / 1000., observations) > 0;
         if (close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) {
             written = window.total;
@@ -88,6 +89,7 @@ Clock::time_point next;
 
 void stain_record(const char* path, bool save_game) {
     if (!path || path[0] != '/') return;
+    recording_started = Clock::now();
     latest.path = path;
     stain::join::enabled = save_game;
     if (save_game)
@@ -111,6 +113,9 @@ void stain_present() {
     const auto elapsed = now - previous;
     previous = now;
     if (total == 1 || current.phase != previous_state.phase || current.attempt != previous_state.attempt) {
+        // Write once under the sampling lock before any window can be published.
+        if (total == 1)
+            first_present_ms = std::chrono::duration<double, std::milli>(now - recording_started).count();
         previous_state = current;
         intervals = 0;
         return;

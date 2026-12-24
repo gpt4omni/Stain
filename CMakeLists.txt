@@ -10,6 +10,8 @@ find_package(PkgConfig REQUIRED)
 find_package(JNI REQUIRED)
 pkg_check_modules(PLATFORM REQUIRED IMPORTED_TARGET sdl3 vulkan egl glesv2 libzip zlib-ng libdeflate)
 include(host/linker.cmake)
+# Let --gc-sections discard unused Android linker code within each object file.
+target_compile_options(linker PRIVATE -ffunction-sections -fdata-sections)
 include(host/audio.cmake)
 add_library(platform INTERFACE)
 target_include_directories(platform INTERFACE host ${JNI_INCLUDE_DIRS} "${CMAKE_SOURCE_DIR}/build")
@@ -22,6 +24,9 @@ target_link_libraries(stain-runtime PRIVATE platform stain_loader
     "${CMAKE_SOURCE_DIR}/build/libstain_meter.a" "${CMAKE_SOURCE_DIR}/build/libstain_depot.a")
 target_link_options(stain-runtime PRIVATE -Wl,--gc-sections)
 if(BUILD_TESTING)
+    # Run explicitly on an idle machine. Timing is never a CTest gate.
+    add_executable(stain-latency EXCLUDE_FROM_ALL tests/latency.cc host/display.cc host/looper.cc)
+    target_link_libraries(stain-latency PRIVATE platform)
     function(stain_test name)
         add_executable(${name} ${ARGN})
         target_link_libraries(${name} PRIVATE platform)

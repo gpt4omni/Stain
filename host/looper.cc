@@ -217,6 +217,10 @@ ALooper* ALooper_forThread() {
     return current.get();
 }
 
+int stain_looper_fd() {
+    return current ? current->epoll : -1;
+}
+
 ALooper* ALooper_prepare(int opts) {
     if (!current) {
         auto l = std::make_unique<ALooper>();

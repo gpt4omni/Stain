@@ -8,11 +8,19 @@
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <thread>
 
 namespace fs = std::filesystem;
 namespace {
 using Phase = StainFrameState::Phase;
 auto& state = stain::join::state;
+
+double first_present_ms(const std::string& report) {
+    const std::string key = "\"first_present_ms\":";
+    auto pos = report.find(key);
+    assert(pos != std::string::npos);
+    return std::stod(report.substr(pos + key.size()));
+}
 
 std::string read_report(const fs::path& path) {
     struct stat info{};
@@ -57,13 +65,25 @@ int main(int argc, char** argv) {
     assert(mkdtemp(tmp));
     auto frames = fs::path(tmp) / "frames.json";
     auto game = fs::path(tmp) / "game.json";
+    using Clock = std::chrono::steady_clock;
+    using Millis = std::chrono::duration<double, std::milli>;
+    const auto before_record = Clock::now();
     stain_record(frames.c_str(), mode == "meter");
+    const auto after_record = Clock::now();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    const auto before_present = Clock::now();
     present();
+    const auto after_present = Clock::now();
     stain_checkpoint(true);
     assert(stain_frames() == 1 && !fs::exists(frames));
     present();
     stain_checkpoint(true);
     auto startup = check(frames, "startup", 2, 1);
+    // Bound the observed time with the clocks either side of each call.
+    // Permit rounding to the printed microsecond, regardless of scheduling.
+    const auto first = first_present_ms(startup);
+    assert(first >= Millis(before_present - after_record).count() - 0.001);
+    assert(first <= Millis(after_present - before_record).count() + 0.001);
     state.store({Phase::Menu});
     present();
     stain_checkpoint(true);
@@ -138,12 +158,13 @@ int main(int argc, char** argv) {
         check(game, "game", 598, 1);
         for (int i = 0; i < 1100; ++i) present();
         stain_checkpoint(true);
-        check(game, "game", 1698, 1024);
+        assert(first_present_ms(check(game, "game", 1698, 1024)) == first);
         check(frames, "game", 1698, 1024);
         fs::remove(game);
     } else {
         assert(!fs::exists(game));
     }
+    assert(first_present_ms(read_report(frames)) == first);
     fs::remove(frames);
     assert(fs::remove(tmp)); // No temporary files left behind.
 }

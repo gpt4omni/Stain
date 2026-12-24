@@ -16,6 +16,8 @@ float stain_display_refresh_rate();
 // relative pointer coordinates from window units to framebuffer pixels once.
 void stain_on_event(void (*handler)(const SDL_Event&));
 bool stain_pump();
+// True when the next activity tick is due, false on early SDL or looper input.
+bool stain_display_wait(int looper_fd);
 void stain_display_close();
 
 void* stain_graphics(const char* name);

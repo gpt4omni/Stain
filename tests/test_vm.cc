@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -184,6 +185,40 @@ static void check_data(JNIEnv* e) {
     CHECK(e->GetDirectBufferCapacity(s) == -1);
 }
 
+static void check_interning(JNIEnv* e) {
+    constexpr auto owner = "test/LongLivedActivity";
+    constexpr auto member = "getActivityWindow";
+    constexpr auto descriptor = "()Ljava/lang/Object;";
+    std::string cls(owner), name(member), sig(descriptor);
+    auto c = e->FindClass(cls.c_str());
+    auto m = e->GetMethodID(c, name.c_str(), sig.c_str());
+    auto f = e->GetFieldID(c, name.c_str(), "I");
+    // Caller-owned strings may change as soon as a lookup returns.
+    cls[0] = name[0] = sig[0] = 'x';
+    CHECK(e->FindClass(owner) == c);
+    CHECK(e->GetMethodID(c, member, descriptor) == m);
+    CHECK(e->GetStaticMethodID(c, member, descriptor) != m);
+    CHECK(e->GetMethodID(c, member, "(I)Ljava/lang/Object;") != m);
+    CHECK(e->GetStaticFieldID(c, member, "I") != f);
+    CHECK(e->GetFieldID(c, member, "F") != f);
+
+    // Grow the registry and evict recent entries while other threads read it.
+    std::thread workers[4];
+    for (auto& worker : workers) worker = std::thread([=] {
+        auto env = stain_env();
+        for (int i = 0; i < 128; ++i) {
+            auto other = env->FindClass(("test/Other" + std::to_string(i)).c_str());
+            CHECK(env->GetMethodID(other, member, descriptor) != m);
+            CHECK(env->GetFieldID(other, member, "I") != f);
+            CHECK(env->FindClass(owner) == c);
+            CHECK(env->GetMethodID(c, member, descriptor) == m);
+            CHECK(env->GetFieldID(c, member, "I") == f);
+        }
+        CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    for (auto& worker : workers) worker.join();
+}
+
 static void check_threads(JNIEnv* e, jclass c) {
     JavaVM* vm{};
     CHECK(e->GetJavaVM(&vm) == JNI_OK && vm == stain_vm());
@@ -212,6 +247,7 @@ int main() {
     check_data(e);
     check_temporary_string(e);
     check_temporary_bytes(e);
+    check_interning(e);
     check_threads(e, c);
     CHECK(!e->DefineClass(fixture, nullptr, nullptr, 0));
     CHECK(e->ExceptionCheck());

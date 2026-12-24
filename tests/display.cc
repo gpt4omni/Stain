@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/eventfd.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(condition) do { if (!(condition)) { \
@@ -239,6 +242,38 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(!SDL_CursorVisible());
 }
 
+static void test_wait() {
+    // A continuously readable source can trigger at most one early wake
+    // before the scheduled guest tick. Waiting must leave the event intact.
+    int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(ready >= 0);
+    CHECK(!stain_display_wait(ready));
+    CHECK(stain_display_wait(ready));
+    eventfd_t value;
+    CHECK(eventfd_read(ready, &value) == 0 && value == 1);
+    close(ready);
+
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    close(pipe_fds[1]);
+    CHECK(!stain_display_wait(pipe_fds[0]));
+    CHECK(stain_display_wait(pipe_fds[0]));
+    close(pipe_fds[0]);
+
+    static int delivered;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_USER) ++delivered;
+    });
+    std::thread([] {
+        SDL_Event e{.type = SDL_EVENT_USER};
+        CHECK(SDL_PushEvent(&e));
+    }).join();
+    CHECK(!stain_display_wait(-1) && !delivered);
+    CHECK(stain_pump() && delivered == 1);
+    CHECK(stain_display_wait(-1));
+    stain_on_event(nullptr);
+}
+
 static void test_decorations() {
     auto env = SDL_GetEnvironment();
     constexpr auto allow = SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR;
@@ -292,6 +327,7 @@ int main(int argc, char** argv) {
     CHECK(!stain_graphics("ANativeWindow_unknown") && !stain_graphics("unknown"));
     CHECK(!stain_graphics("glob") && !stain_graphics("glUnknown"));
     CHECK(stain_pump());
+    if (argc == 1) test_wait();
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--egl")) test_egl(window);
         else if (!std::strcmp(argv[i], "--vulkan")) test_vulkan(window);
