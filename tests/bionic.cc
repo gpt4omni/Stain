@@ -1,4 +1,5 @@
 #include "bionic.h"
+#include "join.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -115,14 +116,28 @@ void address_test() {
     auto release = lookup<void(Address*)>("freeaddrinfo");
     auto reverse = lookup<int(const sockaddr*, socklen_t, char*, socklen_t, char*, socklen_t, int)>("getnameinfo");
     Address hint{}, *result{};
+    using namespace stain::join;
+    using Phase = StainFrameState::Phase;
+    state.store({Phase::Joining, 0, 1});
+    hint.flags = 0x10; // Rejected by the adapter before libc.
+    assert(resolve(nullptr, nullptr, &hint, &result) == 3 && state.load().flags == 0);
+    enabled = true;
+    assert(resolve(nullptr, nullptr, &hint, &result) == 3 && state.load().flags == (Resolver | Failed));
+    state.store({Phase::Joining, 0, 2});
     hint.flags = 4 | 8;  // Numeric host and service only.
     assert(resolve("127.0.0.1", "8080", &hint, &result) == 0);
+    assert(state.load().flags == Resolver);
     assert(result && result->addr && result->addr->sa_family == AF_INET);
     char host[32]{}, service[16]{};
     assert(reverse(result->addr, result->len, host, sizeof(host), service, sizeof(service), 2 | 8) == 0);
     assert(!strcmp(host, "127.0.0.1") && !strcmp(service, "8080"));
     release(result);
     assert(resolve("invalid", "8080", &hint, &result) == 8 && !result);
+    assert(state.load().flags == (Resolver | Failed));
+    state.store({Phase::Joining, 0, 3});
+    assert(!note(Failed, 2) && !state.load().flags); // Delayed response from a previous attempt.
+    state.store({Phase::Game, 0, 3});
+    assert(!note(Failed, 3) && !state.load().flags);
 }
 }  // namespace
 

@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <string_view>
@@ -35,6 +36,15 @@ struct AndroidSurface {
     uint32_t flags;
     void* window;
 };
+struct SwapchainCreatePrefix {
+    uint32_t type;
+    const void* next;
+    uint32_t flags;
+    VkSurfaceKHR surface;
+    uint32_t min_images, format, color_space;
+    stain::Extent image_extent;
+};
+static_assert(offsetof(SwapchainCreatePrefix, image_extent) == 44);
 struct PresentInfo {
     uint32_t type;
     const void* next;
@@ -73,6 +83,7 @@ struct Display {
     // The render thread must not observe half of a resize.
     std::atomic<stain::Extent> pixels{};
     std::atomic<uint64_t> swapchain{};
+    std::atomic<stain::Extent> swap_pixels{};
     std::atomic<stain::Extent> notified_pixels{};
     Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
@@ -211,10 +222,15 @@ int capabilities2(VkPhysicalDevice device, const void* info, Capabilities2* caps
 }
 
 int create_swapchain(void* device, const void* info, const VkAllocationCallbacks* alloc, uint64_t* out) {
-    auto pixels = screen.pixels.load();
     int result = vkCreateSwapchainKHR(device, info, alloc, out);
     if (result == 0) {
-        screen.notified_pixels = pixels;
+        // The render thread may have built this request before a configure.
+        // Only the image extent in the successful request describes its buffers.
+        stain::Extent requested;
+        auto bytes = static_cast<const std::byte*>(info);
+        std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
+        screen.swap_pixels = requested;
+        if (requested == screen.pixels.load()) screen.notified_pixels.store({});
         screen.swapchain = *out;
     }
     return result;
@@ -227,9 +243,8 @@ int present(void* queue, const void* info) {
     stain_present();
     // Wayland permits a successful present of the previous-size buffer.
     // Notify the client once, after the driver consumed the image and waits.
-    auto last = screen.notified_pixels.load();
     auto pixels = screen.pixels.load();
-    if (last != pixels && info) {
+    if (pixels != screen.swap_pixels.load() && pixels != screen.notified_pixels.load() && info) {
         auto active = screen.swapchain.load();
         auto& p = *static_cast<const PresentInfo*>(info);
         for (uint32_t i = 0; i < p.count; ++i) {
@@ -490,6 +505,7 @@ void stain_display_close() {
     screen.cursor_hidden = false;
     screen.window = nullptr;
     screen.swapchain = 0;
+    screen.swap_pixels.store({});
     screen.notified_pixels.store({});
     screen.pixels.store({});
     screen.next_size_check = 0;

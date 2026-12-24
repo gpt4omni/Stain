@@ -12,7 +12,7 @@
 namespace fs = std::filesystem;
 namespace {
 using Phase = StainFrameState::Phase;
-StainFrameState state;
+auto& state = stain::join::state;
 
 std::string read_report(const fs::path& path) {
     struct stat info{};
@@ -42,12 +42,11 @@ void present() {
 }
 } // namespace
 
-StainFrameState stain_frame_state() { return state; }
-
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "meter";
     if (mode == "disabled") {
         stain_record(nullptr);
+        assert(!stain::join::enabled);
         stain_present();
         stain_present();
         stain_checkpoint(true);
@@ -65,7 +64,7 @@ int main(int argc, char** argv) {
     present();
     stain_checkpoint(true);
     auto startup = check(frames, "startup", 2, 1);
-    state.phase = Phase::Menu;
+    state.store({Phase::Menu});
     present();
     stain_checkpoint(true);
     assert(read_report(frames) == startup);
@@ -75,12 +74,25 @@ int main(int argc, char** argv) {
     check(frames, "menu", 5, 2);
     assert(!fs::exists(game));
 
-    state = {Phase::Joining, 1};
-    for (int i = 0; i < 580; ++i) present();
+    state.store({Phase::Joining, 0, 1});
+    present();
+    stain::join::note(stain::join::Network);
+    for (int i = 1; i < 580; ++i) present();
     stain_checkpoint(true);
-    check(frames, "joining", 585, 579);
+    auto joining = check(frames, "joining", 585, 579);
+    if (mode == "meter") {
+        assert(joining.find("\"network_query\":true") != std::string::npos);
+        assert(joining.find("\"network_unsupported\":false") != std::string::npos);
+        assert(joining.find("\"resolver_called\":false") != std::string::npos);
+    } else {
+        assert(!stain::join::enabled && joining.find("network_query") == std::string::npos);
+    }
     assert(!fs::exists(game));
-    state.phase = Phase::Failed;
+    stain::join::note(stain::join::Resolver);
+    stain_checkpoint(true); // An observation alone updates the current report.
+    if (mode == "meter")
+        assert(check(frames, "joining", 585, 579).find("\"resolver_called\":true") != std::string::npos);
+    state.store({Phase::Failed, state.load().flags, 1});
     stain_checkpoint(true);
     auto ended = check(frames, "joining", 585, 579);
     assert(ended.find("\"join_status\":\"failed\"") != std::string::npos);
@@ -92,37 +104,42 @@ int main(int argc, char** argv) {
     assert(!fs::exists(game));
 
     // Leave the game before the next UI checkpoint. Both windows must survive.
-    state = {Phase::Joining, 2};
+    state.store({Phase::Joining, 0, 2});
     present();
     present();
-    state.phase = Phase::Game;
+    state.store({Phase::Game, 0, 2});
     present();
     present();
     present();
-    state.phase = Phase::Left;
+    state.store({Phase::Left, 0, 2});
     present();
     present();
     stain_checkpoint(true);
     auto left = check(frames, "menu", 594, 1);
     assert(left.find("\"join_status\":\"left\"") != std::string::npos);
     if (mode == "meter") {
+        assert(left.find("\"network_query\":false") != std::string::npos);
+        assert(left.find("\"resolver_failed\":false") != std::string::npos);
         auto previous = check(game, "game", 592, 2);
-        state = {Phase::Game, 3};
+        assert(previous.find("resolver_called") == std::string::npos);
+        state.store({Phase::Game, 0, 3});
         present();
         stain_checkpoint(true);
         assert(read_report(game) == previous);
         present();
         stain_checkpoint(true);
-        assert(check(game, "game", 596, 1) == read_report(frames));
+        check(game, "game", 596, 1);
+        check(frames, "game", 596, 1);
         // A fast rejoin can complete without any intervening menu presents.
-        state = {Phase::Game, 4};
+        state.store({Phase::Game, 0, 4});
         present();
         present();
         stain_checkpoint(true);
         check(game, "game", 598, 1);
         for (int i = 0; i < 1100; ++i) present();
         stain_checkpoint(true);
-        assert(check(game, "game", 1698, 1024) == read_report(frames));
+        check(game, "game", 1698, 1024);
+        check(frames, "game", 1698, 1024);
         fs::remove(game);
     } else {
         assert(!fs::exists(game));

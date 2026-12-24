@@ -1,5 +1,6 @@
 #include "android_api.h"
 #include "bionic.h"
+#include "join.h"
 
 #include <atomic>
 #include <cerrno>
@@ -284,7 +285,7 @@ void release_addresses(Address* a) {
     }
 }
 
-int resolve_address(const char* host, const char* service, const Address* hint, Address** out) {
+int resolve_address_impl(const char* host, const char* service, const Address* hint, Address** out) {
     *out = nullptr;
     addrinfo hints{};
     if (hint) {
@@ -316,6 +317,13 @@ int resolve_address(const char* host, const char* service, const Address* hint, 
         tail = &r->next;
     }
     return 0;
+}
+
+int resolve_address(const char* host, const char* service, const Address* hint, Address** out) {
+    const auto attempt = stain::join::note(stain::join::Resolver);
+    int rc = resolve_address_impl(host, service, hint, out);
+    if (rc && attempt) stain::join::note(stain::join::Failed, attempt);
+    return rc;
 }
 
 int resolve_name(const sockaddr* addr, socklen_t len, char* host, socklen_t hosts,

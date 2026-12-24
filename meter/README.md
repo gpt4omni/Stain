@@ -40,6 +40,21 @@ In `frames.json`, `join_status` reflects the latest callback even when the
 window still describes the preceding phase. For example, a failed join can
 leave a final `joining` sample with status `failed` if rendering stops.
 
+Only `stain meter` adds four yes/no observations to `frames.json`. They
+reset on each join and stop changing when it loads, ends or reports an
+error. Read them with `stain report`.
+
+| JSON field | What happened during the join |
+| --- | --- |
+| `network_query` | A method on Android's connectivity manager, network info or network capabilities was called. |
+| `network_unsupported` | One of those calls had no implementation, including `hasCapability`. |
+| `resolver_called` | A call reached the host's `getaddrinfo` adapter. |
+| `resolver_failed` | A resolver call returned an error, including invalid flags rejected before lookup. |
+
+The observations contain no arguments, names, addresses or error codes.
+Other work in the same process can set them during a join. They cannot
+identify the cause of a rejected join or establish network reachability.
+
 A high p99 can expose stalls hidden by an average. With fewer than 100
 samples p99 equals the maximum. These are intervals between API returns.
 They cannot measure display scanout or input latency.

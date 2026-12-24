@@ -30,7 +30,6 @@ namespace fs = std::filesystem;
 using std::string;
 using std::string_view;
 constexpr char package[] = "com.roblox.client";
-static_assert(std::atomic<StainFrameState>::is_always_lock_free);
 struct alignas(8) Pixels {
     jint width, height;
 };
@@ -40,7 +39,6 @@ struct Platform {
     std::atomic<Pixels> pixels{};
     jint version;
     bool trace;
-    std::atomic<StainFrameState> timing{};
 } app{};
 
 void unsupported(string_view type, string_view name, string_view sig) {
@@ -246,7 +244,12 @@ jvalue network_query(JNIEnv* env, jobject obj, string_view type, string_view nam
     if (type == "android/net/NetworkCapabilities") {
         if (name == "TRANSPORT_WIFI") return integer(wifi_transport);
         if (name == "TRANSPORT_ETHERNET") return integer(ethernet_transport);
-        if (name == "hasCapability") return boolean(false);
+    }
+    const auto attempt = sig.starts_with('(') && name != "<init>" ?
+        stain::join::note(stain::join::Network) : 0;
+    if (type == "android/net/NetworkCapabilities" && name == "hasCapability") {
+        if (attempt) stain::join::note(stain::join::Unsupported, attempt);
+        return boolean(false);
     }
     if (app.trace && app.data.filename() == "smoke" && type == "android/net/ConnectivityManager" &&
         (name == "getActiveNetwork" || name == "getActiveNetworkInfo" ||
@@ -281,6 +284,7 @@ jvalue network_query(JNIEnv* env, jobject obj, string_view type, string_view nam
             ((transport == stain::Transport::Wifi && args[0].i == wifi_transport) ||
              (transport == stain::Transport::Ethernet && args[0].i == ethernet_transport)));
     }
+    if (attempt) stain::join::note(stain::join::Unsupported, attempt);
     unsupported(type, name, sig);
     return none;
 }
@@ -328,7 +332,7 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     app.files = files;
     app.lib = libdir;
     app.data = app.files.parent_path();
-    app.timing.store({});
+    stain::join::state.store({});
     stain_java_resize(width, height);
     auto trace = std::getenv("STAIN_JNI_TRACE");
     app.trace = trace && string_view(trace) == "1";
@@ -341,7 +345,6 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     if (parsed.ec != std::errc() || parsed.ptr != end || app.version < 0) app.version = 0;
 }
 
-StainFrameState stain_frame_state() { return app.timing.load(); }
 bool stain_app_ready() { return stain_frame_state().phase != StainFrameState::Phase::Startup; }
 bool stain_in_game() { return stain_frame_state().phase == StainFrameState::Phase::Game; }
 jobject stain_java_assets() { return singleton("android/content/res/AssetManager"); }
@@ -663,37 +666,40 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
     }
     using Phase = StainFrameState::Phase;
+    auto& timing = stain::join::state;
     // Only callback order is relevant to timing. The menu sends a load
     // notification too, so only a pending attempt may become gameplay.
     if (sig == "(J)V" && ((helper && name == "gameActivity_onGameLoaded") ||
                          (gl && name == "gameLoadedCallback"))) {
-        auto state = app.timing.load();
-        if (state.phase == Phase::Joining)
-            app.timing.compare_exchange_strong(state, {Phase::Game, state.attempt});
+        auto state = timing.load();
+        const auto attempt = state.attempt;
+        while (state.phase == Phase::Joining && state.attempt == attempt) {
+            if (timing.compare_exchange_weak(state, {Phase::Game, state.flags, attempt})) break;
+        }
         return none;
     }
     const bool failed = gl && name == "exitGameWithError" && sig == "(I)V";
     if (failed || (helper && name == "gameActivity_onExperienceStop" && sig == "(D)V") ||
         (gl && name == "gameDidLeave" && sig == "()V")) {
-        auto state = app.timing.load();
+        auto state = timing.load();
         const auto attempt = state.attempt;
         const auto result = failed ? Phase::Failed : Phase::Left;
         while (state.phase == Phase::Joining || state.phase == Phase::Game ||
                (failed && state.phase == Phase::Left)) {
-            if (app.timing.compare_exchange_weak(state, {result, attempt}) || state.attempt != attempt) break;
+            if (timing.compare_exchange_weak(state, {result, state.flags, attempt}) || state.attempt != attempt) break;
         }
         return none;
     }
     if (helper) {
         if (name == "gameActivity_onAppReady" && sig == "(Ljava/lang/String;)V") {
             StainFrameState startup{};
-            app.timing.compare_exchange_strong(startup, {Phase::Menu, 0});
+            timing.compare_exchange_strong(startup, {Phase::Menu});
             return none;
         }
         if (name == "gameActivity_onExperienceStart" && sig == "()V") {
-            auto state = app.timing.load();
+            auto state = timing.load();
             while (state.phase != Phase::Startup) {
-                if (app.timing.compare_exchange_weak(state, {Phase::Joining, state.attempt + 1})) break;
+                if (timing.compare_exchange_weak(state, {Phase::Joining, 0, state.attempt + 1})) break;
             }
             return none;
         }

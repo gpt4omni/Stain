@@ -24,7 +24,8 @@ void stain_present() { ++frames; }
 static int queue_result;
 extern "C" int vkQueuePresentKHR(void*, const void*) { return queue_result; }
 extern "C" int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t* out) {
-    *out = 7;
+    static uint64_t next = 7;
+    *out = next++;
     return 0;
 }
 
@@ -72,7 +73,18 @@ static void test_present_count() {
     eglGetError();
 }
 
-static void test_old_swapchain(uint64_t handle) {
+static uint64_t create_test_chain(int width, int height) {
+    // VkSwapchainCreateInfoKHR, x86-64. imageExtent starts at byte 44.
+    alignas(8) uint32_t info[26]{1000001000};
+    info[11] = width;
+    info[12] = height;
+    auto create = lookup<decltype(&vkCreateSwapchainKHR)>("vkCreateSwapchainKHR");
+    uint64_t chain = 0;
+    CHECK(!create(nullptr, info, nullptr, &chain) && chain);
+    return chain;
+}
+
+static void test_swapchain(uint64_t handle, bool expect_resize) {
     auto present = lookup<int (*)(void*, const void*)>("vkQueuePresentKHR");
     int result = 0;
     uint64_t swap = handle + 1;
@@ -92,7 +104,8 @@ static void test_old_swapchain(uint64_t handle) {
     queue_result = -1000001004;
     CHECK(present(nullptr, &info) == queue_result); // preserve driver failures
     queue_result = 0;
-    CHECK(present(nullptr, &info) == 1000001003 && result == 1000001003);
+    int expected = expect_resize ? 1000001003 : 0;
+    CHECK(present(nullptr, &info) == expected && result == expected);
     result = 0;
     CHECK(present(nullptr, &info) == 0 && result == 0); // no repeated hint
 }
@@ -285,9 +298,7 @@ int main(int argc, char** argv) {
     event.window.windowID = main_id;
     CHECK(SDL_PushEvent(&event));
     CHECK(stain_pump() && !resizes); // stale queued pixel dimensions
-    uint64_t swapchain = 0;
-    auto create = lookup<decltype(&vkCreateSwapchainKHR)>("vkCreateSwapchainKHR");
-    CHECK(!create(nullptr, nullptr, nullptr, &swapchain) && swapchain);
+    auto swapchain = create_test_chain(x, y);
     auto main = SDL_GetWindowFromID(main_id);
     CHECK(main && SDL_SetWindowSize(main, 744, 417));
     CHECK(SDL_SyncWindow(main));
@@ -300,7 +311,22 @@ int main(int argc, char** argv) {
     CHECK(SDL_GetWindowSizeInPixels(main, &w, &h));
     CHECK(width(window) == w && height(window) == h && (w != x || h != y));
     CHECK(stain_pump() && resizes == 1);
-    test_old_swapchain(swapchain);
+    test_swapchain(swapchain, true);
+    // A background render thread can query the extent, pause across a burst
+    // of configure events and only then create the old-size swapchain.
+    event.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    CHECK(SDL_PushEvent(&event) && stain_pump());
+    CHECK(SDL_SetWindowSize(main, 643, 399));
+    CHECK(SDL_SetWindowSize(main, 988, 515));
+    CHECK(SDL_SetWindowSize(main, 1100, 716));
+    CHECK(SDL_SyncWindow(main) && stain_pump());
+    CHECK(width(window) != w && height(window) != h);
+    test_swapchain(create_test_chain(w, h), true);
+    // Intentional lower-resolution replacements must not cause an endless
+    // recreate loop when the target window has not changed.
+    for (int i = 0; i < 3; ++i)
+        test_swapchain(create_test_chain(320, 180), false);
+    test_swapchain(create_test_chain(width(window), height(window)), false);
     test_cursor(main_id);
     event.type = SDL_EVENT_QUIT;
     CHECK(SDL_PushEvent(&event));

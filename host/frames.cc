@@ -49,9 +49,9 @@ Window other, game;
 struct Report {
     std::string path;
     uint64_t written{};
-    Phase last_status{};
+    StainFrameState last_status{};
 
-    void publish(const Window& window, Phase status) {
+    void publish(const Window& window, StainFrameState status, bool diagnostics = false) {
         if (path.empty() || !window.total || (written == window.total && status == last_status)) return;
         // Blood sorts the window, so wrapped samples need no reordering.
         auto n = std::min<uint64_t>(window.intervals, window.us.size());
@@ -60,12 +60,20 @@ struct Report {
         auto tmp = path + ".XXXXXX";
         int fd = mkstemp(tmp.data());
         if (fd < 0) return;
+        char observations[160]{};
+        if (diagnostics) {
+            using namespace stain::join;
+            auto seen = [&](Flag bit) { return status.flags & bit ? "true" : "false"; };
+            snprintf(observations, sizeof observations,
+                ",\"network_query\":%s,\"network_unsupported\":%s,\"resolver_called\":%s,\"resolver_failed\":%s",
+                seen(Network), seen(Unsupported), seen(Resolver), seen(Failed));
+        }
         bool ok = dprintf(fd,
             "{\"phase\":\"%s\",\"game_loaded\":%s,\"join_status\":\"%s\",\"total_frames\":%" PRIu64 ",\"frames\":%" PRIu64
-            ",\"fps\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f}\n",
+            ",\"fps\":%.3f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f%s}\n",
             label(window.phase), window.phase == Phase::Game ? "true" : "false",
-            join_status(status), window.total, s.frames, s.fps,
-            s.p50_us / 1000., s.p99_us / 1000., s.max_us / 1000.) > 0;
+            join_status(status.phase), window.total, s.frames, s.fps,
+            s.p50_us / 1000., s.p99_us / 1000., s.max_us / 1000., observations) > 0;
         if (close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) {
             written = window.total;
             last_status = status;
@@ -81,6 +89,7 @@ Clock::time_point next;
 void stain_record(const char* path, bool save_game) {
     if (!path || path[0] != '/') return;
     latest.path = path;
+    stain::join::enabled = save_game;
     if (save_game)
         gameplay.path = latest.path.substr(0, latest.path.rfind('/') + 1) + "game.json";
 }
@@ -101,7 +110,7 @@ void stain_present() {
     const auto total = presents.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto elapsed = now - previous;
     previous = now;
-    if (total == 1 || current != previous_state) {
+    if (total == 1 || current.phase != previous_state.phase || current.attempt != previous_state.attempt) {
         previous_state = current;
         intervals = 0;
         return;
@@ -131,6 +140,6 @@ void stain_checkpoint(bool finish) {
     }
     // An exit can arrive after the last present. Preserve the measured phase
     // while reporting the current outcome, even if no further frames arrive.
-    latest.publish(inside.total > outside.total ? inside : outside, stain_frame_state().phase);
-    gameplay.publish(inside, Phase::Game);
+    latest.publish(inside.total > outside.total ? inside : outside, stain_frame_state(), stain::join::enabled);
+    gameplay.publish(inside, {Phase::Game});
 }
