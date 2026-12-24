@@ -1,0 +1,16 @@
+#pragma once
+
+union SDL_Event;
+
+// Main thread only. Pass requested dimensions (zero for default), receive
+// actual pixel dimensions. Stop rendering and destroy surfaces before close.
+void* stain_display(int* width, int* height);
+// Current monitor mode, in Hz. Returns zero if the refresh rate is unknown.
+float stain_display_refresh_rate();
+// Forward SDL coordinates unchanged. The input adapter converts absolute and
+// relative pointer coordinates from window units to framebuffer pixels once.
+void stain_on_event(void (*handler)(const SDL_Event&));
+bool stain_pump();
+void stain_display_close();
+
+void* stain_graphics(const char* name);

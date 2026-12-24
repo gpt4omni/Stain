@@ -1,0 +1,229 @@
+#include "jni_vm.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <thread>
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "line %d failed %s\n", __LINE__, #expr); \
+    std::abort(); \
+} } while (false)
+
+using std::string_view;
+constexpr auto fixture = "test/Fixture";
+
+jvalue stain_call(JNIEnv* e, jobject obj, const char* owner, const char* method,
+                  const char* sig, const jvalue* args) {
+    CHECK(string_view(owner) == fixture);
+    auto cls = e->FindClass(fixture);
+    string_view name(method);
+    if (name == "initial") {
+        CHECK(args == nullptr && string_view(sig) == "I");
+        return {.i = 19};
+    }
+    if (name == "<init>") {
+        e->SetIntField(obj, e->GetFieldID(cls, "initial", "I"), args[0].i);
+        return {.j = 0};
+    }
+    if (name == "mix") {
+        CHECK(obj == cls);
+        CHECK(args[0].z && args[1].b == -1 && args[2].c == 65535 && args[3].s == -2);
+        CHECK(args[4].i == 37 && args[5].j == (jlong(1) << 42));
+        CHECK(args[6].f == 2.5 && args[7].d == -0.5);
+        CHECK(string_view(stain_class(args[8].l)) == "[[I");
+        CHECK(args[9].l == cls);
+        return {.d = 3.25};
+    }
+    if (name == "many") {
+        for (int i = 0; i < 17; ++i) CHECK(args[i].i == i);
+        return {.i = args[16].i};
+    }
+    CHECK(name == "self");
+    CHECK(!args);
+    return {.l = obj};
+}
+
+static void check_dispatch(JNIEnv* e, jclass c) {
+    auto init = e->GetMethodID(c, "<init>", "(I)V");
+    auto obj = e->NewObject(c, init, 71);
+    CHECK(e->GetObjectClass(obj) == c && e->IsInstanceOf(obj, c));
+    CHECK(e->GetObjectClass(c) == e->FindClass("java/lang/Class"));
+    auto field = e->GetFieldID(c, "initial", "I");
+    CHECK(e->FromReflectedField(e->ToReflectedField(c, field, JNI_FALSE)) == field);
+    CHECK(e->FromReflectedMethod(e->ToReflectedMethod(c, init, JNI_FALSE)) == init);
+    CHECK(e->GetIntField(obj, field) == 71);
+    CHECK(e->GetIntField(stain_object(fixture), field) == 19);
+    auto ref = e->GetStaticFieldID(c, "instance", "Ljava/lang/Object;");
+    e->SetStaticObjectField(c, ref, obj);
+    CHECK(e->GetStaticObjectField(c, ref) == obj);
+    auto self = e->GetMethodID(c, "self", "()Ljava/lang/Object;");
+    CHECK(e->CallObjectMethodA(obj, self, nullptr) == obj);
+    CHECK(e->CallNonvirtualObjectMethod(obj, c, self) == obj);
+    CHECK(e->functions->CallObjectMethod(e, obj, self) == obj);
+    auto mix = e->GetStaticMethodID(c, "mix", "(ZBCSIJFD[[ILjava/lang/Class;)D");
+    auto matrix = e->NewObjectArray(1, e->FindClass("[I"), nullptr);
+    CHECK(e->CallStaticDoubleMethod(c, mix, 1, -1, 65535, -2, 37, jlong(1) << 42,
+                                    2.5f, -0.5, matrix, c) == 3.25);
+    // Call the C table directly with narrow JNI values and default promotions.
+    CHECK(e->functions->CallStaticDoubleMethod(e, c, mix, jboolean(1), jbyte(-1),
+        jchar(65535), jshort(-2), jint(37), jlong(1) << 42, jfloat(2.5), jdouble(-0.5),
+        jobject(matrix), jobject(c)) == 3.25);
+    auto many = e->GetMethodID(c, "many", "(IIIIIIIIIIIIIIIII)I");
+    CHECK(e->CallIntMethod(obj, many, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+                           10, 11, 12, 13, 14, 15, 16) == 16);
+}
+
+static void check_temporary_string(JNIEnv* e) {
+    auto s = e->NewStringUTF("sample text for fixture €");
+    auto first = static_cast<jstring>(e->NewGlobalRef(s));
+    auto second = static_cast<jstring>(e->NewGlobalRef(s));
+    stain_release_string(s);
+    e->DeleteGlobalRef(first);
+    CHECK(e->GetObjectRefType(second) == JNIGlobalRefType);
+    auto utf = e->GetStringUTFChars(second, nullptr);
+    auto wide = e->GetStringChars(second, nullptr);
+    auto critical = e->GetStringCritical(second, nullptr);
+    std::thread worker([=] {
+        auto env = stain_env();
+        CHECK(env->GetStringLength(second) == 25);
+        env->DeleteGlobalRef(second);
+        CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    worker.join();
+    CHECK(string_view(utf) == "sample text for fixture €");
+    e->ReleaseStringUTFChars(s, utf);
+    CHECK(wide[24] == 0x20ac);
+    e->ReleaseStringChars(s, wide);
+    CHECK(critical[0] == 's');
+    e->ReleaseStringCritical(s, critical);
+    CHECK(e->GetObjectRefType(s) == JNIInvalidRefType);
+
+    s = e->NewStringUTF("x");
+    utf = e->GetStringUTFChars(s, nullptr);
+    stain_release_string(s);
+    CHECK(utf[0] == 'x');
+    e->ReleaseStringUTFChars(s, utf);
+    CHECK(e->GetObjectRefType(s) == JNIInvalidRefType);
+
+    s = e->NewStringUTF("");
+    stain_release_string(s);
+    CHECK(e->GetObjectRefType(s) == JNIInvalidRefType);
+}
+
+static void check_temporary_bytes(JNIEnv* e) {
+    auto text = e->NewStringUTF("abc");
+    auto a = stain_temporary_byte_array(3, text);
+    auto p = e->GetByteArrayElements(a, nullptr);
+    std::memcpy(p, "abc", 3);
+    e->ReleaseByteArrayElements(a, p, 0);
+    auto global = static_cast<jbyteArray>(e->NewGlobalRef(a));
+    e->DeleteLocalRef(a);
+    auto critical = e->GetPrimitiveArrayCritical(global, nullptr);
+    auto b = stain_temporary_byte_array(1, text);
+    auto c = stain_temporary_byte_array(0, text);
+    auto d = stain_temporary_byte_array(1, text);
+    auto bytes = e->GetByteArrayElements(d, nullptr);
+    stain_release_string(text);
+    CHECK(e->GetObjectRefType(text) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(b) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(c) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(global) == JNIGlobalRefType);
+    jbyte out[3]{};
+    e->GetByteArrayRegion(global, 0, 3, out);
+    CHECK(!std::memcmp(out, "abc", 3));
+    e->DeleteGlobalRef(global);
+    CHECK(!std::memcmp(critical, "abc", 3));
+    e->ReleasePrimitiveArrayCritical(global, critical, 0);
+    CHECK(e->GetObjectRefType(global) == JNIInvalidRefType);
+    CHECK(bytes[0] == 0);
+    e->ReleaseByteArrayElements(d, bytes, 0);
+    CHECK(e->GetObjectRefType(d) == JNIInvalidRefType);
+
+    auto persistent = e->NewStringUTF("fixture");
+    auto local = stain_temporary_byte_array(7, persistent);
+    e->DeleteLocalRef(local);
+    CHECK(e->GetObjectRefType(local) == JNIInvalidRefType);
+    CHECK(e->GetStringLength(persistent) == 7);
+}
+
+static void check_data(JNIEnv* e) {
+    const jchar chars[] = {'a', 0, 0x07ff, 0x20ac, 0xd83d, 0xde00};
+    auto s = e->NewString(chars, 6);
+    CHECK(e->GetStringLength(s) == 6 && e->GetStringUTFLength(s) == 14);
+    auto utf = e->GetStringUTFChars(s, nullptr);
+    CHECK(std::strlen(utf) == 14);
+    auto roundtrip = e->NewStringUTF(utf);
+    e->ReleaseStringUTFChars(s, utf);
+    auto raw = e->GetStringCritical(roundtrip, nullptr);
+    CHECK(std::memcmp(raw, chars, sizeof(chars)) == 0);
+    e->ReleaseStringCritical(roundtrip, raw);
+    char part[4] = {};
+    e->GetStringUTFRegion(s, 3, 1, part);
+    CHECK(string_view(part) == "€");
+
+    auto a = e->NewIntArray(3);
+    jint values[] = {8, -2};
+    e->SetIntArrayRegion(a, 1, 2, values);
+    jboolean copy = JNI_TRUE;
+    auto p = e->GetIntArrayElements(a, &copy);
+    CHECK(!copy && p[0] == 0 && p[1] == 8 && p[2] == -2);
+    p[0] = 99;
+    e->ReleaseIntArrayElements(a, p, 0);
+    e->GetIntArrayRegion(a, 0, 2, values);
+    CHECK(values[0] == 99 && values[1] == 8);
+    e->SetIntArrayRegion(a, 2, 2, values);
+    CHECK(e->ExceptionCheck());
+    e->ExceptionClear();
+    auto objs = e->NewObjectArray(2, e->GetObjectClass(s), s);
+    e->SetObjectArrayElement(objs, 1, roundtrip);
+    CHECK(e->GetObjectArrayElement(objs, 0) == s && e->GetObjectArrayElement(objs, 1) == roundtrip);
+    auto buffer = e->NewDirectByteBuffer(values, sizeof(values));
+    CHECK(e->GetDirectBufferAddress(buffer) == values && e->GetDirectBufferCapacity(buffer) == sizeof(values));
+    CHECK(e->GetDirectBufferCapacity(s) == -1);
+}
+
+static void check_threads(JNIEnv* e, jclass c) {
+    JavaVM* vm{};
+    CHECK(e->GetJavaVM(&vm) == JNI_OK && vm == stain_vm());
+    e->ThrowNew(e->FindClass("test/Error"), "fixture");
+    std::thread worker([=] {
+        void* ptr{};
+        CHECK(vm->GetEnv(&ptr, JNI_VERSION_1_6) == JNI_EDETACHED);
+        CHECK(vm->AttachCurrentThread(&ptr, nullptr) == JNI_OK && ptr && ptr != e);
+        auto local = static_cast<JNIEnv*>(ptr);
+        CHECK(local == stain_env() && !local->ExceptionCheck());
+        CHECK(local->FindClass(fixture) == c);
+        CHECK(local->MonitorEnter(c) == JNI_OK);
+        CHECK(local->MonitorExit(c) == JNI_OK);
+        CHECK(vm->DetachCurrentThread() == JNI_OK);
+        CHECK(vm->GetEnv(&ptr, JNI_VERSION_1_6) == JNI_EDETACHED);
+    });
+    worker.join();
+    CHECK(e->ExceptionCheck());
+    e->ExceptionClear();
+}
+
+int main() {
+    auto e = stain_env();
+    auto c = e->FindClass(fixture);
+    check_dispatch(e, c);
+    check_data(e);
+    check_temporary_string(e);
+    check_temporary_bytes(e);
+    check_threads(e, c);
+    CHECK(!e->DefineClass(fixture, nullptr, nullptr, 0));
+    CHECK(e->ExceptionCheck());
+    e->ExceptionClear();
+    char name[] = "foo", sig[] = "()V", other[] = "(I)V";
+    auto addr = reinterpret_cast<void*>(+[](JNIEnv*, jobject) {});
+    auto addr2 = reinterpret_cast<void*>(+[](JNIEnv*, jobject, jint) {});
+    JNINativeMethod native[]{ {name, sig, addr}, {name, other, addr2} };
+    CHECK(e->RegisterNatives(c, native, 1) == JNI_OK);
+    CHECK(stain_native(fixture, name) == addr);
+    CHECK(e->RegisterNatives(c, native, 2) == JNI_OK);
+    CHECK(!stain_native(fixture, name));
+    CHECK(stain_native(fixture, name, other) == addr2);
+    CHECK(e->UnregisterNatives(c) == JNI_OK && !stain_native(fixture, name, other));
+}

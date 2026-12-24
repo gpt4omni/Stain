@@ -1,0 +1,433 @@
+#include "looper.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
+
+namespace {
+constexpr uint64_t wake_key = 0, frame_key = 1;
+constexpr int64_t second = 1'000'000'000;
+std::mutex clocks_mutex;
+std::vector<std::weak_ptr<AChoreographer>> clocks;
+int64_t display_period = (second + 30) / 60;
+
+int64_t now_ns() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * second + t.tv_nsec;
+}
+
+bool watch(int epoll, int fd, uint64_t key) {
+    epoll_event event{EPOLLIN, {.u64 = key}};
+    return fd >= 0 && epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event) == 0;
+}
+
+bool consume(int fd) {
+    uint64_t value;
+    ssize_t n;
+    do {
+        n = read(fd, &value, sizeof(value));
+    } while (n < 0 && errno == EINTR);
+    return n == sizeof(value);
+}
+
+int android_events(uint32_t events) {
+    int result = 0;
+    if (events & EPOLLIN) result |= ALOOPER_EVENT_INPUT;
+    if (events & EPOLLOUT) result |= ALOOPER_EVENT_OUTPUT;
+    if (events & EPOLLERR) result |= ALOOPER_EVENT_ERROR;
+    if (events & EPOLLHUP) result |= ALOOPER_EVENT_HANGUP;
+    return result;
+}
+}  // namespace
+
+struct AChoreographerFrameCallbackData {
+    int64_t timestamp;
+    int64_t period;
+};
+
+struct AChoreographer {
+    struct Frame {
+        int64_t earliest;
+        void* data;
+        AChoreographer_frameCallback64 frame;
+        AChoreographer_vsyncCallback vsync;
+    };
+    struct Listener {
+        AChoreographer_refreshRateCallback callback;
+        void* data;
+        bool pending;
+    };
+
+    int timer = -1;
+    int64_t period = 0;  // Read under either lock, updated under both.
+    std::mutex mutex;
+    std::vector<Frame> frames;
+    // Serialize unregistration with delivery, allowing self-unregistration.
+    std::recursive_mutex listeners_mutex;
+    std::vector<Listener> listeners;
+
+    ~AChoreographer() {
+        if (timer >= 0) close(timer);
+    }
+
+    // Keep requests in monotonic time so a mode change can reschedule the
+    // next tick without rounding a delayed request to the old display rate.
+    void arm() {
+        const auto target = (frames.front().earliest / period + 1) * period;
+        itimerspec spec{};
+        spec.it_value = {target / second, target % second};
+        timerfd_settime(timer, TFD_TIMER_ABSTIME, &spec, nullptr);
+    }
+
+    void post(AChoreographer_frameCallback64 frame, AChoreographer_vsyncCallback vsync,
+              void* data, int64_t delay_ms = 0) {
+        const auto earliest = now_ns() + std::clamp<int64_t>(delay_ms, 0, UINT32_MAX) * 1'000'000;
+        std::lock_guard lock(mutex);
+        auto it = std::upper_bound(frames.begin(), frames.end(), earliest,
+                                   [](int64_t t, const Frame& f) { return t < f.earliest; });
+        bool first = it == frames.begin();
+        frames.insert(it, Frame{earliest, data, frame, vsync});
+        if (first) arm();
+    }
+
+    void set_period(int64_t next) {
+        std::lock_guard guard(listeners_mutex);
+        {
+            std::lock_guard lock(mutex);
+            if (period == next) return;
+            period = next;
+            if (!frames.empty()) arm();
+        }
+        for (auto& listener : listeners) {
+            if (listener.pending) continue;
+            listener.pending = true;
+            post(nullptr, nullptr, nullptr);
+        }
+    }
+
+    bool dispatch() {
+        std::vector<Frame> due;
+        std::unique_lock lock(mutex);
+        if (!consume(timer)) return false;
+        const AChoreographerFrameCallbackData info{now_ns() / period * period, period};
+        auto end = std::lower_bound(frames.begin(), frames.end(), info.timestamp,
+                                    [](const Frame& f, int64_t t) { return f.earliest < t; });
+        due.assign(frames.begin(), end);
+        frames.erase(frames.begin(), end);
+        if (!frames.empty()) arm();
+        lock.unlock();
+
+        bool called = false;
+        for (const auto& f : due) {
+            if (f.frame) {
+                f.frame(info.timestamp, f.data);
+            } else if (f.vsync) {
+                f.vsync(&info, f.data);
+            } else {
+                std::lock_guard guard(listeners_mutex);
+                auto it = std::find_if(listeners.begin(), listeners.end(),
+                                       [](const Listener& l) { return l.pending; });
+                if (it == listeners.end()) continue;
+                it->pending = false;
+                auto listener = *it;
+                listener.callback(period, listener.data);
+            }
+            called = true;
+        }
+        return called;
+    }
+};
+
+void stain_looper_set_refresh_rate(float hz) {
+    if (!(hz >= 1.0f && hz <= second)) hz = 60.0f;
+    if (hz == stain_refresh_rate()) return;
+    const auto period = static_cast<int64_t>(double(second) / hz + 0.5);
+    std::vector<std::shared_ptr<AChoreographer>> active;
+    {
+        std::lock_guard lock(clocks_mutex);
+        stain::display_hz.store(hz, std::memory_order_relaxed);
+        display_period = period;
+        for (auto& clock : clocks)
+            if (auto c = clock.lock()) active.push_back(std::move(c));
+    }
+    for (auto& c : active) c->set_period(period);
+}
+
+struct ALooper {
+    struct Registration {
+        uint64_t key;
+        int ident;
+        ALooper_callbackFunc callback;
+        void* data;
+    };
+    std::atomic<unsigned> refs{1};
+    int epoll = epoll_create1(EPOLL_CLOEXEC);
+    int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    bool allow_ids = false;
+    std::mutex mutex;
+    std::unordered_map<int, Registration> registrations;
+    uint32_t generation = 0;
+    std::deque<epoll_event> pending;
+    std::shared_ptr<AChoreographer> choreographer;
+
+    ~ALooper() {
+        if (wake >= 0) close(wake);
+        if (epoll >= 0) close(epoll);
+    }
+
+    // A new generation prevents stale readiness or a retiring callback from
+    // acting on another registration when an fd is replaced or recycled.
+    bool lookup(uint64_t key, Registration& out) {
+        std::lock_guard lock(mutex);
+        auto it = registrations.find(static_cast<int>(key));
+        if (it == registrations.end() || it->second.key != key) return false;
+        out = it->second;
+        return true;
+    }
+
+    int remove(int fd, uint64_t key = 0) {
+        std::lock_guard lock(mutex);
+        auto it = registrations.find(fd);
+        if (it == registrations.end() || (key && it->second.key != key)) return 0;
+        registrations.erase(it);
+        if (epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != EBADF && errno != ENOENT)
+            return -1;
+        return 1;
+    }
+};
+
+namespace {
+thread_local std::unique_ptr<ALooper, decltype(&ALooper_release)> current(nullptr, ALooper_release);
+}
+
+ALooper* ALooper_forThread() {
+    return current.get();
+}
+
+ALooper* ALooper_prepare(int opts) {
+    if (!current) {
+        auto l = std::make_unique<ALooper>();
+        if (!watch(l->epoll, l->wake, wake_key)) return nullptr;
+        l->allow_ids = opts & ALOOPER_PREPARE_ALLOW_NON_CALLBACKS;
+        current.reset(l.release());
+    }
+    return current.get();
+}
+
+void ALooper_acquire(ALooper* l) {
+    if (l) l->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ALooper_release(ALooper* l) {
+    if (l && l->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete l;
+}
+
+void ALooper_wake(ALooper* l) {
+    if (!l) return;
+    while (eventfd_write(l->wake, 1) < 0 && errno == EINTR) {}
+}
+
+int ALooper_addFd(ALooper* l, int fd, int ident, int events, ALooper_callbackFunc callback, void* data) {
+    if (!l || fd < 0 || (!callback && (!l->allow_ids || ident < 0))) return -1;
+    std::lock_guard lock(l->mutex);
+    if (++l->generation == 0) ++l->generation;
+    uint64_t key = uint64_t(l->generation) << 32 | uint32_t(fd);
+    epoll_event event{0, {.u64 = key}};
+    if (events & ALOOPER_EVENT_INPUT) event.events |= EPOLLIN;
+    if (events & ALOOPER_EVENT_OUTPUT) event.events |= EPOLLOUT;
+    int op = l->registrations.contains(fd) ? EPOLL_CTL_MOD : EPOLL_CTL_ADD;
+    if (epoll_ctl(l->epoll, op, fd, &event) < 0) {
+        if (op != EPOLL_CTL_MOD || errno != ENOENT ||
+            epoll_ctl(l->epoll, EPOLL_CTL_ADD, fd, &event) < 0) return -1;
+    }
+    l->registrations[fd] = {key, ident, callback, data};
+    return 1;
+}
+
+int ALooper_removeFd(ALooper* l, int fd) {
+    return l ? l->remove(fd) : -1;
+}
+
+int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
+    if (fd) *fd = 0;
+    if (events) *events = 0;
+    if (data) *data = nullptr;
+    auto* l = current.get();
+    if (!l) return ALOOPER_POLL_ERROR;
+
+    // Return one non-callback identifier at a time. Revalidate queued events
+    // because callbacks may have removed an fd during this same poll.
+    auto take_pending = [&]() -> int {
+        while (!l->pending.empty()) {
+            auto event = l->pending.front();
+            l->pending.pop_front();
+            ALooper::Registration r;
+            if (!l->lookup(event.data.u64, r)) continue;
+            if (fd) *fd = static_cast<int>(event.data.u64);
+            if (events) *events = android_events(event.events);
+            if (data) *data = r.data;
+            return r.ident;
+        }
+        return -1;
+    };
+    if (int ident = take_pending(); ident >= 0) return ident;
+
+    epoll_event ready[32];
+    int count = epoll_wait(l->epoll, ready, std::size(ready), timeout_ms);
+    if (count < 0) return errno == EINTR ? ALOOPER_POLL_WAKE : ALOOPER_POLL_ERROR;
+    if (!count) return ALOOPER_POLL_TIMEOUT;
+    bool callbacks = false, frame = false;
+    for (int i = 0; i < count; ++i) {
+        uint64_t key = ready[i].data.u64;
+        if (key == wake_key) {
+            consume(l->wake);
+        } else if (key == frame_key) {
+            frame = true;
+        } else {
+            ALooper::Registration r;
+            if (!l->lookup(key, r)) continue;
+            if (!r.callback) {
+                l->pending.push_back(ready[i]);
+                continue;
+            }
+            callbacks = true;
+            int number = static_cast<int>(key);
+            if (!r.callback(number, android_events(ready[i].events), r.data))
+                l->remove(number, key);
+        }
+    }
+    // Handle input callbacks before presenting the next frame.
+    if (frame && l->choreographer->dispatch()) callbacks = true;
+    if (int ident = take_pending(); ident >= 0) return ident;
+    return callbacks ? ALOOPER_POLL_CALLBACK : ALOOPER_POLL_WAKE;
+}
+
+int ALooper_pollAll(int timeout_ms, int* fd, int* events, void** data) {
+    using namespace std::chrono;
+    const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
+    for (;;) {
+        int result = ALooper_pollOnce(timeout_ms, fd, events, data);
+        if (result != ALOOPER_POLL_CALLBACK) return result;
+        if (timeout_ms > 0) {
+            auto left = ceil<milliseconds>(deadline - steady_clock::now());
+            if (left.count() <= 0) return ALOOPER_POLL_TIMEOUT;
+            timeout_ms = static_cast<int>(left.count());
+        }
+    }
+}
+
+AChoreographer* AChoreographer_getInstance() {
+    if (!current) return nullptr;
+    auto& c = current->choreographer;
+    if (!c) {
+        int fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (!watch(current->epoll, fd, frame_key)) {
+            if (fd >= 0) close(fd);
+            return nullptr;
+        }
+        c = std::make_shared<AChoreographer>();
+        c->timer = fd;
+        std::lock_guard lock(clocks_mutex);
+        c->period = display_period;
+        std::erase_if(clocks, [](const auto& clock) { return clock.expired(); });
+        clocks.push_back(c);
+    }
+    return c.get();
+}
+
+void AChoreographer_postFrameCallback(AChoreographer* c, AChoreographer_frameCallback cb, void* data) {
+    if (c && cb) c->post(cb, nullptr, data);
+}
+
+void AChoreographer_postFrameCallbackDelayed(AChoreographer* c, AChoreographer_frameCallback cb,
+                                             void* data, long delay_ms) {
+    if (c && cb) c->post(cb, nullptr, data, delay_ms);
+}
+
+void AChoreographer_postFrameCallback64(AChoreographer* c, AChoreographer_frameCallback64 cb, void* data) {
+    if (c && cb) c->post(cb, nullptr, data);
+}
+
+void AChoreographer_postFrameCallbackDelayed64(AChoreographer* c, AChoreographer_frameCallback64 cb,
+                                               void* data, uint32_t delay_ms) {
+    if (c && cb) c->post(cb, nullptr, data, delay_ms);
+}
+
+void AChoreographer_postVsyncCallback(AChoreographer* c, AChoreographer_vsyncCallback cb, void* data) {
+    if (c && cb) c->post(nullptr, cb, data);
+}
+
+void AChoreographer_registerRefreshRateCallback(AChoreographer* c, AChoreographer_refreshRateCallback cb,
+                                                void* data) {
+    if (!c || !cb) return;
+    std::lock_guard guard(c->listeners_mutex);
+    for (auto& l : c->listeners)
+        if (l.callback == cb && l.data == data) return;
+    c->listeners.push_back({cb, data, true});
+    c->post(nullptr, nullptr, nullptr);
+}
+
+void AChoreographer_unregisterRefreshRateCallback(AChoreographer* c, AChoreographer_refreshRateCallback cb,
+                                                  void* data) {
+    if (!c) return;
+    std::lock_guard guard(c->listeners_mutex);
+    std::erase_if(c->listeners, [&](auto& l) { return l.callback == cb && l.data == data; });
+}
+
+using FrameData = AChoreographerFrameCallbackData;
+
+int64_t AChoreographerFrameCallbackData_getFrameTimeNanos(const FrameData* f) { return f->timestamp; }
+size_t AChoreographerFrameCallbackData_getFrameTimelinesLength(const FrameData*) { return 1; }
+size_t AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(const FrameData*) { return 0; }
+int64_t AChoreographerFrameCallbackData_getFrameTimelineVsyncId(const FrameData* f, size_t) {
+    return f->timestamp / f->period;
+}
+int64_t AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(const FrameData* f, size_t) {
+    return f->timestamp + f->period;
+}
+int64_t AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(const FrameData* f, size_t) {
+    return f->timestamp + f->period;
+}
+
+void* stain_looper(const char* name) {
+    if (!name || name[0] != 'A') return nullptr;
+#define RESOLVE(fn) if (!std::strcmp(name, #fn)) return reinterpret_cast<void*>(&fn)
+    RESOLVE(ALooper_prepare);
+    RESOLVE(ALooper_forThread);
+    RESOLVE(ALooper_acquire);
+    RESOLVE(ALooper_release);
+    RESOLVE(ALooper_wake);
+    RESOLVE(ALooper_addFd);
+    RESOLVE(ALooper_removeFd);
+    RESOLVE(ALooper_pollOnce);
+    RESOLVE(ALooper_pollAll);
+    RESOLVE(AChoreographer_getInstance);
+    RESOLVE(AChoreographer_postFrameCallback);
+    RESOLVE(AChoreographer_postFrameCallbackDelayed);
+    RESOLVE(AChoreographer_postFrameCallback64);
+    RESOLVE(AChoreographer_postFrameCallbackDelayed64);
+    RESOLVE(AChoreographer_postVsyncCallback);
+    RESOLVE(AChoreographer_registerRefreshRateCallback);
+    RESOLVE(AChoreographer_unregisterRefreshRateCallback);
+    RESOLVE(AChoreographerFrameCallbackData_getFrameTimeNanos);
+    RESOLVE(AChoreographerFrameCallbackData_getFrameTimelinesLength);
+    RESOLVE(AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex);
+    RESOLVE(AChoreographerFrameCallbackData_getFrameTimelineVsyncId);
+    RESOLVE(AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos);
+    RESOLVE(AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos);
+#undef RESOLVE
+    return nullptr;
+}

@@ -1,0 +1,227 @@
+#include "display.h"
+#include "extent.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(condition) do { if (!(condition)) { \
+    std::fprintf(stderr, "display:%d: %s failed\n", __LINE__, #condition); \
+    std::exit(1); \
+} } while (false)
+
+static int frames;
+void stain_present() { ++frames; }
+
+// Exercise the queue result handling in the default, GPU-free test.
+static int queue_result;
+extern "C" int vkQueuePresentKHR(void*, const void*) { return queue_result; }
+
+template<typename T> T lookup(const char* name) {
+    void* p = stain_graphics(name);
+    CHECK(p);
+    return reinterpret_cast<T>(p);
+}
+
+static void test_extents() {
+    constexpr stain::Extent dynamic{UINT32_MAX, UINT32_MAX};
+    stain::SurfaceCapabilities caps{};
+    caps.minimum = {64, 32};
+    caps.maximum = {4096, 2160};
+    caps.current = dynamic;
+    stain::resolve_extent(caps, {1920, 1080});
+    CHECK(caps.current.width == 1920 && caps.current.height == 1080);
+
+    caps.current = dynamic;
+    stain::resolve_extent(caps, {1, 3000});
+    CHECK(caps.current.width == 64 && caps.current.height == 2160);
+    caps.current = dynamic;
+    stain::resolve_extent(caps, {5000, 0});
+    CHECK(caps.current.width == 4096 && caps.current.height == 32);
+
+    // Fixed extents, including a minimized window, belong to the driver.
+    for (auto fixed : {stain::Extent{800, 600}, stain::Extent{0, 0}}) {
+        caps.current = fixed;
+        stain::resolve_extent(caps, {1280, 720});
+        CHECK(caps.current.width == fixed.width && caps.current.height == fixed.height);
+    }
+}
+
+static void test_present_count() {
+    auto present = lookup<int (*)(void*, const void*)>("vkQueuePresentKHR");
+    auto swap = lookup<decltype(&eglSwapBuffers)>("eglSwapBuffers");
+    int before = frames;
+    queue_result = -1000001004; // VK_ERROR_OUT_OF_DATE_KHR
+    CHECK(present(nullptr, nullptr) == queue_result && frames == before);
+    queue_result = 0; // VK_SUCCESS
+    CHECK(present(nullptr, nullptr) == queue_result && frames == before + 1);
+    queue_result = 1000001003; // VK_SUBOPTIMAL_KHR still presented
+    CHECK(present(nullptr, nullptr) == queue_result && frames == before + 2);
+    CHECK(!swap(EGL_NO_DISPLAY, EGL_NO_SURFACE) && frames == before + 2);
+    eglGetError();
+}
+
+static void test_egl(void* window) {
+    auto display = lookup<EGLDisplay (*)(void*)>("eglGetDisplay")(nullptr);
+    CHECK(display);
+    auto platform = lookup<PFNEGLGETPLATFORMDISPLAYPROC>("eglGetPlatformDisplay");
+    CHECK(platform(EGL_PLATFORM_ANDROID_KHR, nullptr, nullptr) == display);
+    CHECK(eglInitialize(display, nullptr, nullptr));
+    const EGLint attrs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE,
+                            EGL_OPENGL_ES2_BIT, EGL_NONE};
+    EGLConfig config;
+    EGLint count;
+    CHECK(eglChooseConfig(display, attrs, &config, 1, &count) && count);
+    using Create = EGLSurface (*)(EGLDisplay, EGLConfig, void*, const EGLint*);
+    auto surface = lookup<Create>("eglCreateWindowSurface")(display, config, window, nullptr);
+    CHECK(surface);
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    auto context = eglCreateContext(display, config, nullptr, version);
+    CHECK(context && eglMakeCurrent(display, surface, surface, context));
+    lookup<decltype(&glClearColor)>("glClearColor")(1, 0, 0, 1);
+    lookup<decltype(&glClear)>("glClear")(GL_COLOR_BUFFER_BIT);
+    GLubyte pixel[4]{};
+    glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    CHECK(pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0);
+    auto get = lookup<decltype(&eglGetProcAddress)>("eglGetProcAddress");
+    auto swap = reinterpret_cast<decltype(&eglSwapBuffers)>(get("eglSwapBuffers"));
+    int before = frames;
+    CHECK(swap && swap(display, surface));
+    CHECK(frames == before + 1);
+    CHECK(!swap(display, EGL_NO_SURFACE) && frames == before + 1);
+    eglGetError();
+    CHECK(eglMakeCurrent(display, nullptr, nullptr, nullptr));
+    CHECK(eglDestroyContext(display, context));
+    CHECK(eglDestroySurface(display, surface));
+    auto create = lookup<PFNEGLCREATEPLATFORMWINDOWSURFACEPROC>("eglCreatePlatformWindowSurface");
+    surface = create(display, config, window, nullptr);
+    CHECK(surface && eglDestroySurface(display, surface));
+    CHECK(eglTerminate(display));
+}
+
+static void test_vulkan(void* window) {
+    using Proc = void (*)();
+    auto get = lookup<Proc (*)(VkInstance, const char*)>("vkGetInstanceProcAddr");
+    struct Extension { char name[256]; uint32_t version; };
+    using Enum = int (*)(const char*, uint32_t*, Extension*);
+    auto list = reinterpret_cast<Enum>(get(nullptr, "vkEnumerateInstanceExtensionProperties"));
+    uint32_t count{};
+    CHECK(list && !list(nullptr, &count, nullptr) && count);
+    std::vector<Extension> extensions(count);
+    CHECK(!list(nullptr, &count, extensions.data()));
+    bool android = false;
+    for (const auto& ext : extensions)
+        if (!std::strcmp(ext.name, "VK_KHR_android_surface")) android = true;
+    CHECK(android);
+    const char* names[] = {"VK_KHR_surface", "VK_KHR_android_surface"};
+    struct {
+        uint32_t type;
+        const void* next;
+        uint32_t flags;
+        const void* application;
+        uint32_t layer_count;
+        const char* const* layers;
+        uint32_t extension_count;
+        const char* const* extensions;
+    } instance_info{1, nullptr, 0, nullptr, 0, nullptr, 2, names};
+    using Create = int (*)(const void*, const void*, VkInstance*);
+    auto create = reinterpret_cast<Create>(get(nullptr, "vkCreateInstance"));
+    VkInstance instance{};
+    CHECK(create && !create(&instance_info, nullptr, &instance));
+    CHECK(!std::strcmp(names[1], "VK_KHR_android_surface"));
+    struct {
+        uint32_t type;
+        const void* next;
+        uint32_t flags;
+        void* window;
+    } surface_info{1000008000, nullptr, 0, window};
+    using Surface = int (*)(VkInstance, const void*, const void*, VkSurfaceKHR*);
+    auto create_surface = reinterpret_cast<Surface>(get(instance, "vkCreateAndroidSurfaceKHR"));
+    VkSurfaceKHR surface{};
+    CHECK(create_surface && !create_surface(instance, &surface_info, nullptr, &surface));
+    CHECK(surface);
+    using Devices = int (*)(VkInstance, uint32_t*, VkPhysicalDevice*);
+    using Caps = int (*)(VkPhysicalDevice, VkSurfaceKHR, stain::SurfaceCapabilities*);
+    auto devices = reinterpret_cast<Devices>(get(instance, "vkEnumeratePhysicalDevices"));
+    auto query = reinterpret_cast<Caps>(get(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    CHECK(devices && query && query == lookup<Caps>("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    CHECK(!devices(instance, &count, nullptr) && count);
+    std::vector<VkPhysicalDevice> gpu(count);
+    CHECK(!devices(instance, &count, gpu.data()));
+    stain::SurfaceCapabilities caps{};
+    CHECK(!query(gpu[0], surface, &caps));
+    CHECK(caps.current.width == uint32_t(lookup<int (*)(void*)>("ANativeWindow_getWidth")(window)));
+    CHECK(caps.current.height == uint32_t(lookup<int (*)(void*)>("ANativeWindow_getHeight")(window)));
+    lookup<void (*)(VkInstance, VkSurfaceKHR, const void*)>("vkDestroySurfaceKHR")(instance, surface, nullptr);
+    lookup<void (*)(VkInstance, const void*)>("vkDestroyInstance")(instance, nullptr);
+}
+
+int main(int argc, char** argv) {
+    test_extents();
+    test_present_count();
+    // The default test never opens a desktop window. Opt in on a private
+    // Xvfb/Wayland display with --egl and/or --vulkan for real driver tests.
+    if (argc == 1) setenv("SDL_VIDEO_DRIVER", "dummy", 1);
+    int x = 640, y = 360;
+    void* window = stain_display(&x, &y);
+    CHECK(window && x > 0 && y > 0);
+    int n = 0;
+    SDL_Window** windows = SDL_GetWindows(&n);
+    CHECK(windows && n == 1);
+    auto main_id = SDL_GetWindowID(windows[0]);
+    auto mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(windows[0]));
+    CHECK(stain_display_refresh_rate() == (mode ? mode->refresh_rate : 0));
+    SDL_free(windows);
+    CHECK(stain_display(nullptr, nullptr) == window);
+    auto from = lookup<void* (*)(void*, void*)>("ANativeWindow_fromSurface");
+    CHECK(from(nullptr, &x) == window && !from(nullptr, nullptr));
+    auto width = lookup<int (*)(void*)>("ANativeWindow_getWidth");
+    auto height = lookup<int (*)(void*)>("ANativeWindow_getHeight");
+    CHECK(width(window) == x && height(window) == y);
+    auto geometry = lookup<int (*)(void*, int, int, int)>("ANativeWindow_setBuffersGeometry");
+    CHECK(geometry(window, 0, y, 1) < 0);
+    CHECK(!geometry(window, x, y, 1));
+    CHECK(!stain_graphics("ANativeWindow_unknown") && !stain_graphics("unknown"));
+    CHECK(!stain_graphics("glob") && !stain_graphics("glUnknown"));
+    CHECK(stain_pump());
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--egl")) test_egl(window);
+        else if (!std::strcmp(argv[i], "--vulkan")) test_vulkan(window);
+        else return 2;
+    }
+    static bool resized;
+    static bool popup_event;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST &&
+            e.window.windowID == UINT32_MAX) popup_event = true;
+        if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) resized = true;
+    });
+    SDL_Event event{};
+    event.window.windowID = UINT32_MAX;
+    event.window.data1 = 321;
+    event.window.data2 = 123;
+    for (auto type : {SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, SDL_EVENT_WINDOW_FOCUS_LOST,
+                      SDL_EVENT_WINDOW_CLOSE_REQUESTED}) {
+        event.type = type;
+        CHECK(SDL_PushEvent(&event));
+    }
+    CHECK(stain_pump() && !popup_event && width(window) == x && height(window) == y);
+    event.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+    event.window.windowID = main_id;
+    CHECK(SDL_PushEvent(&event));
+    CHECK(stain_pump() && resized && width(window) == 321 && height(window) == 123);
+    event.type = SDL_EVENT_QUIT;
+    CHECK(SDL_PushEvent(&event));
+    CHECK(!stain_pump());
+    stain_display_close();
+    CHECK(stain_display_refresh_rate() == 0);
+    CHECK(!stain_pump());
+    std::puts("display tests passed");
+}

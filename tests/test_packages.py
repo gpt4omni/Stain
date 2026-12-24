@@ -85,7 +85,10 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.current.readlink(), Path("builds/42"))
         self.assertEqual((self.current / "libroblox.so").read_bytes(), HEADER)
         self.assertEqual({p.name for p in self.current.iterdir()},
-                         {"base.apk", "split_config.x86_64.apk", "libroblox.so", "verified.txt"})
+                         {"base.apk", "split_config.x86_64.apk", "libroblox.so", "verified.txt",
+                          "resources", "version.txt", "deflated.bin"})
+        self.assertEqual((self.current / "version.txt").read_text(), "2.3.4\n")
+        self.assertEqual((self.current / "deflated.bin").stat().st_size, 0)
         self.assert_receipt()
         self.assertFalse((self.root / "outside.so").exists())
         self.assertFalse((self.current / pkg.SPLIT).is_symlink())

@@ -1,0 +1,366 @@
+#include "display.h"
+#include "extent.h"
+#include "platform.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+#include <vector>
+
+namespace {
+// SDL supplies opaque Vulkan handles even with only the Vulkan loader installed.
+// These are the x86-64 ABI structures needed for the surface translation.
+struct InstanceInfo {
+    uint32_t type;
+    const void* next;
+    uint32_t flags;
+    const void* application;
+    uint32_t layer_count;
+    const char* const* layers;
+    uint32_t extension_count;
+    const char* const* extensions;
+};
+struct Extension { char name[256]; uint32_t version; };
+struct AndroidSurface {
+    uint32_t type;
+    const void* next;
+    uint32_t flags;
+    void* window;
+};
+static_assert(sizeof(InstanceInfo) == 64 && sizeof(Extension) == 260 &&
+              sizeof(AndroidSurface) == 32);
+using Proc = void (*)();
+extern "C" {
+int vkEnumerateInstanceExtensionProperties(const char*, uint32_t*, Extension*);
+int vkCreateInstance(const InstanceInfo*, const VkAllocationCallbacks*, VkInstance*);
+Proc vkGetInstanceProcAddr(VkInstance, const char*);
+Proc vkGetDeviceProcAddr(void*, const char*);
+int vkQueuePresentKHR(void*, const void*);
+int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, stain::SurfaceCapabilities*);
+}
+
+struct Display {
+    SDL_Window* window = nullptr;
+    // The render thread must not observe half of a resize.
+    std::atomic<stain::Extent> pixels{};
+    std::atomic<float> refresh_rate{};
+    std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
+    const char* wsi = nullptr;
+    const char* create_wsi = nullptr;
+    EGLenum platform{};
+    void* connection = nullptr;
+    uintptr_t drawable{};
+} screen;
+void (*on_event)(const SDL_Event&);
+
+void update_refresh_rate() {
+    auto display = SDL_GetDisplayForWindow(screen.window);
+    auto mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    screen.refresh_rate = mode ? mode->refresh_rate : 0;
+}
+
+// The activity owns the only window, which outlives guest references.
+void retain_window(void*) {}
+void* from_surface(void*, void* surface) {
+    return surface && screen.window ? &screen : nullptr;
+}
+int width(void* w) { return w == &screen ? int(screen.pixels.load().width) : -EINVAL; }
+int height(void* w) { return w == &screen ? int(screen.pixels.load().height) : -EINVAL; }
+int format(void* w) { return w == &screen ? screen.format.load() : -EINVAL; }
+int geometry(void* w, int x, int y, int fmt) {
+    if (w != &screen || x < 0 || y < 0 || (!x != !y)) return -EINVAL;
+    auto size = screen.pixels.load();
+    if (x && (x != int(size.width) || y != int(size.height))) return -ENOTSUP;
+    screen.format = fmt ? fmt : 1;
+    return 0;
+}
+
+constexpr auto android_wsi = "VK_KHR_android_surface";
+int extensions(const char* layer, uint32_t* count, Extension* items) {
+    int status = vkEnumerateInstanceExtensionProperties(layer, count, items);
+    if (status >= 0 && !layer && items && screen.wsi) {
+        for (uint32_t i = 0; i < *count; ++i) {
+            if (!std::strcmp(items[i].name, screen.wsi))
+                items[i] = {"VK_KHR_android_surface", 6};
+        }
+    }
+    return status;
+}
+
+int create_instance(const InstanceInfo* requested, const VkAllocationCallbacks* alloc,
+                    VkInstance* instance) {
+    InstanceInfo info = *requested;
+    std::vector<const char*> names;
+    for (uint32_t i = 0; i < info.extension_count; ++i) {
+        auto name = info.extensions[i];
+        if (!std::strcmp(name, android_wsi)) {
+            if (!screen.wsi) return -7; // VK_ERROR_EXTENSION_NOT_PRESENT
+            name = screen.wsi;
+        }
+        names.push_back(name);
+    }
+    info.extensions = names.data();
+    return vkCreateInstance(&info, alloc, instance);
+}
+
+int create_surface(VkInstance instance, const AndroidSurface* info,
+                   const VkAllocationCallbacks* alloc, VkSurfaceKHR* out) {
+    if (!info || info->window != &screen || !screen.window || !screen.wsi)
+        return -1000000000; // VK_ERROR_SURFACE_LOST_KHR
+    if (!SDL_Vulkan_CreateSurface(screen.window, instance, alloc, out)) {
+        std::fprintf(stderr, "Stain: Vulkan surface: %s\n", SDL_GetError());
+        return -3; // VK_ERROR_INITIALIZATION_FAILED
+    }
+    return 0;
+}
+
+int capabilities(VkPhysicalDevice device, VkSurfaceKHR surface, stain::SurfaceCapabilities* caps) {
+    int result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(device, surface, caps);
+    if (result == 0) stain::resolve_extent(*caps, screen.pixels.load());
+    return result;
+}
+
+int present(void* queue, const void* info) {
+    int result = vkQueuePresentKHR(queue, info);
+    if (result == 0 || result == 1000001003) stain_present(); // VK_SUCCESS or VK_SUBOPTIMAL_KHR
+    return result;
+}
+
+Proc instance_proc(VkInstance, const char*);
+Proc device_proc(void*, const char*);
+
+#define SYMBOL(api, fn) if (name == #api) return reinterpret_cast<Proc>(&fn)
+Proc vulkan(std::string_view name) {
+    SYMBOL(vkEnumerateInstanceExtensionProperties, extensions);
+    SYMBOL(vkCreateInstance, create_instance);
+    SYMBOL(vkCreateAndroidSurfaceKHR, create_surface);
+    SYMBOL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, capabilities);
+    SYMBOL(vkGetInstanceProcAddr, instance_proc);
+    SYMBOL(vkGetDeviceProcAddr, device_proc);
+    SYMBOL(vkQueuePresentKHR, present);
+    return nullptr;
+}
+
+Proc instance_proc(VkInstance instance, const char* symbol) {
+    if (!std::strcmp(symbol, "vkCreateAndroidSurfaceKHR")) {
+        if (!instance || !screen.create_wsi || !vkGetInstanceProcAddr(instance, screen.create_wsi))
+            return nullptr;
+        return vulkan(symbol);
+    }
+    auto native = vkGetInstanceProcAddr(instance, symbol);
+    if (native) {
+        if (auto bridge = vulkan(symbol)) return bridge;
+    }
+    return native;
+}
+
+Proc device_proc(void* device, const char* symbol) {
+    auto native = vkGetDeviceProcAddr(device, symbol);
+    if (native && !std::strcmp(symbol, "vkQueuePresentKHR"))
+        return reinterpret_cast<Proc>(&present);
+    return native;
+}
+
+EGLDisplay get_display(void*) {
+    if (!screen.connection) return EGL_NO_DISPLAY;
+    return eglGetPlatformDisplay(screen.platform, screen.connection, nullptr);
+}
+
+template<typename Attr>
+EGLDisplay get_platform(EGLenum platform, void*, const Attr*) {
+    return platform == EGL_PLATFORM_ANDROID_KHR ? get_display(nullptr) : EGL_NO_DISPLAY;
+}
+
+EGLSurface create_platform_window(EGLDisplay d, EGLConfig config, void* window, const EGLAttrib* attrs) {
+    if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
+    // Unlike eglCreateWindowSurface, the platform API takes a pointer to the XID.
+    void* native = screen.platform == EGL_PLATFORM_X11_KHR
+        ? &screen.drawable : reinterpret_cast<void*>(screen.drawable);
+    return eglCreatePlatformWindowSurface(d, config, native, attrs);
+}
+
+EGLSurface create_window(EGLDisplay d, EGLConfig config, void* window, const EGLint* attrs) {
+    if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
+    return eglCreateWindowSurface(d, config, screen.drawable, attrs);
+}
+
+EGLBoolean swap(EGLDisplay d, EGLSurface surface) {
+    auto success = eglSwapBuffers(d, surface);
+    if (success) stain_present();
+    return success;
+}
+
+template<bool khr>
+EGLBoolean swap_damage(EGLDisplay d, EGLSurface s, const EGLint* rects, EGLint n) {
+    static auto native = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(
+        eglGetProcAddress(khr ? "eglSwapBuffersWithDamageKHR" : "eglSwapBuffersWithDamageEXT"));
+    auto success = native ? native(d, s, rects, n) : eglSwapBuffers(d, s);
+    if (success) stain_present();
+    return success;
+}
+
+Proc egl_proc(const char* symbol) {
+    std::string_view name(symbol);
+    SYMBOL(eglGetDisplay, get_display);
+    SYMBOL(eglGetPlatformDisplay, get_platform<EGLAttrib>);
+    SYMBOL(eglGetPlatformDisplayEXT, get_platform<EGLint>);
+    SYMBOL(eglCreateWindowSurface, create_window);
+    SYMBOL(eglCreatePlatformWindowSurface, create_platform_window);
+    SYMBOL(eglCreatePlatformWindowSurfaceEXT, create_window);
+    SYMBOL(eglGetProcAddress, egl_proc);
+    SYMBOL(eglSwapBuffers, swap);
+    auto native = eglGetProcAddress(symbol);
+    if (native) {
+        SYMBOL(eglSwapBuffersWithDamageKHR, swap_damage<true>);
+        SYMBOL(eglSwapBuffersWithDamageEXT, swap_damage<false>);
+    }
+    return native;
+}
+
+Proc android(std::string_view name) {
+    SYMBOL(ANativeWindow_fromSurface, from_surface);
+    SYMBOL(ANativeWindow_acquire, retain_window);
+    SYMBOL(ANativeWindow_release, retain_window);
+    SYMBOL(ANativeWindow_getWidth, width);
+    SYMBOL(ANativeWindow_getHeight, height);
+    SYMBOL(ANativeWindow_getFormat, format);
+    SYMBOL(ANativeWindow_setBuffersGeometry, geometry);
+    return nullptr;
+}
+#undef SYMBOL
+} // namespace
+
+void* stain_graphics(const char* symbol) {
+    if (!symbol) return nullptr;
+    std::string_view name(symbol);
+    if (name.starts_with("ANativeWindow_")) return reinterpret_cast<void*>(android(name));
+    if (name.starts_with("vk")) {
+        if (auto bridge = vulkan(name)) return reinterpret_cast<void*>(bridge);
+        static void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+        return lib ? dlsym(lib, symbol) : nullptr;
+    }
+    if (name.starts_with("egl")) return reinterpret_cast<void*>(egl_proc(symbol));
+    // GLVND may produce callable stubs for arbitrary gl-prefixed names
+    // (even libc's glob). Only expose actual exports as loader symbols.
+    if (name.starts_with("gl") && name.size() > 2 && name[2] >= 'A' && name[2] <= 'Z') {
+        static void* lib = dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL);
+        return lib ? dlsym(lib, symbol) : nullptr;
+    }
+    return nullptr;
+}
+
+void* stain_display(int* width, int* height) {
+    if (!screen.window) {
+        SDL_SetAppMetadata("Stain", nullptr, "stain");
+        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+            std::fprintf(stderr, "Stain: SDL video: %s\n", SDL_GetError());
+            return nullptr;
+        }
+        auto props = SDL_CreateProperties();
+        SDL_SetStringProperty(props, SDL_PROP_WINDOW_CREATE_TITLE_STRING, "Stain");
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width && *width > 0 ? *width : 1280);
+        SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height && *height > 0 ? *height : 720);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_WAYLAND_CREATE_EGL_WINDOW_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
+        screen.window = SDL_CreateWindowWithProperties(props);
+        if (!screen.window) {
+            SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, false);
+            screen.window = SDL_CreateWindowWithProperties(props);
+        }
+        SDL_DestroyProperties(props);
+        if (!screen.window) {
+            std::fprintf(stderr, "Stain: SDL window: %s\n", SDL_GetError());
+            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+            return nullptr;
+        }
+        int x, y;
+        if (!SDL_GetWindowSizeInPixels(screen.window, &x, &y)) {
+            std::fprintf(stderr, "Stain: SDL window size: %s\n", SDL_GetError());
+            stain_display_close();
+            return nullptr;
+        }
+        screen.pixels = {uint32_t(x), uint32_t(y)};
+        update_refresh_rate();
+        if (SDL_GetWindowFlags(screen.window) & SDL_WINDOW_VULKAN) {
+            Uint32 count;
+            auto list = SDL_Vulkan_GetInstanceExtensions(&count);
+            for (Uint32 i = 0; list && i < count; ++i) {
+                std::string_view extension(list[i]);
+                if (extension == "VK_KHR_wayland_surface") screen.create_wsi = "vkCreateWaylandSurfaceKHR";
+                else if (extension == "VK_KHR_xcb_surface") screen.create_wsi = "vkCreateXcbSurfaceKHR";
+                else if (extension == "VK_KHR_xlib_surface") screen.create_wsi = "vkCreateXlibSurfaceKHR";
+                else continue;
+                screen.wsi = list[i];
+                break;
+            }
+        }
+        auto native = SDL_GetWindowProperties(screen.window);
+        if (auto wl = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)) {
+            screen.platform = EGL_PLATFORM_WAYLAND_KHR;
+            screen.connection = wl;
+            screen.drawable = reinterpret_cast<uintptr_t>(
+                SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_EGL_WINDOW_POINTER, nullptr));
+        } else {
+            screen.platform = EGL_PLATFORM_X11_KHR;
+            screen.connection = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
+            screen.drawable = SDL_GetNumberProperty(native, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+        }
+        if (!SDL_StartTextInput(screen.window))
+            std::fprintf(stderr, "Stain: SDL text input: %s\n", SDL_GetError());
+    }
+    auto size = screen.pixels.load();
+    if (width) *width = int(size.width);
+    if (height) *height = int(size.height);
+    return &screen;
+}
+
+float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
+
+void stain_on_event(void (*handler)(const SDL_Event&)) { on_event = handler; }
+
+bool stain_pump() {
+    if (!screen.window) return false;
+    const auto main_id = SDL_GetWindowID(screen.window);
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        // Popups have their own size, focus and lifetime.
+        if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST &&
+            event.window.windowID && event.window.windowID != main_id)
+            continue;
+        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+            return false;
+        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            screen.pixels = {uint32_t(event.window.data1), uint32_t(event.window.data2)};
+        } else if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+                   event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
+                   event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
+            update_refresh_rate();
+        }
+        if (on_event) on_event(event);
+    }
+    return true;
+}
+
+void stain_display_close() {
+    if (!screen.window) return;
+    SDL_DestroyWindow(screen.window);
+    screen.window = nullptr;
+    screen.refresh_rate = 0;
+    screen.wsi = nullptr;
+    screen.create_wsi = nullptr;
+    screen.connection = nullptr;
+    screen.drawable = 0;
+    screen.format = 1;
+    on_event = nullptr;
+    SDL_QuitSubSystem(SDL_INIT_VIDEO);
+}

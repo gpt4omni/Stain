@@ -6,16 +6,17 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.1 · Roblox for Linux x86-64
+Stain 0.2 · Roblox for Linux x86-64
   stain                         Start Roblox
-  stain play [PLACE_ID]         Open Roblox or a numeric place
-  stain meter [PLACE_ID]        Record local Vulkan frame statistics
-  stain report                  Print the most recent frame sample
+  stain play                    Open Roblox
+  stain meter                   Start Roblox and record frame statistics
+  stain report                  Print the latest meter sample as JSON
+  stain report game             Print the latest gameplay sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
   stain sync                    Check APKPure for a signed x86-64 update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
-  stain smoke                   Start for 15 seconds with frame measurement
+  stain smoke                   Run a separate 15-second startup test
 """
 }
 
@@ -32,8 +33,8 @@ priv fn valid(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
     let n = args.len()
     match args[0] {
-        "play" | "meter" => n == 1 || (n == 2 && number(args[1])),
-        "sync" | "report" | "doctor" | "smoke" | "help" | "--help" => n == 1,
+        "play" | "meter" | "sync" | "doctor" | "smoke" | "help" | "--help" => n == 1,
+        "report" => n == 1 || (n == 2 && args[1] == "game"),
         "import" => n == 2 || n == 3,
         "assets" => n == 1 || (n == 2 && args[1] == "zip"),
         _ => false,
@@ -73,15 +74,14 @@ priv fn updater(path: str, root: str, args: Vec<str>) -> bool needs { std.sys.Pr
     false
 }
 
-priv fn runtime_args(binary: str, build: str, args: Vec<str>) -> Vec<str> {
-    let command = args[0]
-    let duration = if command == "smoke" { "15" } else { "0" }
-    let argv: Vec<str> = [binary.clone(), "--lib-dir", build.clone(), "--apk", "$build/base.apk",
-        "--host-libc", "--game-activity", "--profile", "stain", "--run", duration]
-    if (command == "play" || command == "meter") && args.len() == 2 {
-        argv.push("--join-url")
-        argv.push("roblox://experiences/start?placeId=${args[1]}")
+priv fn runtime_args(binary: str, build: str, profile: str, args: Vec<str>) -> Vec<str> {
+    if args[0] == "assets" {
+        let argv: Vec<str> = [binary.clone(), "--assets", "$build/base.apk"]
+        if args.len() == 2 { argv.push("zip") }
+        return argv
     }
+    let argv: Vec<str> = [binary.clone(), "--package", build.clone(), "--profile", profile.clone()]
+    if args[0] == "smoke" { argv.push("--smoke") }
     argv
 }
 
@@ -95,7 +95,7 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     let command = args[0]
     let env = std.sys.Env.snapshot()
     for (key, _) in std.sys.Env.vars() {
-        if key.starts_with("CORDIAL_") || key.starts_with("STAIN_") {
+        if key.starts_with("STAIN_") {
             env = env.unset(key)
         }
     }
@@ -103,18 +103,22 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     env = env.set("XDG_CACHE_HOME", "$root/cache")?
     env = env.set("XDG_CONFIG_HOME", "$root/config")?
     env = env.set("XDG_STATE_HOME", "$root/state")?
-    env = env.set("CORDIAL_PROFILE_ROOT", "$root/profiles")?
-    env = env.set("CORDIAL_LOG", if command == "smoke" { "warn,roblox=info" } else { "warn" })?
+    let profile = if command == "smoke" { "$root/smoke" } else { "$root/player" }
+    if command == "smoke" {
+        std.sys.Fs.make_dir_all(profile)?
+        let info = std.sys.Fs.lstat(profile)?
+        if !(info.kind is .Dir) {
+            std.sys.Stdio.eprintln("Smoke tests require a separate directory at $profile.")
+            return 1
+        }
+    }
     if command == "meter" || command == "smoke" {
-        std.sys.Fs.remove("$root/frames.json") ?? {}
-        env = env.set("STAIN_METER", "$root/frames.json")?
-        std.sys.Stdio.write_out("Stain frame sample → $root/frames.json\n")?
+        let frames = if command == "smoke" { "$profile/frames.json" } else { "$root/frames.json" }
+        if std.sys.Fs.exists(frames)? { std.sys.Fs.remove(frames)? }
+        env = env.set("STAIN_METER", frames)?
+        std.sys.Stdio.write_out("Stain frame sample → $frames\n")?
     }
-    if command == "assets" {
-        env = env.set("STAIN_ASSET_BENCH", build)?
-        if args.len() == 2 { env = env.set("STAIN_ZIP_ONLY", "1")? }
-    }
-    std.sys.exec_replace(binary, runtime_args(binary, build, args), env) ?? {}
+    std.sys.exec_replace(binary, runtime_args(binary, build, profile, args), env) ?? {}
     std.sys.Stdio.eprintln("Cannot execute $binary.")
     1
 }
@@ -140,9 +144,15 @@ priv fn run(args: Vec<str>) -> u8
     let packages = "$root/packages"
     let helper = "$dir/packages.py"
     if command == "report" {
-        let report = std.sys.Fs.read_text("$root/frames.json") ?? ""
+        let gameplay = args.len() == 2
+        let path = if gameplay { "$root/game.json" } else { "$root/frames.json" }
+        let report = std.sys.Fs.read_text(path) ?? ""
         if report.is_empty() {
-            std.sys.Stdio.eprintln("No frame sample yet. Run stain meter first.")
+            if gameplay {
+                std.sys.Stdio.eprintln("No gameplay sample yet. Run stain meter and join a game.")
+            } else {
+                std.sys.Stdio.eprintln("No frame sample yet. Run stain meter first.")
+            }
             return 1
         }
         std.sys.Stdio.write_out(report)?

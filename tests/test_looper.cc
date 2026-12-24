@@ -1,0 +1,210 @@
+#include "looper.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <limits>
+#include <sys/eventfd.h>
+#include <thread>
+#include <unistd.h>
+
+using namespace std::chrono_literals;
+
+#define CHECK(expr) do { if (!(expr)) { \
+    std::fprintf(stderr, "%s:%d failed %s\n", __FILE__, __LINE__, #expr); \
+    std::abort(); \
+} } while (false)
+
+namespace {
+int poll_once(int timeout_ms) {
+    return ALooper_pollOnce(timeout_ms, nullptr, nullptr, nullptr);
+}
+
+void check_wake(ALooper* looper) {
+    ALooper_acquire(looper);
+    std::thread worker([looper] {
+        CHECK(!ALooper_forThread());
+        auto* other = ALooper_prepare(0);
+        CHECK(other && other != looper);
+        int fd = eventfd(0, EFD_CLOEXEC);
+        CHECK(fd >= 0);
+        CHECK(ALooper_addFd(other, fd, 4, ALOOPER_EVENT_INPUT, nullptr, nullptr) == -1);
+        close(fd);
+        std::this_thread::sleep_for(15ms);
+        ALooper_wake(looper);
+        ALooper_release(looper);
+    });
+    CHECK(poll_once(-1) == ALOOPER_POLL_WAKE);
+    worker.join();
+
+    ALooper_wake(looper);
+    ALooper_wake(looper);
+    CHECK(poll_once(0) == ALOOPER_POLL_WAKE);
+    auto start = std::chrono::steady_clock::now();
+    CHECK(poll_once(10) == ALOOPER_POLL_TIMEOUT);
+    CHECK(std::chrono::steady_clock::now() - start >= 9ms);
+
+    ALooper* retained;
+    std::thread owner([&] {
+        retained = ALooper_prepare(0);
+        CHECK(retained);
+        ALooper_acquire(retained);
+    });
+    owner.join();
+    ALooper_wake(retained);
+    ALooper_release(retained);
+}
+
+void check_ids(ALooper* l) {
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    int reader = pipe_fds[0], writer = pipe_fds[1];
+    CHECK(ALooper_addFd(l, reader, -1, ALOOPER_EVENT_INPUT, nullptr, nullptr) == -1);
+    CHECK(ALooper_addFd(l, reader, 2, ALOOPER_EVENT_INPUT, nullptr, nullptr) == 1);
+    CHECK(ALooper_addFd(l, reader, 3, ALOOPER_EVENT_INPUT, nullptr, &reader) == 1);
+    CHECK(ALooper_addFd(l, writer, 4, ALOOPER_EVENT_OUTPUT, nullptr, &writer) == 1);
+    CHECK(write(writer, "x", 1) == 1);
+    int fd, events;
+    void* data;
+    bool read_ready = false, write_ready = false;
+    for (int i = 0; i < 2; ++i) {
+        int id = ALooper_pollOnce(0, &fd, &events, &data);
+        if (id == 3) {
+            CHECK(fd == reader && data == &reader && (events & ALOOPER_EVENT_INPUT));
+            read_ready = true;
+        } else {
+            CHECK(id == 4 && fd == writer && data == &writer && (events & ALOOPER_EVENT_OUTPUT));
+            write_ready = true;
+        }
+    }
+    CHECK(read_ready && write_ready);
+    CHECK(ALooper_removeFd(l, writer) == 1);
+    CHECK(ALooper_removeFd(l, writer) == 0);
+    close(writer);
+    CHECK(ALooper_pollOnce(100, &fd, &events, &data) == 3 && (events & ALOOPER_EVENT_HANGUP));
+    CHECK(ALooper_removeFd(l, reader) == 1);
+    close(reader);
+    CHECK(ALooper_pollOnce(0, &fd, &events, &data) == ALOOPER_POLL_TIMEOUT);
+    CHECK(!fd && !events && !data);
+}
+
+void check_callbacks(ALooper* l) {
+    int calls = 0;
+    int counter = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    auto replace = [](int fd, int mask, void* user) {
+        CHECK(mask == ALOOPER_EVENT_INPUT);
+        ++*static_cast<int*>(user);
+        auto once = [](int, int, void* ptr) {
+            ++*static_cast<int*>(ptr);
+            return 0;
+        };
+        CHECK(ALooper_addFd(ALooper_forThread(), fd, 0, mask, once, user) == 1);
+        return 0;
+    };
+    CHECK(ALooper_addFd(l, counter, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, replace, &calls) == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && calls == 1);
+    CHECK(ALooper_pollAll(0, nullptr, nullptr, nullptr) == ALOOPER_POLL_TIMEOUT && calls == 2);
+    CHECK(ALooper_removeFd(l, counter) == 0);
+    close(counter);
+}
+
+void check_frames(int64_t expected) {
+    auto* c = AChoreographer_getInstance();
+    CHECK(c && c == AChoreographer_getInstance());
+    int64_t period = 0, cancelled = 0, frame_time = 0, delayed = 0, interval = 0;
+    auto refresh = [](int64_t p, void* ptr) { *static_cast<int64_t*>(ptr) = p; };
+    AChoreographer_registerRefreshRateCallback(c, refresh, &cancelled);
+    AChoreographer_registerRefreshRateCallback(c, refresh, &period);
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &cancelled);
+
+    timespec start;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    AChoreographer_postFrameCallbackDelayed64(c, refresh, &delayed, 40);
+    AChoreographer_postVsyncCallback(c, [](const AChoreographerFrameCallbackData* d, void* ptr) {
+        CHECK(AChoreographerFrameCallbackData_getFrameTimelinesLength(d) == 1);
+        CHECK(AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(d) == 0);
+        int64_t t = AChoreographerFrameCallbackData_getFrameTimeNanos(d);
+        auto present = AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(d, 0);
+        CHECK(AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos(d, 0) == present);
+        *static_cast<int64_t*>(ptr) = present - t;
+    }, &interval);
+    AChoreographer_postFrameCallback64(c, refresh, &frame_time);
+
+    for (int i = 0; i < 5 && (!delayed || !period || !frame_time || !interval); ++i)
+        CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    CHECK(period == expected && interval == expected && !cancelled && frame_time > 0);
+    CHECK(frame_time % expected == 0 && delayed % expected == 0);
+    CHECK(delayed >= start.tv_sec * 1'000'000'000 + start.tv_nsec + 40'000'000);
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &period);
+    CHECK(poll_once(25) == ALOOPER_POLL_TIMEOUT);
+
+    int64_t next_frame[2]{};
+    std::thread worker([&] {
+        std::this_thread::sleep_for(5ms);
+        AChoreographer_postFrameCallback(c, [](long t, void* ptr) {
+            auto* times = static_cast<int64_t*>(ptr);
+            times[0] = t;
+            AChoreographer_postFrameCallback64(AChoreographer_getInstance(), [](int64_t t, void* p) {
+                *static_cast<int64_t*>(p) = t;
+            }, times + 1);
+        }, next_frame);
+    });
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    worker.join();
+    CHECK(next_frame[0] > frame_time && !next_frame[1]);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    CHECK(next_frame[1] >= next_frame[0] + period);
+}
+
+void check_mode_change() {
+    auto* c = AChoreographer_getInstance();
+    auto save = [](int64_t t, void* ptr) { *static_cast<int64_t*>(ptr) = t; };
+    int64_t period = 0, delayed = 0;
+    AChoreographer_registerRefreshRateCallback(c, save, &period);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && period == 16'666'667);
+    timespec start;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    AChoreographer_postFrameCallbackDelayed64(c, save, &delayed, 30);
+    stain_looper_set_refresh_rate(100.0f);
+    CHECK(stain_refresh_rate() == 100.0f);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && period == 10'000'000);
+    if (!delayed) CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    CHECK(delayed >= start.tv_sec * 1'000'000'000 + start.tv_nsec + 30'000'000);
+    CHECK(delayed % period == 0);
+    stain_looper_set_refresh_rate(100.0f);
+    CHECK(poll_once(25) == ALOOPER_POLL_TIMEOUT);
+    AChoreographer_unregisterRefreshRateCallback(c, save, &period);
+}
+}  // namespace
+
+int main() {
+    alarm(10);
+    CHECK(stain_looper("ALooper_prepare") == reinterpret_cast<void*>(&ALooper_prepare));
+    CHECK(stain_looper("AChoreographer_postFrameCallback64"));
+    CHECK(!stain_looper("ALooper_unknown"));
+    CHECK(!ALooper_forThread() && !AChoreographer_getInstance());
+    CHECK(poll_once(0) == ALOOPER_POLL_ERROR);
+    auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    CHECK(l && ALooper_prepare(0) == l && ALooper_forThread() == l);
+    check_wake(l);
+    check_ids(l);
+    check_callbacks(l);
+    CHECK(stain_refresh_rate() == 60.0f);
+    check_frames(16'666'667);
+    check_mode_change();
+    check_frames(10'000'000);
+    std::thread new_owner([] {
+        CHECK(ALooper_prepare(0));
+        check_frames(10'000'000);
+    });
+    new_owner.join();
+    for (float invalid : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+        stain_looper_set_refresh_rate(59.94f);
+        CHECK(stain_refresh_rate() == 59.94f);
+        stain_looper_set_refresh_rate(invalid);
+        CHECK(stain_refresh_rate() == 60.0f);
+    }
+    check_frames(16'666'667);
+}

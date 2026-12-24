@@ -1,0 +1,628 @@
+#include "android_api.h"
+#include "java.h"
+#include "jni_vm.h"
+#include "input.h"
+#include "ime.h"
+#include "activity.h"
+#include "looper.h"
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <limits>
+#include <strings.h>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <unistd.h>
+
+namespace {
+namespace fs = std::filesystem;
+using std::string;
+using std::string_view;
+constexpr char package[] = "com.roblox.client";
+struct Platform {
+    fs::path apk, files, lib, data;
+    string version_name;
+    std::atomic<jint> width, height;
+    jint version;
+    bool trace;
+    std::atomic<bool> ready{}, experience{};
+} app{};
+
+void unsupported(string_view type, string_view name, string_view sig) {
+    if (!app.trace || type.size() + name.size() + sig.size() > 512) return;
+    static std::mutex mutex;
+    static std::unordered_set<string> seen;
+    std::lock_guard lock(mutex);
+    if (seen.size() >= 128) return;
+    string key = string(type) + "." + string(name) + " " + string(sig);
+    if (key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                              "0123456789_$./<>[](); ") != string::npos) return;
+    if (seen.insert(key).second)
+        std::fprintf(stderr, "stain: unsupported Java member %s\n", key.c_str());
+}
+
+// Initialize all 64 bits even when the caller expects an unknown return type.
+constexpr jvalue none{.j = 0};
+jvalue ref(jobject obj) { return {.l = obj}; }
+jvalue integer(jint i) { return {.i = i}; }
+jvalue boolean(bool b) { return {.z = static_cast<jboolean>(b)}; }
+
+string utf(JNIEnv* env, jobject obj) {
+    if (!obj) return {};
+    auto s = static_cast<jstring>(obj);
+    auto p = env->GetStringUTFChars(s, nullptr);
+    if (!p) return {};
+    string text(p);
+    env->ReleaseStringUTFChars(s, p);
+    return text;
+}
+
+// Java String.getBytes uses standard UTF-8. JNI's modified UTF-8 differs
+// for NUL and supplementary characters. Size first, then write directly
+// into the managed result to avoid making another copy of editor text.
+size_t encode_utf8(const jchar* chars, jsize length, jbyte* out) {
+    size_t count = 0;
+    auto emit = [&](unsigned b) {
+        if (out) out[count] = static_cast<jbyte>(b);
+        ++count;
+    };
+    for (jsize i = 0; i < length; ++i) {
+        unsigned c = chars[i];
+        if (c >= 0xd800 && c <= 0xdfff) {
+            if (c < 0xdc00 && i + 1 < length && chars[i + 1] >= 0xdc00 && chars[i + 1] <= 0xdfff)
+                c = 0x10000 + ((c - 0xd800) << 10) + (chars[++i] - 0xdc00);
+            else
+                c = '?';
+        }
+        if (c < 0x80) {
+            emit(c);
+            continue;
+        }
+        if (c < 0x800) {
+            emit(0xc0 | (c >> 6));
+        } else {
+            if (c < 0x10000) emit(0xe0 | (c >> 12));
+            else {
+                emit(0xf0 | (c >> 18));
+                emit(0x80 | ((c >> 12) & 63));
+            }
+            emit(0x80 | ((c >> 6) & 63));
+        }
+        emit(0x80 | (c & 63));
+    }
+    return count;
+}
+
+jbyteArray string_bytes(JNIEnv* env, jstring source) {
+    auto chars = env->GetStringChars(source, nullptr);
+    if (!chars) return nullptr;
+    auto length = env->GetStringLength(source);
+    auto size = encode_utf8(chars, length, nullptr);
+    jbyteArray result = nullptr;
+    if (size <= std::numeric_limits<jsize>::max())
+        result = stain_temporary_byte_array(static_cast<jsize>(size), source);
+    if (result && size) {
+        if (auto bytes = env->GetByteArrayElements(result, nullptr)) {
+            encode_utf8(chars, length, bytes);
+            env->ReleaseByteArrayElements(result, bytes, 0);
+        } else {
+            env->DeleteLocalRef(result);
+            result = nullptr;
+        }
+    }
+    env->ReleaseStringChars(source, chars);
+    return result;
+}
+
+// The VM owns all framework handles for the host's lifetime.
+jobject singleton(const char* type) {
+    static std::mutex mutex;
+    static std::unordered_map<string, jobject> objects;
+    std::lock_guard lock(mutex);
+    auto& obj = objects[type];
+    if (!obj) obj = stain_object(type);
+    return obj;
+}
+
+jfieldID field(JNIEnv* env, jobject obj, const char* name, const char* type) {
+    return env->GetFieldID(env->GetObjectClass(obj), name, type);
+}
+
+void set_path(JNIEnv* env, jobject obj, const fs::path& path) {
+    auto id = field(env, obj, "path", "Ljava/lang/String;");
+    env->SetObjectField(obj, id, env->NewStringUTF(path.c_str()));
+}
+
+fs::path path_of(JNIEnv* env, jobject obj) {
+    if (!obj) return {};
+    auto id = field(env, obj, "path", "Ljava/lang/String;");
+    return utf(env, env->GetObjectField(obj, id));
+}
+
+jvalue file(JNIEnv* env, const fs::path& path) {
+    if (path.empty()) return none;
+    auto obj = stain_object("java/io/File");
+    set_path(env, obj, path);
+    return ref(obj);
+}
+
+jvalue directory(JNIEnv* env, const fs::path& path) {
+    std::error_code error;
+    fs::create_directories(path, error);
+    return error ? none : file(env, path);
+}
+
+bool leaf_name(const string& name) {
+    return !name.empty() && name != "." && name != ".." && name.find('/') == string::npos;
+}
+
+jlong nanos(clockid_t clock) {
+    timespec ts{};
+    clock_gettime(clock, &ts);
+    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+void set_int(JNIEnv* env, jobject obj, const char* name, jint value) {
+    env->SetIntField(obj, field(env, obj, name, "I"), value);
+}
+
+// One density-independent pixel per host window pixel.
+void metrics(JNIEnv* env, jobject obj) {
+    if (!obj) return;
+    set_int(env, obj, "widthPixels", app.width);
+    set_int(env, obj, "heightPixels", app.height);
+    set_int(env, obj, "densityDpi", 160);
+    set_int(env, obj, "touchscreen", 3);
+    set_int(env, obj, "keyboard", 2);
+    set_int(env, obj, "keyboardHidden", 1);
+    set_int(env, obj, "hardKeyboardHidden", 1);
+    set_int(env, obj, "navigation", 1);
+    set_int(env, obj, "navigationHidden", 2);
+    set_int(env, obj, "screenLayout", 3);
+    set_int(env, obj, "uiMode", 1);
+    for (auto name : {"density", "scaledDensity"})
+        env->SetFloatField(obj, field(env, obj, name, "F"), 1.f);
+    for (auto name : {"xdpi", "ydpi"})
+        env->SetFloatField(obj, field(env, obj, name, "F"), 160.f);
+}
+
+struct Service {
+    string_view constant;
+    const char *key, *type;
+};
+constexpr Service services[] = {
+    {"WINDOW_SERVICE", "window", "android/view/WindowManager"},
+    {"DISPLAY_SERVICE", "display", "android/hardware/display/DisplayManager"},
+    {"ACTIVITY_SERVICE", "activity", "android/app/ActivityManager"},
+};
+
+struct Box {
+    const char *type, *descriptor, *unbox;
+};
+constexpr Box boxes[] = {
+    {"java/lang/Boolean", "Z", "booleanValue"},
+    {"java/lang/Byte", "B", "byteValue"},
+    {"java/lang/Character", "C", "charValue"},
+    {"java/lang/Short", "S", "shortValue"},
+    {"java/lang/Integer", "I", "intValue"},
+    {"java/lang/Long", "J", "longValue"},
+    {"java/lang/Float", "F", "floatValue"},
+    {"java/lang/Double", "D", "doubleValue"},
+};
+
+jvalue boxed(JNIEnv* env, jobject obj, const Box& box, const jvalue* input) {
+    auto id = field(env, obj, "value", box.descriptor);
+    jvalue result{};
+#define PRIMITIVE(code, name, member) \
+    case code: \
+        if (input) env->Set##name##Field(obj, id, input->member); \
+        else result.member = env->Get##name##Field(obj, id); \
+        break
+    switch (*box.descriptor) {
+        PRIMITIVE('Z', Boolean, z);
+        PRIMITIVE('B', Byte, b);
+        PRIMITIVE('C', Char, c);
+        PRIMITIVE('S', Short, s);
+        PRIMITIVE('I', Int, i);
+        PRIMITIVE('J', Long, j);
+        PRIMITIVE('F', Float, f);
+        PRIMITIVE('D', Double, d);
+    }
+#undef PRIMITIVE
+    return result;
+}
+}  // namespace
+
+void stain_java_config(const char* apk, const char* files, const char* libdir,
+                       int width, int height) {
+    app.apk = apk;
+    app.files = files;
+    app.lib = libdir;
+    app.data = app.files.parent_path();
+    app.ready = false;
+    app.experience = false;
+    stain_java_resize(width, height);
+    auto trace = std::getenv("STAIN_JNI_TRACE");
+    app.trace = trace && string_view(trace) == "1";
+    auto name = std::getenv("STAIN_VERSION_NAME");
+    app.version_name = name ? name : "";
+    auto code = std::getenv("STAIN_VERSION_CODE");
+    auto version = code ? string(code) : app.lib.filename().string();
+    auto end = version.data() + version.size();
+    auto parsed = std::from_chars(version.data(), end, app.version);
+    if (parsed.ec != std::errc() || parsed.ptr != end || app.version < 0) app.version = 0;
+}
+
+bool stain_app_ready() { return app.ready.load(); }
+bool stain_in_game() { return app.experience.load(); }
+jobject stain_java_assets() { return singleton("android/content/res/AssetManager"); }
+jobject stain_java_surface() { return singleton("android/view/Surface"); }
+jobject stain_java_configuration() {
+    return singleton("android/content/res/Configuration");
+}
+
+void stain_java_resize(int width, int height) {
+    if (width <= 0 || height <= 0) return;
+    app.width = width;
+    app.height = height;
+    auto env = stain_env();
+    auto obj = stain_java_configuration();
+    set_int(env, obj, "screenWidthDp", width);
+    set_int(env, obj, "screenHeightDp", height);
+    set_int(env, obj, "smallestScreenWidthDp", std::min(width, height));
+    set_int(env, obj, "orientation", width > height ? 2 : 1);
+    set_int(env, obj, "densityDpi", 160);
+    set_int(env, obj, "touchscreen", 3);
+    set_int(env, obj, "keyboard", 2);
+    set_int(env, obj, "keyboardHidden", 1);
+    set_int(env, obj, "hardKeyboardHidden", 1);
+    set_int(env, obj, "navigation", 1);
+    set_int(env, obj, "navigationHidden", 2);
+    set_int(env, obj, "screenLayout", 3);
+    set_int(env, obj, "uiMode", 1);
+    env->SetFloatField(obj, field(env, obj, "fontScale", "F"), 1.f);
+    metrics(env, singleton("android/util/DisplayMetrics"));
+}
+
+jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char* method,
+                  const char* signature, const jvalue* args) {
+    const string_view type(slash_class), name(method), sig(signature);
+    auto text = [env](const string& str) { return ref(env->NewStringUTF(str.c_str())); };
+    auto one = [](const char* cls) { return ref(singleton(cls)); };
+    auto arg = [args](size_t index = 0) { return args ? args[index].l : nullptr; };
+    jvalue result{};
+    if (stain_input_call(obj, method, signature, args, result)) return result;
+
+    if (name == "getClass" && sig == "()Ljava/lang/Class;") return ref(env->GetObjectClass(obj));
+    if (name == "equals" && sig == "(Ljava/lang/Object;)Z") {
+        if (type == "java/lang/String" && arg() && string_view(stain_class(arg())) == type)
+            return boolean(utf(env, obj) == utf(env, arg()));
+        return boolean(env->IsSameObject(obj, arg()));
+    }
+    if (type == "java/lang/Class" && (name == "getName" || name == "getSimpleName")) {
+        string cls(stain_class(obj));
+        std::replace(cls.begin(), cls.end(), '/', '.');
+        if (name == "getSimpleName") return text(cls.substr(cls.find_last_of(".$") + 1));
+        return text(cls);
+    }
+    if ((type == "java/lang/ClassLoader" && (name == "loadClass" || name == "findClass")) ||
+        (type == "java/lang/Class" && name == "forName")) {
+        string cls = utf(env, arg());
+        std::replace(cls.begin(), cls.end(), '.', '/');
+        return ref(env->FindClass(cls.c_str()));
+    }
+    if (type == "java/lang/String") {
+        auto s = static_cast<jstring>(obj);
+        if (name == "getBytes" && sig == "()[B") return ref(string_bytes(env, s));
+        if (name == "getBytes" && sig == "(Ljava/lang/String;)[B") {
+            auto charset = utf(env, arg());
+            if (!strcasecmp(charset.c_str(), "UTF-8") || !strcasecmp(charset.c_str(), "UTF8"))
+                return ref(string_bytes(env, s));
+            env->ThrowNew(env->FindClass(arg() ? "java/io/UnsupportedEncodingException"
+                                               : "java/lang/NullPointerException"), nullptr);
+            return none;
+        }
+        if (name == "length") return integer(env->GetStringLength(s));
+        if (name == "isEmpty") return boolean(env->GetStringLength(s) == 0);
+        if (name == "toString") return ref(obj);
+    }
+    if (type.starts_with("java/lang/")) {
+        for (const auto& box : boxes) {
+            if (type != box.type) continue;
+            if (name == box.unbox) return boxed(env, obj, box, nullptr);
+            if ((name == "valueOf" || name == "<init>") && args &&
+                sig.size() >= 3 && sig[1] == *box.descriptor && sig[2] == ')') {
+                if (name == "valueOf") obj = stain_object(box.type);
+                boxed(env, obj, box, args);
+                return name == "<init>" ? none : ref(obj);
+            }
+        }
+    }
+    if (type == "java/lang/System") {
+        if (name == "currentTimeMillis") return {.j = nanos(CLOCK_REALTIME) / 1000000};
+        if (name == "nanoTime") return {.j = nanos(CLOCK_MONOTONIC)};
+        if (name == "getProperty") {
+            auto key = utf(env, arg());
+            if (key == "os.arch") return text("x86_64");
+            if (key == "os.name") return text("Linux");
+            if (key == "file.separator") return text("/");
+            if (key == "path.separator") return text(":");
+            if (key == "line.separator") return text("\n");
+            if (key == "java.io.tmpdir") return text(app.data / "cache");
+            if (sig.starts_with("(Ljava/lang/String;Ljava/lang/String;)")) return ref(arg(1));
+            return none;
+        }
+    }
+    if (type == "java/lang/Runtime") {
+        if (name == "getRuntime") return one("java/lang/Runtime");
+        if (name == "availableProcessors") return integer(std::max(1u, std::thread::hardware_concurrency()));
+    }
+    if (type == "android/os/SystemClock") {
+        if (name == "uptimeMillis") return {.j = nanos(CLOCK_MONOTONIC) / 1000000};
+        if (name == "elapsedRealtime") return {.j = nanos(CLOCK_BOOTTIME) / 1000000};
+        if (name == "elapsedRealtimeNanos") return {.j = nanos(CLOCK_BOOTTIME)};
+        if (name == "currentThreadTimeMillis") return {.j = nanos(CLOCK_THREAD_CPUTIME_ID) / 1000000};
+    }
+    if (type == "android/os/Process") {
+        if (name == "myPid") return integer(getpid());
+        if (name == "myTid") return integer(gettid());
+        if (name == "myUid") return integer(getuid());
+        if (name == "is64Bit") return boolean(true);
+    }
+    if (type == "java/io/File") {
+        if (name == "<init>") {
+            if (sig == "(Ljava/lang/String;)V") set_path(env, obj, utf(env, arg()));
+            else if (sig == "(Ljava/io/File;Ljava/lang/String;)V")
+                set_path(env, obj, path_of(env, arg()) / fs::path(utf(env, arg(1))).relative_path());
+            else if (sig == "(Ljava/lang/String;Ljava/lang/String;)V")
+                set_path(env, obj, fs::path(utf(env, arg())) / fs::path(utf(env, arg(1))).relative_path());
+            else unsupported(type, name, sig);
+            return none;
+        }
+        if (name == "path") return none; // Uninitialized field, e.g. AllocObject.
+        auto path = path_of(env, obj);
+        if (name == "getPath" || name == "toString") return text(path);
+        if (name == "getName") return text(path.filename());
+        if (name == "getParentFile") return file(env, path.parent_path());
+        if (name == "getParent") return path.has_parent_path() ? text(path.parent_path()) : none;
+        if (name == "isAbsolute") return boolean(path.is_absolute());
+        if (path.is_relative()) path = app.files / path;
+        if (name == "getAbsolutePath") return text(path);
+        if (name == "getAbsoluteFile") return file(env, path);
+        std::error_code ec;
+        path = fs::weakly_canonical(path, ec);
+        if (ec) return none;
+        auto relative = path.lexically_relative(app.data);
+        if (path != app.apk && path != app.lib &&
+            (relative.empty() || *relative.begin() == "..")) return none;
+        if (name == "getCanonicalPath") return text(path);
+        if (name == "getCanonicalFile") return file(env, path);
+        if (name == "exists") return boolean(fs::exists(path, ec));
+        if (name == "isFile") return boolean(fs::is_regular_file(path, ec));
+        if (name == "isDirectory") return boolean(fs::is_directory(path, ec));
+        if (name == "length") {
+            auto size = fs::file_size(path, ec);
+            return {.j = ec ? 0 : static_cast<jlong>(size)};
+        }
+    }
+    if (type == "android/content/Context" || type == "android/content/ContextWrapper" ||
+        type == "android/app/Application" || type.ends_with("Activity")) {
+        for (const auto& service : services)
+            if (name == service.constant) return text(service.key);
+        if (name == "getSystemService") {
+            if (!arg()) return none;
+            bool by_class = sig.starts_with("(Ljava/lang/Class;)");
+            string key = by_class ? stain_class(arg()) : utf(env, arg());
+            for (const auto& s : services)
+                if (key == (by_class ? s.type : s.key)) return one(s.type);
+            return none;
+        }
+        if (name == "getApplicationContext" || name == "getApplication") return one("android/app/Application");
+        if (name == "getPackageName") return text(package);
+        if (name == "getPackageCodePath" || name == "getPackageResourcePath") return text(app.apk);
+        if (name == "getAssets") return ref(stain_java_assets());
+        if (name == "getResources") return one("android/content/res/Resources");
+        if (name == "getPackageManager") return one("android/content/pm/PackageManager");
+        if (name == "getApplicationInfo") return one("android/content/pm/ApplicationInfo");
+        if (name == "getWindowManager") return one("android/view/WindowManager");
+        if (name == "getWindow") return one("android/view/Window");
+        if (name == "getDisplay") return one("android/view/Display");
+        if (name == "getDataDir") return file(env, app.data);
+        if (name == "getFilesDir") return directory(env, app.files);
+        if (name == "getCacheDir") return directory(env, app.data / "cache");
+        if (name == "getCodeCacheDir") return directory(env, app.data / "code_cache");
+        if (name == "getNoBackupFilesDir") return directory(env, app.data / "no_backup");
+        if (name == "getObbDir") return directory(env, app.data / "external/obb");
+        if (name == "getExternalCacheDir") return directory(env, app.data / "external/cache");
+        if (name == "getExternalFilesDir") {
+            auto path = app.data / "external/files";
+            auto folder = utf(env, arg());
+            if (folder.empty()) return directory(env, path);
+            return leaf_name(folder) ? directory(env, path / folder) : none;
+        }
+        if (name == "getDir" || name == "getFileStreamPath") {
+            auto leaf = utf(env, arg());
+            if (!leaf_name(leaf)) return none;
+            return name == "getDir" ? directory(env, app.data / ("app_" + leaf)) : file(env, app.files / leaf);
+        }
+        if (name == "checkSelfPermission" || name == "checkCallingOrSelfPermission") return integer(-1);
+    }
+    if (name == "getClassLoader" && sig == "()Ljava/lang/ClassLoader;") return one("java/lang/ClassLoader");
+    if (type == "android/content/pm/PackageManager" && sig.starts_with("(Ljava/lang/String;")) {
+        if (utf(env, arg()) != package) return none;
+        if (name == "getPackageInfo") return one("android/content/pm/PackageInfo");
+        if (name == "getApplicationInfo") return one("android/content/pm/ApplicationInfo");
+    }
+    if (type == "android/content/pm/PackageInfo") {
+        if (name == "packageName") return text(package);
+        if (name == "versionName") return app.version_name.empty() ? none : text(app.version_name);
+        if (name == "versionCode") return integer(app.version);
+        if (name == "getLongVersionCode") return {.j = app.version};
+        if (name == "applicationInfo") return one("android/content/pm/ApplicationInfo");
+    }
+    if (type == "android/content/pm/ApplicationInfo") {
+        if (name == "packageName") return text(package);
+        if (name == "dataDir") return text(app.data);
+        if (name == "sourceDir" || name == "publicSourceDir") return text(app.apk);
+        if (name == "nativeLibraryDir") return text(app.lib);
+        if (name == "uid") return integer(getuid());
+    }
+    if (type == "android/content/res/Resources") {
+        if (name == "getSystem") return one("android/content/res/Resources");
+        if (name == "getAssets") return ref(stain_java_assets());
+        if (name == "getConfiguration") return ref(stain_java_configuration());
+        if (name == "getDisplayMetrics") return one("android/util/DisplayMetrics");
+    }
+    if (type == "android/view/WindowManager" && name == "getDefaultDisplay")
+        return one("android/view/Display");
+    if (type == "android/hardware/display/DisplayManager" && name == "getDisplay" && args)
+        return args[0].i == 0 ? one("android/view/Display") : none;
+    if (type == "android/view/Window" && name == "getDecorView") return one("android/view/View");
+    if (type == "android/view/Display" && name == "getRefreshRate" && sig == "()F")
+        return {.f = stain_refresh_rate()};
+    if (type == "android/view/Display" || type == "android/view/View") {
+        if (name == "getWidth") return integer(app.width);
+        if (name == "getHeight") return integer(app.height);
+        if (name == "getDisplayId" || name == "getRotation") return integer(0);
+        if (name == "getDisplay") return one("android/view/Display");
+        if (name == "getMetrics" || name == "getRealMetrics") {
+            metrics(env, arg());
+            return none;
+        }
+        if ((name == "getSize" || name == "getRealSize") && arg()) {
+            set_int(env, arg(), "x", app.width);
+            set_int(env, arg(), "y", app.height);
+            return none;
+        }
+    }
+    if (type == "android/os/Build$VERSION") {
+        if (name == "SDK_INT") return integer(stain::android::sdk);
+        if (name == "SDK") return text(stain::android::sdk_text);
+        if (name == "RELEASE") return text(stain::android::release);
+    }
+    if (type == "android/os/Build") {
+        if (name == "CPU_ABI") return text("x86_64");
+        if (name == "MODEL" || name == "DEVICE") return text("Linux x86_64");
+        if (name == "BRAND" || name == "MANUFACTURER" || name == "PRODUCT") return text("Stain");
+        if (name == "SUPPORTED_ABIS" || name == "SUPPORTED_64_BIT_ABIS")
+            return ref(env->NewObjectArray(1, env->FindClass("java/lang/String"), text("x86_64").l));
+        if (name == "SUPPORTED_32_BIT_ABIS")
+            return ref(env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr));
+    }
+    // No Android account has been selected on startup.
+    if (type == "com/roblox/engine/jni/user/NativeUserJavaInterface") {
+        if(sig=="()Ljava/lang/String;") return text("");
+        if(name=="getUserId") return {.j=0};
+        if(name=="getIsUnder13") return boolean(true);
+    }
+    if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && name=="getLocale") return text("en_US");
+    if (type == "com/roblox/universalapp/logging/LoggingProtocol" && name=="getProcessTimestamp") {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC,&ts);
+        return {.j=ts.tv_sec*1000+ts.tv_nsec/1000000};
+    }
+    const bool gl = type == "com/roblox/engine/jni/NativeGLJavaInterface";
+    const bool helper = type == "com/roblox/client/startup/NativeHelper";
+    if (gl && name == "getDeviceStaticParams")
+        return one("com/roblox/engine/jni/model/DeviceStaticParams");
+    // Both Java entry points use the same editor. A zero text box ID is valid.
+    if ((gl && name == "showKeyboard") || (helper && name == "gameActivity_showKeyboard")) {
+        if (sig == "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V" && args) {
+            stain_ime_focus(env, args[0].j, static_cast<jbyteArray>(args[2].l));
+            return none;
+        }
+    }
+    if (sig == "()V" && ((gl && name == "hideKeyboard") ||
+                        (helper && name == "gameActivity_hideKeyboard"))) {
+        stain_ime_blur();
+        return none;
+    }
+    if (type == "com/roblox/client/startup/MainGameActivity") {
+        if (name == "getNativeHelper") return one("com/roblox/client/startup/NativeHelper");
+        if (name == "bootstrapTheApp") {
+            stain_activity_bootstrap();
+            return none;
+        }
+    }
+    if (helper) {
+        if (name == "gameActivity_onAppReady" && sig == "(Ljava/lang/String;)V") {
+            app.ready = true;
+            return none;
+        }
+        if (name == "gameActivity_onExperienceStart" && sig == "()V") {
+            app.experience = true;
+            return none;
+        }
+        if (name == "gameActivity_onExperienceStop" && sig == "(D)V") {
+            app.experience = false;
+            return none;
+        }
+        if (name == "gameActivity_onFlagsLoaded") { stain_activity_flags_loaded(); return none; }
+        if (name == "gameActivity_onFlagsFailed") {
+            stain_activity_flags_failed();
+            return none;
+        }
+        if (name == "gameActivity_onEngineInitialized") {
+            stain_activity_engine_ready();
+            return none;
+        }
+        if (name == "gameActivity_getShellFlagKeys")
+            return ref(env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr));
+    }
+    if (type == "com/roblox/engine/jni/autovalue/InitParams" ||
+        type == "com/roblox/engine/jni/autovalue/StartAppParams") {
+        if (name == "deviceParams") return one("com/roblox/engine/jni/model/DeviceParams");
+        if (name == "platformParams") return one("com/roblox/engine/jni/model/PlatformParams");
+        if (name == "surface") return ref(stain_java_surface());
+        if (name == "baseURL") return text("https://www.roblox.com/");
+        if (name == "userAgent") return text("Stain (Linux x86_64)");
+        if (name == "buildVariant" || name == "appStarterPlace" ||
+            name == "appStarterScript" || name == "selectedTheme") return text("");
+        if (name == "isTablet" || name == "isVrDevice" || name == "isPotato" ||
+            name == "pioneerPlaceId" || name == "vrContext") return none;
+    }
+    if (type == "com/roblox/engine/jni/model/PlatformParams") {
+        if (name == "assetFolderPath") return text(app.apk.parent_path() / "resources/content/");
+        if (name == "dpiScale") return {.f = 1.f};
+        if (name == "isKeyboardDevice" || name == "isMouseDevice") return boolean(true);
+        if (name == "isTouchDevice") return boolean(true);
+        if (name == "viewportWidthMm") return integer(app.width * 25.4 / 160);
+        if (name == "viewportHeightMm") return integer(app.height * 25.4 / 160);
+    }
+    if (type == "com/roblox/engine/jni/model/DeviceParams" ||
+        type == "com/roblox/engine/jni/model/DeviceStaticParams") {
+        if (name == "osVersion") return text(stain::android::sdk_text);
+        if (name == "appVersion") return text(app.version_name);
+        if (name == "country") return text("US");
+        if (name == "manufacturer") return text("Stain");
+        if (name == "socModel") return text("x86_64");
+        if (name == "cpu64Bit") return boolean(true);
+        if (name == "networkType") return text("ethernet");
+        if (name == "appBuildVariant") return text("");
+        if (name == "displayResolution") return text(std::to_string(app.width)+"x"+std::to_string(app.height));
+        if (name == "displayPhysicalWidthPixels") return integer(app.width);
+        if (name == "displayPhysicalHeightPixels") return integer(app.height);
+        if (name == "memoryClass" || name == "largeMemoryClass") return integer(512);
+        if (name.starts_with("lowMemoryKiller")) return none;
+        if (name == "deviceName") return text("Linux x86_64");
+        if (name == "deviceSku" || name == "testDeviceName") return text("");
+        if (name == "deviceTotalMemoryMB" || name == "isLowRamDevice") {
+            auto pages = sysconf(_SC_PHYS_PAGES);
+            auto size = sysconf(_SC_PAGESIZE);
+            long mb = pages > 0 && size > 0 ? pages * size / (1024 * 1024) : 0;
+            return name == "deviceTotalMemoryMB" ? integer(mb) : boolean(mb < 2048);
+        }
+    }
+    if (name != "<init>" || sig != "()V") unsupported(type, name, sig);
+    if (type.starts_with("com/roblox/") && (sig=="Ljava/lang/String;" || sig.ends_with(")Ljava/lang/String;"))) return text("");
+    return none;
+}

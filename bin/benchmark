@@ -32,9 +32,11 @@ for pair in range(args.pairs):
         row = run(mode)
         if (row["assets"], row["bytes"]) != (baseline["assets"], baseline["bytes"]):
             raise SystemExit("Package changed. Repeat the run.")
+        if row["crc32"] != baseline["crc32"]:
+            raise SystemExit("The two readers returned different asset data.")
         samples[mode].append(row)
 print(f"{args.pairs} alternating pairs, {warmup['assets']} assets, {warmup['bytes']:,} bytes.")
 print(f"Mapped {warmup['mapped_bytes']:,} bytes. Every output matched a separate ZIP decode.")
-for key in ("first_us", "repeat64_us"):
+for key in ("first_us", "stream_us", "repeat64_us"):
     before, after = (statistics.median(row[key] for row in samples[mode]) for mode in (control, mapped))
     print(f"{key:>12}  ZIP {before / 1000:.3f} ms  Stain {after / 1000:.3f} ms  {before / after:.2f}x")

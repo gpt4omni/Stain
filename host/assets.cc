@@ -1,0 +1,346 @@
+#include "assets.h"
+#include "depot.h"
+
+#include <libdeflate.h>
+#include <zip.h>
+#include <zlib-ng.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace {
+constexpr std::string_view prefix = "assets/";
+
+struct Mapping {
+    int fd = -1;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+
+    bool load(const char* path, size_t limit) {
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+            st.st_size <= 0 || size_t(st.st_size) > limit) return false;
+        void* p = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) return false;
+        data = static_cast<const uint8_t*>(p);
+        size = st.st_size;
+        return true;
+    }
+
+    ~Mapping() {
+        if (data) munmap(const_cast<uint8_t*>(data), size);
+        if (fd >= 0) close(fd);
+    }
+};
+
+struct Entry {
+    depot_Entry zip;
+    size_t cache_offset;
+    std::once_flag once;
+    std::unique_ptr<uint8_t[]> owned;
+    const uint8_t* data = nullptr;
+
+    Entry(depot_Entry z, size_t offset) : zip(z), cache_offset(offset) {}
+
+    void load(const Mapping& apk, const Mapping& cache, bool zip_only) {
+        auto source = apk.data + zip.data;
+        if (!zip_only) {
+            if (zip.method == 0) {
+                // The package was authenticated at installation. A stored
+                // entry needs neither a second copy nor an eager page walk.
+                data = source;
+                return;
+            }
+            if (cache.data && cache_offset + zip.size <= cache.size) {
+                auto p = cache.data + cache_offset;
+                if (zng_crc32_z(0, p, zip.size) == zip.crc) {
+                    data = p;
+                    return;
+                }
+            }
+        }
+
+        // Both the uncached fallback and the benchmark control require
+        // exactly the declared output length and the APK's CRC.
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[zip.size]);
+        if (!buf) return;
+        if (zip.method == 0) {
+            std::memcpy(buf.get(), source, zip.size);
+        } else {
+            auto decoder = libdeflate_alloc_decompressor();
+            if (!decoder) return;
+            size_t consumed = 0;
+            auto status = libdeflate_deflate_decompress_ex(
+                decoder, source, zip.compressed, buf.get(), zip.size, &consumed, nullptr);
+            libdeflate_free_decompressor(decoder);
+            if (status != LIBDEFLATE_SUCCESS || consumed != zip.compressed) return;
+        }
+        if (zng_crc32_z(0, buf.get(), zip.size) != zip.crc) return;
+        owned = std::move(buf);
+        data = owned.get();
+    }
+};
+
+struct AAssetManager {
+    Mapping apk, cache;
+    std::unordered_map<std::string_view, Entry> entries;
+    std::vector<std::string_view> names;
+
+    bool init(const char* path) {
+        if (!apk.load(path, 512u << 20)) return false;
+        auto start = stain_directory(apk.data, apk.size);
+        auto end = stain_directory_end(apk.data, apk.size);
+        if (!start || end <= start || end + 22 > apk.size) return false;
+        // The EOCD count covers the entire archive, including non-assets.
+        auto count = apk.data[end + 10] + (apk.data[end + 11] << 8);
+        size_t offset = 0;
+        for (auto pos = start; pos < end;) {
+            if (!count--) return false;
+            auto z = stain_entry(apk.data, apk.size, pos);
+            if (z.next <= pos || z.next > end || z.data + z.compressed > start) return false;
+            pos = z.next;
+            std::string_view name(reinterpret_cast<const char*>(apk.data + z.name), z.name_len);
+            if (!name.starts_with(prefix) || name.ends_with('/')) continue;
+            name.remove_prefix(prefix.size());
+            if (name.find('\0') != name.npos || !entries.try_emplace(name, z, offset).second)
+                return false;
+            names.push_back(name);
+            if (z.method == 8) offset += z.size;
+        }
+        if (count || entries.empty()) return false;
+        if (offset) {
+            std::string filename(path);
+            filename.resize(filename.rfind('/') + 1);
+            cache.load((filename + "deflated.bin").c_str(), offset);
+        }
+        return true;
+    }
+
+    Entry* view(std::string_view name, bool zip_only = false) {
+        auto it = entries.find(name);
+        if (it == entries.end()) return nullptr;
+        auto& entry = it->second;
+        std::call_once(entry.once, [&] { entry.load(apk, cache, zip_only); });
+        return entry.data ? &entry : nullptr;
+    }
+
+    // Reopening /proc/self/fd keeps the original inode, even across an
+    // update, and unlike dup gives each reader an independent seek position.
+    int open_apk() const {
+        char path[64];
+        std::snprintf(path, sizeof(path), "/proc/self/fd/%d", apk.fd);
+        return open(path, O_RDONLY | O_CLOEXEC);
+    }
+};
+
+std::unique_ptr<AAssetManager> manager;
+
+struct AAsset {
+    const Entry* entry;
+    off_t pos;
+};
+
+struct AAssetDir {
+    std::vector<std::string> files;
+    size_t pos = 0;
+};
+
+AAssetManager* AAssetManager_fromJava(void*, void*) { return manager.get(); }
+
+AAsset* AAssetManager_open(AAssetManager* mgr, const char* name, int mode) {
+    if (!mgr || !name || mode < 0 || mode > 3) return nullptr;
+    auto entry = mgr->view(name);
+    return entry ? new (std::nothrow) AAsset{entry, 0} : nullptr;
+}
+
+AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* path) {
+    if (!mgr || !path) return nullptr;
+    std::string dir(path);
+    if (!dir.empty() && dir.back() != '/') dir += '/';
+    auto result = std::make_unique<AAssetDir>();
+    for (auto name : mgr->names) {
+        if (!name.starts_with(dir)) continue;
+        name.remove_prefix(dir.size());
+        if (name.find('/') == name.npos) result->files.emplace_back(name);
+    }
+    std::sort(result->files.begin(), result->files.end());
+    return result.release();
+}
+
+const char* AAssetDir_getNextFileName(AAssetDir* dir) {
+    if (!dir || dir->pos >= dir->files.size()) return nullptr;
+    return dir->files[dir->pos++].c_str();
+}
+
+void AAssetDir_rewind(AAssetDir* dir) { if (dir) dir->pos = 0; }
+void AAssetDir_close(AAssetDir* dir) { delete dir; }
+void AAsset_close(AAsset* asset) { delete asset; }
+
+const void* AAsset_getBuffer(AAsset* asset) { return asset ? asset->entry->data : nullptr; }
+int AAsset_isAllocated(AAsset* asset) { return asset && asset->entry->owned; }
+off_t AAsset_getLength(AAsset* asset) { return asset ? off_t(asset->entry->zip.size) : 0; }
+off_t AAsset_getRemainingLength(AAsset* asset) {
+    return asset ? AAsset_getLength(asset) - asset->pos : 0;
+}
+
+int AAsset_read(AAsset* asset, void* buf, size_t count) {
+    if (!asset || (!buf && count)) return -1;
+    count = std::min(count, size_t(AAsset_getRemainingLength(asset)));
+    if (count) std::memcpy(buf, asset->entry->data + asset->pos, count);
+    asset->pos += count;
+    return int(count);
+}
+
+off_t AAsset_seek(AAsset* asset, off_t offset, int whence) {
+    if (!asset) return -1;
+    auto length = AAsset_getLength(asset);
+    off_t base;
+    switch (whence) {
+        case SEEK_SET: base = 0; break;
+        case SEEK_CUR: base = asset->pos; break;
+        case SEEK_END: base = length; break;
+        default: return -1;
+    }
+    if (offset < -base || offset > length - base) return -1;
+    asset->pos = base + offset;
+    return asset->pos;
+}
+
+int AAsset_openFileDescriptor(AAsset* asset, off_t* start, off_t* length) {
+    if (!asset || asset->entry->zip.method != 0 || !start || !length) return -1;
+    int fd = manager->open_apk();
+    if (fd < 0) return -1;
+    *start = asset->entry->zip.data;
+    *length = AAsset_getLength(asset);
+    return fd;
+}
+
+// Enumerate independently, checking file count, names, sizes, contents and EOF.
+// libzip handles only verification, outside both timed sections.
+bool verify() {
+    int fd = manager->open_apk();
+    if (fd < 0) return false;
+    std::unique_ptr<zip_t, decltype(&zip_discard)> zip(zip_fdopen(fd, 0, nullptr), zip_discard);
+    if (!zip) {
+        close(fd);
+        return false;
+    }
+
+    uint8_t buf[65536];
+    size_t index = 0;
+    auto count = zip_get_num_entries(zip.get(), 0);
+    for (zip_int64_t i = 0; i < count; ++i) {
+        zip_stat_t st;
+        if (zip_stat_index(zip.get(), i, ZIP_FL_ENC_RAW, &st) != 0) return false;
+        std::string_view name(st.name);
+        if (!name.starts_with(prefix) || name.ends_with('/')) continue;
+        name.remove_prefix(prefix.size());
+        if (index == manager->names.size() || name != manager->names[index++]) return false;
+        auto entry = manager->view(name);
+        if (!entry || entry->zip.size != st.size) return false;
+        std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(
+            zip_fopen_index(zip.get(), i, 0), zip_fclose);
+        if (!file) return false;
+        size_t pos = 0;
+        while (pos < st.size) {
+            auto n = zip_fread(file.get(), buf, std::min(sizeof(buf), st.size - pos));
+            if (n <= 0 || std::memcmp(entry->data + pos, buf, n)) return false;
+            pos += n;
+        }
+        if (zip_fread(file.get(), buf, 1) != 0) return false;
+    }
+    return index == manager->names.size();
+}
+} // namespace
+
+bool stain_assets_init(const char* path) {
+    if (manager || !path || path[0] != '/') return false;
+    auto mgr = std::make_unique<AAssetManager>();
+    if (!mgr->init(path)) return false;
+    manager = std::move(mgr);
+    return true;
+}
+
+bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
+    if (!manager || !name || !data || !bytes) return false;
+    auto entry = manager->view(name);
+    if (!entry) return false;
+    *data = entry->data;
+    *bytes = entry->zip.size;
+    return true;
+}
+
+int stain_assets_benchmark(bool zip_only) {
+    if (!manager) return 1;
+    auto pass = [zip_only] {
+        for (auto name : manager->names) {
+            if (!manager->view(name, zip_only)) return false;
+        }
+        return true;
+    };
+    using Clock = std::chrono::steady_clock;
+    auto start = Clock::now();
+    if (!pass()) return 1;
+    auto first = Clock::now();
+    // Consume the payload in both paths, including the page faults a view
+    // alone can defer. Use the same streaming workload and entry order.
+    uint32_t crc = 0;
+    for (auto name : manager->names) {
+        auto entry = manager->view(name, zip_only);
+        crc = zng_crc32_z(crc, entry->data, entry->zip.size);
+    }
+    auto consumed = Clock::now();
+    for (int i = 0; i < 64; ++i) if (!pass()) return 1;
+    auto end = Clock::now();
+    size_t bytes = 0, mapped = 0;
+    for (auto& [name, entry] : manager->entries) {
+        bytes += entry.zip.size;
+        if (!entry.owned) mapped += entry.zip.size;
+    }
+    bool ok = verify();
+    using Micros = std::chrono::duration<double, std::micro>;
+    std::printf("{\"assets\":%zu,\"bytes\":%zu,\"mapped_bytes\":%zu,"
+                "\"stream_us\":%.3f,\"crc32\":%u,\"first_us\":%.3f,\"repeat64_us\":%.3f,\"verified\":%s}\n",
+                manager->names.size(), bytes, mapped, Micros(consumed - start).count(), crc, Micros(first - start).count(),
+                Micros(end - consumed).count(), ok ? "true" : "false");
+    return ok ? 0 : 1;
+}
+
+void* stain_assets(const char* symbol) {
+    if (!symbol || std::strncmp(symbol, "AAsset", 6)) return nullptr;
+#define RESOLVE(fn) if (!std::strcmp(symbol, #fn)) return reinterpret_cast<void*>(&fn)
+    RESOLVE(AAssetManager_fromJava);
+    RESOLVE(AAssetManager_open);
+    RESOLVE(AAssetManager_openDir);
+    RESOLVE(AAssetDir_getNextFileName);
+    RESOLVE(AAssetDir_rewind);
+    RESOLVE(AAssetDir_close);
+    RESOLVE(AAsset_close);
+    RESOLVE(AAsset_read);
+    RESOLVE(AAsset_getBuffer);
+    RESOLVE(AAsset_isAllocated);
+    // Android x86-64 uses 64-bit offsets in both versions of these calls.
+    static_assert(sizeof(off_t) == 8);
+#define RESOLVE_OFF(fn) RESOLVE(fn); if (!std::strcmp(symbol, #fn "64")) return reinterpret_cast<void*>(&fn)
+    RESOLVE_OFF(AAsset_getLength);
+    RESOLVE_OFF(AAsset_getRemainingLength);
+    RESOLVE_OFF(AAsset_seek);
+    RESOLVE_OFF(AAsset_openFileDescriptor);
+#undef RESOLVE_OFF
+#undef RESOLVE
+    return nullptr;
+}

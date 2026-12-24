@@ -229,6 +229,40 @@ def download(stage, active):
     return offered, label
 
 
+def prepare_assets(directory, tmp, version):
+    """Build the small DEFLATE sidecar. Stored assets stay inside the original APK."""
+    scratch = tmp / "resources"
+    scratch.mkdir()
+    for name in ("content", "android", "ExtraContent"):
+        (scratch / name).mkdir()
+    total = 0
+    cache = tmp / "deflated.bin"
+    with zipfile.ZipFile(directory / BASE) as archive, cache.open("xb") as out:
+        for info in archive.infolist():
+            if not info.filename.startswith("assets/") or info.is_dir():
+                continue
+            parts = info.filename.split("/")[1:]
+            if not parts or any(part in {"", ".", ".."} for part in parts):
+                raise Error("Invalid asset path.")
+            scratch.joinpath(*parts[:-1]).mkdir(parents=True, exist_ok=True)
+            if info.compress_type == zipfile.ZIP_STORED:
+                continue
+            total += info.file_size
+            if info.compress_type != zipfile.ZIP_DEFLATED or total > MAX_APK:
+                raise Error("Unsupported compressed asset layout.")
+            with archive.open(info) as src:
+                shutil.copyfileobj(src, out, 1 << 20)
+    target = directory / "resources"
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise Error("Invalid asset directory.")
+    if not target.exists():
+        scratch.rename(target)
+    cache.replace(directory / "deflated.bin")
+    meta = tmp / "version.txt"
+    meta.write_text(version + "\n", encoding="utf-8")
+    meta.replace(directory / "version.txt")
+
+
 def install(root, files):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (root / ".update.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -259,6 +293,10 @@ def install(root, files):
             expected = download(stage, active)
             if expected is None:
                 certify_existing(root / "builds" / str(active), Path(tmp))
+                live = root / "builds" / str(active)
+                if not all((live / f).exists() for f in ("version.txt", "resources", "deflated.bin")):
+                    _, name = verify_build(live)
+                    prepare_assets(live, Path(tmp), name)
                 print(f"Already using the newest listed x86_64 build ({active}).")
                 return
 
@@ -276,7 +314,9 @@ def install(root, files):
         dest.parent.mkdir(exist_ok=True)
         if dest.exists() or dest.is_symlink():
             certify_existing(dest, Path(tmp), staged=stage)
+            prepare_assets(dest, Path(tmp), name)
         else:
+            prepare_assets(stage, Path(tmp), name)
             (stage / RECEIPT).write_bytes(receipt(stage))
             stage.rename(dest)
         link = Path(tmp) / "current"

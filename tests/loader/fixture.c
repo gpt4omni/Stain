@@ -1,0 +1,13 @@
+#include <stdlib.h>
+
+#ifdef FIXTURE_android
+int AFixtureValue(void) { abort(); }
+#elif defined(FIXTURE_dl)
+void* dlopen(const char* path, int flags) { abort(); }
+void* dlsym(void* library, const char* name) { abort(); }
+int dlclose(void* library) { abort(); }
+#elif defined(FIXTURE_m)
+double sqrt(double x) { abort(); }
+#elif defined(FIXTURE_c)
+size_t strlen(const char* s) { abort(); }
+#endif

@@ -1,0 +1,148 @@
+#include "bionic.h"
+
+#undef NDEBUG
+#include <cassert>
+#include <barrier>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <netdb.h>
+#include <pthread.h>
+#include <signal.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+template<class Fn>
+Fn* lookup(const char* name) {
+    void* addr = stain_bionic(name);
+    assert(addr);
+    return reinterpret_cast<Fn*>(addr);
+}
+
+void sync_test() {
+    using Op = int(void*);
+    auto lock = lookup<Op>("pthread_mutex_lock");
+    auto unlock = lookup<Op>("pthread_mutex_unlock");
+    auto destroy = lookup<Op>("pthread_mutex_destroy");
+    auto trylock = lookup<Op>("pthread_mutex_trylock");
+
+    // Bionic permits 4-byte alignment, even on 64-bit Android.
+    alignas(8) uint32_t storage[12]{};
+    uint32_t* m = storage + 1;
+    storage[11] = 0xcafe;
+    int count = 0;
+    std::barrier start(8);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&] {
+            start.arrive_and_wait();
+            for (int n = 0; n < 1000; ++n) {
+                assert(lock(m) == 0);
+                ++count;
+                assert(unlock(m) == 0);
+            }
+        });
+    }
+    for (auto& t : threads) t.join();
+    assert(count == 8000);
+    assert(destroy(m) == 0);
+
+    *m = 1u << 14;  // Static recursive initializer.
+    assert(lock(m) == 0 && trylock(m) == 0);
+    assert(unlock(m) == 0 && unlock(m) == 0 && destroy(m) == 0);
+
+    std::memset(m, 0xaa, 40);
+    auto init = lookup<int(void*, const pthread_mutexattr_t*)>("pthread_mutex_init");
+    assert(init(m, nullptr) == 0);
+    assert(lock(m) == 0 && trylock(m) == EBUSY);
+    uint32_t cond[12]{2};  // Static CLOCK_MONOTONIC initializer.
+    auto timed = lookup<int(void*, void*, const timespec*)>("pthread_cond_timedwait");
+    timespec past{};
+    assert(timed(cond, m, &past) == ETIMEDOUT);
+    bool ready = false;
+    std::thread t([&] {
+        assert(lock(m) == 0);
+        ready = true;
+        assert(lookup<Op>("pthread_cond_signal")(cond) == 0);
+        assert(unlock(m) == 0);
+    });
+    auto wait = lookup<int(void*, void*)>("pthread_cond_wait");
+    while (!ready) assert(wait(cond, m) == 0);
+    assert(unlock(m) == 0);
+    t.join();
+    assert(lookup<Op>("pthread_cond_destroy")(cond) == 0);
+    assert(destroy(m) == 0 && storage[11] == 0xcafe);
+
+    uint32_t rw[14]{};
+    assert(lookup<Op>("pthread_rwlock_rdlock")(rw) == 0);
+    assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
+    assert(lookup<Op>("pthread_rwlock_wrlock")(rw) == 0);
+    assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
+    assert(lookup<Op>("pthread_rwlock_destroy")(rw) == 0);
+
+    alignas(8) uint32_t sem[5]{0, 0, 0, 0, 42};
+    assert(lookup<int(void*, int, unsigned)>("sem_init")(sem, 0, 0) == 0);
+    assert(lookup<Op>("sem_post")(sem) == 0);
+    assert(lookup<Op>("sem_wait")(sem) == 0);
+    assert(lookup<Op>("sem_destroy")(sem) == 0 && sem[4] == 42);
+}
+
+void stdio_test() {
+    auto* streams = lookup<unsigned char>("__sF");
+    auto fd = lookup<int(FILE*)>("fileno");
+    assert(fd(reinterpret_cast<FILE*>(streams)) == STDIN_FILENO);
+    assert(fd(reinterpret_cast<FILE*>(streams + 152)) == STDOUT_FILENO);
+    assert(fd(reinterpret_cast<FILE*>(streams + 304)) == STDERR_FILENO);
+    assert(fd(*lookup<FILE*>("stderr")) == STDERR_FILENO);
+
+    FILE* file = std::tmpfile();
+    assert(file);
+    auto put = lookup<size_t(const void*, size_t, size_t, FILE*, size_t)>("__fwrite_chk");
+    auto get = lookup<size_t(void*, size_t, size_t, FILE*, size_t)>("__fread_chk");
+    assert(put("abcd", 2, 2, file, 4) == 2);
+    rewind(file);
+    char bytes[4]{};
+    assert(get(bytes, 2, 2, file, 4) == 2 && !std::memcmp(bytes, "abcd", 4));
+    assert(lookup<int(FILE*)>("fclose")(file) == 0);
+}
+
+void address_test() {
+    using stain::bionic::Address;
+    auto resolve = lookup<int(const char*, const char*, const Address*, Address**)>("getaddrinfo");
+    auto release = lookup<void(Address*)>("freeaddrinfo");
+    auto reverse = lookup<int(const sockaddr*, socklen_t, char*, socklen_t, char*, socklen_t, int)>("getnameinfo");
+    Address hint{}, *result{};
+    hint.flags = 4 | 8;  // Numeric host and service only.
+    assert(resolve("127.0.0.1", "8080", &hint, &result) == 0);
+    assert(result && result->addr && result->addr->sa_family == AF_INET);
+    char host[32]{}, service[16]{};
+    assert(reverse(result->addr, result->len, host, sizeof(host), service, sizeof(service), 2 | 8) == 0);
+    assert(!strcmp(host, "127.0.0.1") && !strcmp(service, "8080"));
+    release(result);
+    assert(resolve("invalid", "8080", &hint, &result) == 8 && !result);
+}
+}  // namespace
+
+int main() {
+    assert(stain_bionic("memcpy") == nullptr);
+    assert(lookup<int*()>("__errno")() == &errno);
+    auto conf = lookup<long(int)>("sysconf");
+    assert(conf(0x27) == getpagesize());
+    assert(conf(0x61) == sysconf(_SC_NPROCESSORS_ONLN));
+    assert(conf(-1) == -1 && errno == EINVAL);
+    char value[92];
+    auto get = lookup<int(const char*, char*)>("__system_property_get");
+    assert(get("ro.build.version.sdk", value) == 2 && !strcmp(value, "35"));
+    assert(get("unknown", value) == 0 && !*value);
+    uint64_t mask[2] = {0, 123};
+    assert(lookup<int(uint64_t*)>("sigfillset")(mask) == 0 && mask[0] == UINT64_MAX);
+    assert(lookup<int(uint64_t*)>("sigemptyset")(mask) == 0 && mask[0] == 0);
+    assert(lookup<int(int, const uint64_t*, uint64_t*)>("pthread_sigmask")(SIG_SETMASK, nullptr, mask) == 0);
+    assert(mask[1] == 123);
+    sync_test();
+    stdio_test();
+    address_test();
+}

@@ -6,6 +6,7 @@ for package in src depot meter; do
     (cd "$package" && blood test && blood check && blood lint)
 done
 meter/smoke.sh
+ctest --test-dir build/standalone --output-on-failure
 python3 -B -m unittest discover -s tests
 tests/test_install.sh
 if [[ -x build/stain ]]; then

@@ -4,7 +4,7 @@ set -eu
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 cleanup() {
-    for artifact in abi adapter report.json relative.json meter.h libstain_meter.a; do
+    for artifact in abi meter.h libstain_meter.a; do
         if [ -f "$tmp/$artifact" ]; then rm "$tmp/$artifact"; fi
     done
     rmdir "$tmp"
@@ -27,7 +27,3 @@ int main(void) {
 }
 C
 "$tmp/abi"
-rustc --edition=2021 -Dwarnings -L "native=$tmp" smoke.rs -o "$tmp/adapter"
-cd "$tmp"
-STAIN_METER=relative.json ./adapter
-STAIN_METER="$PWD/report.json" ./adapter

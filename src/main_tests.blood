@@ -1,22 +1,40 @@
 namespace stain
 
-test "accept only positive canonical place IDs" {
+test "package directory and command validation" {
     assert valid(["play"])
-    assert valid(["meter", "1818"])
-    assert !valid(["play", "0"])
-    assert !valid(["play", "12&secret=1"])
+    assert valid(["meter"])
+    assert !valid(["meter", "game"])
     assert !valid(["play", "../32"])
-    assert !valid(["meter", "9223372036854775808"])
+    assert number("24086")
+    assert !number("0")
+    assert !number("001")
+    assert !number("12&secret=1")
+    assert !number("9223372036854775808")
     assert !valid(["smoke", "3"])
     assert !valid(["assets", "unknown"])
     assert !valid(["import"])
     assert valid(["import", "base.apk", "split.apk"])
 }
 
-test "no shell expansion and no inherited join data" {
-    let argv = runtime_args("/my dir/stain-runtime", "/pkg", ["play", "1818"])
+test "report accepts only the gameplay selector" {
+    assert valid(["report"])
+    assert valid(["report", "game"])
+    assert !valid(["report", "menu"])
+    assert !valid(["report", "../game.json"])
+    assert !valid(["report", "game", "extra"])
+}
+
+test "runtime arguments handle spaces without a shell" {
+    let argv = runtime_args("/my dir/stain-runtime", "/pkg", "/data path", ["play"])
     assert argv[0] == "/my dir/stain-runtime"
-    assert argv[4] == "/pkg/base.apk"
-    assert argv[argv.len() - 1] == "roblox://experiences/start?placeId=1818"
-    assert !runtime_args("run", "/pkg", ["assets", "zip"]).contains("--join-url")
+    assert argv[2] == "/pkg"
+    assert argv[4] == "/data path"
+    assert !argv.contains("--smoke")
+    let smoke = runtime_args("run", "/pkg", "/data path/smoke", ["smoke"])
+    assert smoke[4] == "/data path/smoke"
+    assert smoke[5] == "--smoke"
+    let bench = runtime_args("run", "/pkg", "/data", ["assets", "zip"])
+    assert bench[1] == "--assets"
+    assert bench[2] == "/pkg/base.apk"
+    assert bench[3] == "zip"
 }

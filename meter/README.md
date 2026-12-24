@@ -1,32 +1,43 @@
-# Present timing
+# Frame timing
 
-Set `STAIN_METER` to an absolute path in an existing writable directory
-before starting a Stain-built Cordial runtime. Use a fresh filename for
-each run. With the variable unset or relative, no worker starts.
+Run `stain meter` or select **Play and record frame statistics** from the
+desktop entry. In another terminal, run `stain report` to see the latest
+window. Use `stain report game` for the most recent gameplay sample. Ordinary
+launches leave the reports alone.
 
-The worker reads Cordial’s existing frame-pacing ring after 500 ms, then
-every two seconds after its first report. It atomically replaces the JSON
-file only when new intervals arrive. A stationary report can mean rendering
-has stopped. The last report survives exit and can omit the final two seconds.
+The [display adapter](../host/display.cc) records a timestamp after each
+successful Vulkan present or EGL buffer swap, including suboptimal Vulkan
+presents. The [host](../host/frames.cc) starts a new timing window when
+the client changes phase. The first presentation in each phase starts the
+clock. The [Blood summary function](lib.blood) analyzes the most recent
+1,024 positive intervals in that phase, or fewer if the phase just began.
+No pixels are sampled.
 
-- `total_frames` counts recorded intervals since process start. The first
-  present establishes the clock.
-- `frames` counts positive intervals in the latest 1,024 ring slots. A
-  concurrent update can leave the snapshot one frame behind.
-- `fps` divides that count by the sum of those intervals in seconds.
-- `p50_ms`, `p99_ms` and `max_ms` describe the same window. Percentiles
-  use nearest rank, so p99 equals the maximum below 100 samples.
+The reports live in `$XDG_DATA_HOME/stain`, normally `~/.local/share/stain`.
+The host checks for new samples about once a second and at normal exit.
+`frames.json` shows the latest phase with measurements. The client's
+experience start and stop events identify gameplay. `game.json` keeps the
+last gameplay sample across menus and sessions until a new one replaces it.
+The startup test writes separately to `smoke/frames.json`.
 
-These intervals measure calls to present on the Vulkan path, before the
-display driver handles them. They include loading, idle gaps and stalls.
-GLES does not populate this ring. No frame contents are read.
+| JSON field | Meaning |
+| --- | --- |
+| `phase` | `startup`, `menu` or `game`. |
+| `total_frames` | Successful presentations since process start, including the first in each phase. |
+| `frames` | Complete intervals in this phase's window, up to 1,024. |
+| `fps` | Window interval count divided by their total duration in seconds. |
+| `p50_ms`, `p99_ms` | Nearest-rank median and 99th percentile in milliseconds. |
+| `max_ms` | Longest interval in the window, in milliseconds. |
 
-## Offline verification
+A high p99 can expose stalls hidden by an average. With fewer than 100
+samples p99 equals the maximum. These are intervals between API returns.
+They cannot measure display scanout or input latency.
 
-From the repository root, run `./meter/smoke.sh` to test the Blood library,
-generated C ABI and Rust reporter with synthetic intervals. To measure the
-cost of analyzing one full window with Blood’s benchmark compiler settings,
-run the following command. This benchmark runs without a game or GPU.
+## Offline checks
+
+From the repository root, `meter/smoke.sh` runs Blood tests and checks
+the generated C interface against synthetic intervals. To benchmark the
+summary calculation on a full window, run the following commands.
 
 ```sh
 cd meter
