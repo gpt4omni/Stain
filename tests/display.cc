@@ -239,12 +239,37 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(!SDL_CursorVisible());
 }
 
+static void test_decorations() {
+    auto env = SDL_GetEnvironment();
+    constexpr auto allow = SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR;
+    constexpr auto prefer = SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR;
+    SDL_UnsetEnvironmentVariable(env, allow);
+    SDL_UnsetEnvironmentVariable(env, prefer);
+    auto check = [&](const char* desktop, bool expected) {
+        CHECK(SDL_SetEnvironmentVariable(env, "XDG_CURRENT_DESKTOP", desktop, true));
+        SDL_ResetHint(allow);
+        CHECK(stain_display(nullptr, nullptr));
+        CHECK(SDL_GetHintBoolean(allow, true) == expected);
+        stain_display_close();
+    };
+    check("GNOME", true);
+    check("other:hyprland:session", false);
+    CHECK(SDL_SetEnvironmentVariable(env, prefer, "1", true));
+    check("Hyprland", true);
+    SDL_UnsetEnvironmentVariable(env, prefer);
+    CHECK(SDL_SetEnvironmentVariable(env, allow, "1", true));
+    check("Hyprland", true);
+}
+
 int main(int argc, char** argv) {
     test_extents();
     test_present_count();
     // The default test never opens a desktop window. Opt in on a private
     // Xvfb/Wayland display with --egl and/or --vulkan for real driver tests.
-    if (argc == 1) setenv("SDL_VIDEO_DRIVER", "dummy", 1);
+    if (argc == 1) {
+        setenv("SDL_VIDEO_DRIVER", "dummy", 1);
+        test_decorations();
+    }
     int x = 640, y = 360;
     void* window = stain_display(&x, &y);
     CHECK(window && x > 0 && y > 0);
@@ -300,6 +325,8 @@ int main(int argc, char** argv) {
     CHECK(stain_pump() && !resizes); // stale queued pixel dimensions
     auto swapchain = create_test_chain(x, y);
     auto main = SDL_GetWindowFromID(main_id);
+    int tile_w, tile_h;
+    CHECK(main && SDL_GetWindowSize(main, &tile_w, &tile_h));
     CHECK(main && SDL_SetWindowSize(main, 744, 417));
     CHECK(SDL_SyncWindow(main));
     SDL_PumpEvents();
@@ -311,6 +338,18 @@ int main(int argc, char** argv) {
     CHECK(SDL_GetWindowSizeInPixels(main, &w, &h));
     CHECK(width(window) == w && height(window) == h && (w != x || h != y));
     CHECK(stain_pump() && resizes == 1);
+    test_swapchain(swapchain, true);
+    // Move back to the tile and then float again at the same size. The old
+    // swapchain can survive both transitions while the client is idle.
+    auto configure = [&](int logical_w, int logical_h) {
+        CHECK(SDL_SetWindowSize(main, logical_w, logical_h));
+        CHECK(SDL_SyncWindow(main) && stain_pump());
+    };
+    configure(tile_w, tile_h);
+    CHECK(width(window) == x && height(window) == y);
+    test_swapchain(swapchain, false);
+    configure(744, 417);
+    CHECK(width(window) == w && height(window) == h);
     test_swapchain(swapchain, true);
     // A background render thread can query the extent, pause across a burst
     // of configure events and only then create the old-size swapchain.

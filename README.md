@@ -4,10 +4,14 @@ Stain is an experimental Linux x86-64 launcher and compatibility host for
 the unmodified x86-64 Android build of Roblox. It runs the native client
 in a desktop window. The repository contains no Roblox APK or game assets.
 
-**Compatibility is incomplete.** The host implements a subset of Android and
-JNI. Android media codecs and image capture are unavailable. A successful
-startup test checks the app-ready signal and presentation activity. Sign-in,
-joining an experience and in-game performance still need separate validation.
+**Compatibility is incomplete.** On this Linux host, Roblox for Android
+2.749.1427 (24086) reached the menus, but recent attempts to join public
+experiences returned error 524 before the client confirmed loading.
+In-game performance remains unverified.
+
+The host implements a subset of Android and JNI. Android media codecs and
+image capture are unavailable. A successful startup test checks the app-ready
+signal and presentation activity. Sign-in still needs separate validation.
 Client updates can change compatibility.
 
 Some Android text fields show what you typed only after you click away.

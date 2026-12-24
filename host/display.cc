@@ -96,6 +96,20 @@ struct Display {
 } screen;
 void (*on_event)(const SDL_Event&);
 
+bool hyprland_session() {
+    const char* current = SDL_getenv("XDG_CURRENT_DESKTOP");
+    if (!current || !*current) return SDL_getenv("HYPRLAND_INSTANCE_SIGNATURE") != nullptr;
+    constexpr std::string_view hyprland = "Hyprland";
+    std::string_view desktops(current);
+    while (!desktops.empty()) {
+        auto name = desktops.substr(0, desktops.find(':'));
+        if (name.size() == hyprland.size() && !SDL_strncasecmp(name.data(), hyprland.data(), name.size())) return true;
+        if (name.size() == desktops.size()) break;
+        desktops.remove_prefix(name.size() + 1);
+    }
+    return false;
+}
+
 // SDL cursor visibility belongs to this video subsystem. Never capture the
 // mouse, and restore only the cursor that this window hid.
 void update_cursor() {
@@ -143,6 +157,9 @@ void sync_pixels(SDL_WindowID id) {
     stain::Extent pixels{uint32_t(w), uint32_t(h)};
     if (pixels == screen.pixels.load()) return;
     screen.pixels = pixels;
+    // A tiled window can return to the same floating size while retaining
+    // its original swapchain. Each actual transition needs a fresh hint.
+    screen.notified_pixels.store({});
     if (on_event) {
         SDL_Event resized{};
         resized.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
@@ -387,6 +404,10 @@ void* stain_graphics(const char* symbol) {
 void* stain_display(int* width, int* height) {
     if (!screen.window) {
         SDL_SetAppMetadata("Stain", nullptr, "stain");
+        // SDL's libdecor path restores a cached size on the first floating
+        // configure. Hyprland can send the final workspace size in that event.
+        if (hyprland_session() && !SDL_GetHintBoolean(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, false))
+            SDL_SetHintWithPriority(SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR, "0", SDL_HINT_DEFAULT);
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             std::fprintf(stderr, "Stain: SDL video: %s\n", SDL_GetError());
             return nullptr;
