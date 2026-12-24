@@ -1,0 +1,13 @@
+namespace meter
+
+pub fn bench_full_window(mut b: std.perf.Bencher) -> u64 {
+    let intervals: Vec<u32> = []
+    for i in 0..1024 {
+        intervals.push((7000 + (i * 3571) % 9000).to_u32())
+    }
+    let checksum: u64 = 0
+    while b.step() {
+        checksum += summary(intervals).p99_us.to_u64()
+    }
+    checksum
+}

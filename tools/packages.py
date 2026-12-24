@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Fetch or import a Roblox Android build. No login, client data or runtime hooks."""
+
+import argparse
+import fcntl
+import hashlib
+import http.client
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+PACKAGE = "com.roblox.client"
+BASE, SPLIT = "base.apk", "split_config.x86_64.apk"
+ENGINE, RECEIPT = "libroblox.so", "verified.txt"
+# SHA-256 of the Android signing certificates for com.roblox.client, independently
+# published at https://www.roblox.com/.well-known/assetlinks.json (2026-12-24).
+# The current APK uses a signing-key rotation at API 33. Ignore source stamps.
+SIGNERS = {
+    "44932ea35a17a267372d71b54d1a0cb3da0dca5113e94406ae2fe18090ba1477",
+    "2bebd189e8d3106401347056c93d045b61e20e22d0c3cbed85474aeb00a3d12a",
+}
+INDEX = f"https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name={PACKAGE}"
+HOSTS = {"api.pureapk.com", "download.pureapk.com", "data.winudf.com"}
+MAX_APK = 512 * 1024**2
+
+
+class Error(Exception):
+    pass
+
+
+def check_url(url):
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.netloc not in HOSTS:
+        raise Error("APKPure returned an unexpected download location. Import an APK instead.")
+
+
+class Redirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url, headers=None):
+    check_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.1 (Linux; x86_64)", **(headers or {})})
+    response = urllib.request.build_opener(Redirects()).open(req, timeout=45)
+    if response.status != 200 or response.headers.get_content_type() == "text/html":
+        response.close()
+        raise Error("APKPure did not provide a download. Import an APK instead.")
+    return response
+
+
+def latest(data):
+    # APKPure's binary listing uses one version_list record per release.
+    # Treat it only as a hint. Verify the signed package and version independently.
+    records = {}
+    for row in data.split(b"\x0cversion_list")[1:]:
+        version = re.search(rb'com\.roblox\.client\*.(\d{1,10})2.([0-9.]{1,48}):', row, re.S)
+        if version:
+            code, name = version.groups()
+            records[int(code)] = (name.decode(), row)
+    if not records:
+        raise Error("No x86_64 versions found in APKPure's response. Use import.")
+    code = max(records)
+    name, row = records[code]
+    urls = re.findall(rb'https://download\.pureapk\.com/b/APK/[!-~]+', row)
+    if len(urls) != 1:
+        raise Error("The newest listing lacks a single x86_64 APK. Import a base and split.")
+    return code, name, urls[0].decode()
+
+
+def transfer(source, destination, limit=MAX_APK):
+    with destination.open("xb") as out:
+        while block := source.read(1024 * 1024):
+            limit -= len(block)
+            if limit < 0:
+                raise Error(f"{destination.name} exceeds its size limit.")
+            out.write(block)
+        if not out.tell():
+            raise Error(f"{destination.name} is empty.")
+
+
+def android_tool(name, *args):
+    sdk = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
+    versions = sorted((sdk / "build-tools").glob("*"), reverse=True)
+    exe = next((d / name for d in versions if os.access(d / name, os.X_OK)), shutil.which(name))
+    if not exe:
+        raise Error(f"Install Android SDK Build Tools and set ANDROID_HOME to find {name}.")
+    env = dict(os.environ, LC_ALL="C")
+    jdk = Path(os.getenv("JAVA_HOME") or Path.home() / ".local/share/mise/installs/java/17")
+    if (jdk / "bin/java").is_file():
+        env["PATH"] = f"{jdk}/bin:{env.get('PATH', '')}"
+    result = subprocess.run([exe, *args], env=env, capture_output=True, text=True,
+                            errors="replace", timeout=90)
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip().splitlines()
+        raise Error(f"{name} failed. Check the APK and Java 17+. {detail[0][:200] if detail else ''}")
+    return result.stdout
+
+
+def verify(apk, split=False):
+    report = android_tool("apksigner", "verify", "--verbose", "--print-certs", apk)
+    # Build Tools print either 'Signer #1' or a per-platform V3.x signer.
+    digests = frozenset(re.findall(
+        r"^(?:Signer #\d+|V[\d.]+ Signer: \([^\n]*?\)) certificate SHA-256 digest: ([\da-f]{64})$",
+        report, re.M))
+    if (not digests or not digests <= SIGNERS or not re.search(r"^Number of signers: 1$", report, re.M)
+            or not re.search(r"^Verified using v[23] .*: true$", report, re.M)):
+        raise Error(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
+    badging = android_tool("aapt", "dump", "badging", apk)
+    line = next((s for s in badging.splitlines() if s.startswith("package: ")), "")
+    fields = dict(re.findall(r"(\w+)='([^']*)'", line))
+    code, name = fields.get("versionCode", ""), fields.get("versionName", "")
+    # Bundle-generated splits can omit the display name. The numeric code is mandatory.
+    if fields.get("name") != PACKAGE or not re.fullmatch(r"[1-9]\d{0,9}", code) or not (name or split):
+        raise Error(f"{apk.name} is not a versioned {PACKAGE} APK.")
+    if fields.get("split") != ("config.x86_64" if split else None):
+        raise Error(f"{apk.name} is the wrong split. Supply the base first, then config.x86_64.")
+    return int(code), name, digests
+
+
+def verify_build(directory):
+    code, name, keys = verify(directory / BASE)
+    split = directory / SPLIT
+    if not split.is_symlink():
+        scode, sname, skeys = verify(split, True)
+        if scode != code or (sname and sname != name) or skeys != keys:
+            raise Error("Base and split must share the same version and signing certificates.")
+    elif split.readlink() != Path(BASE):
+        raise Error(f"Unexpected split link in {directory}.")
+    with zipfile.ZipFile(directory / BASE) as base:
+        if not any(p.startswith("assets/") for p in base.namelist()):
+            raise Error("The base APK has no Roblox assets.")
+    return code, name
+
+
+def engine(directory, *, check_only=False):
+    # Only the engine needs to exist outside the signed APK for the linker.
+    with zipfile.ZipFile(directory / SPLIT) as apk:
+        entries = [e for e in apk.infolist() if e.filename == f"lib/x86_64/{ENGINE}"]
+        if len(entries) != 1:
+            raise Error("Missing or duplicate lib/x86_64/libroblox.so. Provide the matching x86_64 split.")
+        if entries[0].file_size > MAX_APK:
+            raise Error("Native library exceeds the size limit.")
+        with apk.open(entries[0]) as src:
+            # ELF64, little-endian, ET_DYN, EM_X86_64.
+            header = src.read(20)
+            if header[:6] != b"\x7fELF\x02\x01" or header[16:] != b"\x03\0\x3e\0":
+                raise Error(f"{ENGINE} is not an x86_64 shared library.")
+            src.seek(0)
+            if check_only:
+                if hashlib.file_digest(src, "sha256").digest() != digest(directory / ENGINE):
+                    raise Error(f"{directory / ENGINE} does not match the signed APK. Refusing to certify it.")
+            else:
+                transfer(src, directory / ENGINE, entries[0].file_size)
+
+
+def digest(path):
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").digest()
+
+
+def receipt(directory):
+    """The runtime's two stat records. These are a change detector, not proof of origin."""
+    rows = []
+    for name in (BASE, ENGINE):
+        info = (directory / name).lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise Error(f"Expected a regular file at {directory / name}.")
+        rows.append(f"{name} {info.st_size} {info.st_mtime_ns} {info.st_ino}\n")
+    return "".join(rows).encode("ascii")
+
+
+def certify_existing(directory, tmp, *, staged=None):
+    """Migrate an old build in place only after checking the actual installed bytes."""
+    if directory.is_symlink() or not directory.is_dir():
+        raise Error(f"Expected a local build directory at {directory}.")
+    split = directory / SPLIT
+    if (split.is_symlink() and split.readlink() != Path(BASE)) or not split.is_file():
+        raise Error(f"Expected a local split APK or link to {BASE} in {directory}.")
+    before = receipt(directory)
+    dest = directory / RECEIPT
+    if staged is None:
+        if not dest.is_symlink() and dest.is_file() and dest.stat().st_size == len(before):
+            if dest.read_bytes() == before:
+                return
+        print(f"Rechecking installed build {directory.name} against its signed APKs…", flush=True)
+        code, _ = verify_build(directory)
+        if str(code) != directory.name:
+            raise Error(f"Signed APK version {code} does not match {directory}.")
+        engine(directory, check_only=True)
+    else:
+        # The staged files have just passed SDK verification. Compare the
+        # original files, then use their own inodes and timestamps in the record.
+        names = (BASE, ENGINE) if split.is_symlink() and (staged / SPLIT).is_symlink() else (BASE, SPLIT, ENGINE)
+        if any(digest(staged / name) != digest(directory / name) for name in names):
+            raise Error(f"Different files already exist in {directory}. Keeping current.")
+    if receipt(directory) != before:
+        raise Error(f"Files in {directory} changed during verification. Try again.")
+    pending = tmp / RECEIPT
+    pending.write_bytes(before)
+    pending.replace(dest)
+
+
+def download(stage, active):
+    print("Checking APKPure for an x86_64 Roblox build…", flush=True)
+    # Target ABI and Android API level only. No per-device or account identifiers.
+    with fetch(INDEX, {"x-abis": "x86_64", "x-sv": "36"}) as response:
+        data = response.read(4 * 1024**2 + 1)
+    if len(data) > 4 * 1024**2:
+        raise Error("Oversized APKPure version listing. Use import.")
+    offered, label, url = latest(data)
+    if active == offered:
+        return None
+    if offered < active:
+        raise Error(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
+    print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
+    with fetch(url) as response:
+        transfer(response, stage / BASE)
+    return offered, label
+
+
+def install(root, files):
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (root / ".update.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (root / "builds").is_symlink():
+            raise Error(f"Expected a local builds directory in {root}.")
+        current = root / "current"
+        active = 0
+        if current.is_symlink():
+            target = os.readlink(current)
+            if not re.fullmatch(r"builds/[1-9]\d{0,9}", target):
+                raise Error("Unexpected current link. Check your Stain package directory.")
+            active = int(Path(target).name)
+        elif current.exists():
+            raise Error("Expected current to be a symlink. Check your Stain package directory.")
+        stage = Path(tmp) / "build"
+        stage.mkdir()
+        expected = None
+        if files:
+            if len(files) == 2 and files[0].samefile(files[1]):
+                files = files[:1]
+            for src, dst in zip(files, (BASE, SPLIT)):
+                if not src.is_file():
+                    raise Error(f"Expected an APK file at {src}.")
+                with src.open("rb") as stream:
+                    transfer(stream, stage / dst)
+        else:
+            expected = download(stage, active)
+            if expected is None:
+                certify_existing(root / "builds" / str(active), Path(tmp))
+                print(f"Already using the newest listed x86_64 build ({active}).")
+                return
+
+        if len(files) != 2 or digest(stage / BASE) == digest(stage / SPLIT):
+            # A universal APK serves both roles. Keep its signed bytes intact.
+            (stage / SPLIT).unlink(missing_ok=True)
+            (stage / SPLIT).symlink_to(BASE)
+        code, name = verify_build(stage)
+        if expected and (code, name) != expected:
+            raise Error("Signed APK does not match the mirror listing. Keeping current.")
+        if code < active:
+            raise Error(f"Refusing downgrade from {active} to {code}.")
+        engine(stage)
+        dest = root / "builds" / str(code)
+        dest.parent.mkdir(exist_ok=True)
+        if dest.exists() or dest.is_symlink():
+            certify_existing(dest, Path(tmp), staged=stage)
+        else:
+            (stage / RECEIPT).write_bytes(receipt(stage))
+            stage.rename(dest)
+        link = Path(tmp) / "current"
+        link.symlink_to(dest.relative_to(root))
+        link.replace(current)
+        print(f"Verified Roblox {name} ({code}) at {dest}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for cmd in ("sync", "import"):
+        action = actions.add_parser(cmd)
+        action.add_argument("--root", required=True, type=Path)
+        if cmd == "import":
+            action.add_argument("base", type=Path)
+            action.add_argument("split", type=Path, nargs="?")
+    args = parser.parse_args()
+    files = [] if args.action == "sync" else [p for p in (args.base, args.split) if p]
+    try:
+        install(args.root.absolute(), files)
+    except urllib.error.HTTPError as exc:
+        sys.exit(f"APKPure returned HTTP {exc.code}. Try later or import an official APK.")
+    except (OSError, Error, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired,
+            http.client.HTTPException) as exc:
+        sys.exit(f"Stain package update failed: {exc}")
+
+
+if __name__ == "__main__":
+    main()

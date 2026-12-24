@@ -1,0 +1,59 @@
+--- a/crates/cordial-runtime/src/android/etc_decode.rs
++++ b/crates/cordial-runtime/src/android/etc_decode.rs
+@@ -174,25 +174,24 @@
+ }
+ 
+ fn subblocks(c1: [i32; 3], c2: [i32; 3], b3: u8, lo: u32, opaque: bool, out: &mut [[u8; 4]; 16]) {
+-    let cw = [usize::from(b3 >> 5), usize::from((b3 >> 2) & 7)];
++    // Each half uses four colours. Resolve the punch-through rule and clamp
++    // once per colour, leaving only indexed loads for the sixteen texels.
++    let palette = |base: [i32; 3], [small, large]: [i32; 2]| {
++        let colour = |m: i32| [clamp8(base[0] + m), clamp8(base[1] + m), clamp8(base[2] + m), 255];
++        if opaque {
++            [colour(small), colour(large), colour(-small), colour(-large)]
++        } else {
++            [colour(0), colour(large), [0; 4], colour(-large)]
++        }
++    };
++    let first = palette(c1, INTENSITY[usize::from(b3 >> 5)]);
++    let second = palette(c2, INTENSITY[usize::from((b3 >> 2) & 7)]);
+     let flip = b3 & 1 != 0;
+     for y in 0..4 {
+         for x in 0..4 {
+-            let second = if flip { y >= 2 } else { x >= 2 };
+-            let (base, table) = if second { (c2, INTENSITY[cw[1]]) } else { (c1, INTENSITY[cw[0]]) };
+-            let idx = pixel_index(lo, x, y);
+-            if !opaque && idx == 2 {
+-                out[y * 4 + x] = [0, 0, 0, 0];
+-                continue;
+-            }
+-            let m = match idx {
+-                0 if !opaque => 0,
+-                0 => table[0],
+-                1 => table[1],
+-                2 => -table[0],
+-                _ => -table[1],
+-            };
+-            out[y * 4 + x] = [clamp8(base[0] + m), clamp8(base[1] + m), clamp8(base[2] + m), 255];
++            let use_second = if flip { y >= 2 } else { x >= 2 };
++            let colours = if use_second { &second } else { &first };
++            out[y * 4 + x] = colours[pixel_index(lo, x, y)];
+         }
+     }
+ }
+@@ -380,6 +379,15 @@
+                 decode_block(format, &src.data[off..off + bb], &mut texels);
+                 let copy_bytes = cols * tb;
+                 let dst_x = bx * 4 * tb;
++                // Full 4-byte texel blocks are four fixed 16-byte transfers. Keep the
++                // variable-length path for R11 and partial blocks at mip edges.
++                if rows == 4 && copy_bytes == 16 {
++                    for y in 0..4 {
++                        let d = y * row_bytes + dst_x;
++                        buf[d..d + 16].copy_from_slice(&texels[y * 16..y * 16 + 16]);
++                    }
++                    continue;
++                }
+                 for y in 0..rows {
+                     let s = y * 4 * tb;
+                     let d = y * row_bytes + dst_x;

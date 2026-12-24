@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+for package in src depot meter; do
+    (cd "$package" && blood test && blood check && blood lint)
+done
+meter/smoke.sh
+python3 -B -m unittest discover -s tests
+tests/test_install.sh
+if [[ -x build/stain ]]; then
+    tests/test_launcher.sh
+fi

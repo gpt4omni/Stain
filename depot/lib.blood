@@ -1,0 +1,38 @@
+namespace depot
+
+// Linux x86-64. Each successful mapping belongs to the process until exit.
+// No writable mapping is exposed to the Android asset manager.
+extern service Pages {
+    fn map(address: u64, size: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn release(address: u64, size: u64) -> i32 = "munmap"
+    fn checksum(start: u32, address: u64, size: u64) -> u32 = "zng_crc32_z"
+}
+
+priv fn eligible(size: u64, file_size: u64) -> bool {
+    size >= 16384 && size <= 268435456 && file_size == size
+}
+
+// Called once per large asset. Compare with the original ZIP entry.
+// An absent, stale or damaged cache goes through normal APK inflate.
+@export("stain_map")
+pub fn map_asset(fd: i32, size: u64, file_size: u64, expected_crc: u32) -> u64 {
+    if fd < 0 || !eligible(size, file_size) { return 0 }
+    provide { Pages } {
+        let address = Pages.map(0, size, 1, 2, fd, 0)
+        if address == std.u64.MAX { return 0 }
+        if address == 0 || Pages.checksum(0, address, size) != expected_crc {
+            let _ = Pages.release(address, size)
+            return 0
+        }
+        address
+    }
+}
+
+test "small, oversized and stale assets fall back" {
+    assert !eligible(0, 0)
+    assert !eligible(16383, 16383)
+    assert eligible(16384, 16384)
+    assert !eligible(90000, 89999)
+    assert !eligible(90000, 90001)
+    assert !eligible(268435457, 268435457)
+}

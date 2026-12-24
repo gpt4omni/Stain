@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Install Stain for the current user."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from contextlib import ExitStack
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAMS = ("stain", "stain-runtime", "packages.py")
+RECEIPT = ".stain-install.json"
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def desktop_path(path):
+    # Exec uses double quotes, with a second escape layer for desktop strings.
+    value = str(path)
+    if any(c in value for c in "\r\n\t="):
+        raise ValueError("Unsupported character in HOME for a desktop entry")
+    for char in "\\\"$`":
+        value = value.replace(char, "\\" + char)
+    return value.replace("\\", "\\\\").replace("%", "%%")
+
+
+def install():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="use existing build files")
+    args = parser.parse_args()
+    if not args.no_build:
+        subprocess.run([ROOT / "bin/build"], cwd=ROOT, check=True)
+
+    prefix = Path.home() / ".local"
+    data = Path(os.getenv("XDG_DATA_HOME") or prefix / "share")
+    if not prefix.is_absolute() or not data.is_absolute():
+        parser.error("HOME and XDG_DATA_HOME must be absolute paths")
+    app = prefix / "lib/stain"
+    link = prefix / "bin/stain"
+    entry = data / "applications/stain.desktop"
+    icon = data / "icons/hicolor/scalable/apps/stain.svg"
+    if link.is_symlink():
+        if link.readlink() != app / "stain":
+            parser.error(f"Refusing to replace an unrelated link at {link}")
+    elif link.exists():
+        parser.error(f"Refusing to replace {link}")
+
+    # Only replace an installation whose files still match our last receipt.
+    previous = {}
+    if app.is_symlink() or app.exists():
+        receipt = app / RECEIPT
+        if (app.is_symlink() or not app.is_dir() or receipt.is_symlink()
+                or {p.name for p in app.iterdir()} != {*PROGRAMS, RECEIPT}):
+            parser.error(f"Unrecognized installation at {app}")
+        previous = json.loads(receipt.read_text())
+        if not isinstance(previous, dict):
+            parser.error(f"Invalid receipt at {receipt}")
+    for path in [*(app / name for name in PROGRAMS), entry, icon]:
+        if path.is_symlink() or (path.exists() and
+                (not path.is_file() or previous.get(path.name) != digest(path))):
+            parser.error(f"Refusing to overwrite an unrelated or edited file at {path}")
+
+    with ExitStack() as stack:
+        def stage(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temp = stack.enter_context(tempfile.TemporaryDirectory(dir=target.parent))
+            return Path(temp) / target.name
+
+        link.parent.mkdir(parents=True, exist_ok=True)
+        bundle = stage(app)
+        bundle.mkdir()
+        for name in PROGRAMS:
+            shutil.copyfile(ROOT / "build" / name, bundle / name)
+            (bundle / name).chmod(0o644 if name == "packages.py" else 0o755)
+
+        svg = stage(icon)
+        shutil.copyfile(ROOT / "packaging/stain.svg", svg)
+        desktop = stage(entry)
+        template = (ROOT / "packaging/stain.desktop").read_text()
+        desktop.write_text(template.replace("@STAIN@", desktop_path(app / "stain")))
+        if shutil.which("desktop-file-validate"):
+            subprocess.run(["desktop-file-validate", desktop], check=True)
+        files = [*bundle.iterdir(), desktop, svg]
+        (bundle / RECEIPT).write_text(json.dumps({p.name: digest(p) for p in files}))
+
+        # Exchange the whole bundle so a running installation never goes missing.
+        if app.exists():
+            subprocess.run(["mv", "-T", "--exchange", "--no-copy", bundle, app], check=True)
+        else:
+            bundle.rename(app)
+        if not link.is_symlink():
+            link.symlink_to(app / "stain")
+        svg.replace(icon)
+        desktop.replace(entry)
+    print(f"Installed Stain at {link}")
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        raise SystemExit(f"Install failed: {error}") from error

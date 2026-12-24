@@ -1,0 +1,42 @@
+namespace meter
+
+@repr(C)
+@derive(Copy)
+pub struct Summary {
+    pub frames: u64
+    pub fps: f64
+    pub p50_us: u32
+    pub p99_us: u32
+    pub max_us: u32
+}
+
+// Zero is an empty slot or a sub-microsecond interval. Keep long gaps,
+// including idle periods, so a real stall never silently disappears.
+@export("stain_meter_summary")
+pub fn summarize(intervals: [u32]) -> Summary {
+    summary(intervals)
+}
+
+priv fn summary(intervals: [u32]) -> Summary {
+    let samples = Vec.with_capacity<u32>(intervals.len())
+    let elapsed: u64 = 0
+    for us in intervals {
+        if us > 0 {
+            elapsed += us.to_u64()
+            samples.push(us)
+        }
+    }
+    let n = samples.len()
+    if n == 0 {
+        return Summary { frames: 0, fps: 0.0, p50_us: 0, p99_us: 0, max_us: 0 }
+    }
+    samples.sort()
+    // Nearest-rank percentiles. ceil(0.99*n)-1 == n-1-floor(n/100).
+    Summary {
+        frames: n
+        fps: n.to_f64() * 1000000.0 / elapsed.to_f64()
+        p50_us: samples[(n - 1) / 2]
+        p99_us: samples[n - 1 - n / 100]
+        max_us: samples[n - 1]
+    }
+}

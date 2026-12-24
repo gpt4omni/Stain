@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Compare the two Android asset paths on an installed package without opening the game."""
+
+import argparse
+import json
+from pathlib import Path
+import statistics
+import subprocess
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--pairs", type=int, default=11, choices=range(1, 102))
+parser.add_argument("--stain", type=Path, default=Path(__file__).resolve().parents[1] / "build/stain")
+args = parser.parse_args()
+
+
+def run(mode):
+    result = subprocess.check_output([args.stain, "assets", *mode], text=True)
+    row = json.loads(result.strip().splitlines()[-1])
+    if not row["verified"] or row["assets"] < 1 or (row["mapped_bytes"] == 0) != bool(mode):
+        raise SystemExit(f"Unexpected result for {mode!r}: {row!r}")
+    return row
+
+
+# One pass per path to pay extraction and populate the Linux page cache.
+control, mapped = ("zip",), ()
+baseline = run(control)
+warmup = run(mapped)
+samples = {control: [], mapped: []}
+for pair in range(args.pairs):
+    order = (control, mapped) if pair % 2 == 0 else (mapped, control)
+    for mode in order:
+        row = run(mode)
+        if (row["assets"], row["bytes"]) != (baseline["assets"], baseline["bytes"]):
+            raise SystemExit("Package changed. Repeat the run.")
+        samples[mode].append(row)
+print(f"{args.pairs} alternating pairs, {warmup['assets']} assets, {warmup['bytes']:,} bytes.")
+print(f"Mapped {warmup['mapped_bytes']:,} bytes. Every output matched a separate ZIP decode.")
+for key in ("first_us", "repeat64_us"):
+    before, after = (statistics.median(row[key] for row in samples[mode]) for mode in (control, mapped))
+    print(f"{key:>12}  ZIP {before / 1000:.3f} ms  Stain {after / 1000:.3f} ms  {before / after:.2f}x")

@@ -1,0 +1,171 @@
+"""Run with python3 -B -m unittest discover -s tests. No APKs or network needed."""
+
+import contextlib
+import io
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+from tools import packages as pkg
+
+
+def listing(code=42, name="2.3.4"):
+    return (b"\x0cversion_list\x11com.roblox.client*\x02" + str(code).encode() +
+            b"2\x05" + name.encode() + b":\0https://download.pureapk.com/b/APK/example\0")
+
+
+# Synthetic data for checking the copy and ABI paths, never executed.
+HEADER = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00"
+
+
+class Packages(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+        self.root = self.folder / "store"
+        self.current = self.root / "current"
+        self.base = self.folder / "any base.apk"
+        self.split = self.folder / "any split.apk"
+        with zipfile.ZipFile(self.base, "w") as z:
+            z.writestr("assets/example", "sample")
+        with zipfile.ZipFile(self.split, "w") as z:
+            z.writestr("lib/x86_64/libroblox.so", HEADER)
+            z.writestr("lib/x86_64/libunused.so", HEADER)
+            z.writestr("lib/x86_64/../../outside.so", b"ignored")
+
+    def install(self, *files):
+        with contextlib.redirect_stdout(io.StringIO()):
+            pkg.install(self.root, files)
+
+    def assert_receipt(self):
+        expected = ""
+        for name in ("base.apk", "libroblox.so"):
+            st = (self.current / name).stat()
+            expected += f"{name} {st.st_size} {st.st_mtime_ns} {st.st_ino}\n"
+        self.assertEqual((self.current / "verified.txt").read_bytes(), expected.encode("ascii"))
+
+    def sync_installed(self):
+        with patch.object(pkg, "fetch", return_value=io.BytesIO(listing())) as fetch:
+            self.install()
+            fetch.assert_called_once()
+
+    def test_listing_and_redirects(self):
+        self.assertEqual(pkg.latest(listing() + listing(11))[:2], (42, "2.3.4"))
+        for bad in (b"<html>challenge</html>", listing().replace(b"/APK/", b"/XAPK/")):
+            with self.assertRaises(pkg.Error):
+                pkg.latest(bad)
+        for url in ("http://data.winudf.com/a", "https://data.winudf.com.example/a",
+                    "https://data.winudf.com@example.org/a"):
+            with self.assertRaises(pkg.Error):
+                pkg.check_url(url)
+
+    def test_signatures_and_identity(self):
+        first, second = sorted(pkg.SIGNERS)
+        report = ("Verified using v3 scheme (APK Signature Scheme v3): true\n"
+                  "Number of signers: 1\n"
+                  f"V3.0 Signer: (minSdkVersion=24) certificate SHA-256 digest: {first}\n"
+                  f"V3.1 Signer: (minSdkVersion=33) certificate SHA-256 digest: {second}\n"
+                  f"Source Stamp Signer: certificate SHA-256 digest: {'a'*64}\n")
+        meta = "package: name='com.roblox.client' versionCode='42' versionName='2.3.4'"
+        with patch.object(pkg, "android_tool", side_effect=[report, meta]):
+            self.assertEqual(pkg.verify(self.base), (42, "2.3.4", pkg.SIGNERS))
+        for sig, info in ((report.replace(first, "a"*64), meta),
+                          (report.replace("true", "false"), meta),
+                          (report, meta.replace("roblox", "other")),
+                          (report, meta + " split='config.arm64_v8a'")):
+            with patch.object(pkg, "android_tool", side_effect=[sig, info]), self.assertRaises(pkg.Error):
+                pkg.verify(self.base)
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_import_split_and_rollback(self, check):
+        self.install(self.base, self.split)
+        self.assertEqual(self.current.readlink(), Path("builds/42"))
+        self.assertEqual((self.current / "libroblox.so").read_bytes(), HEADER)
+        self.assertEqual({p.name for p in self.current.iterdir()},
+                         {"base.apk", "split_config.x86_64.apk", "libroblox.so", "verified.txt"})
+        self.assert_receipt()
+        self.assertFalse((self.root / "outside.so").exists())
+        self.assertFalse((self.current / pkg.SPLIT).is_symlink())
+        check.return_value = (41, "2.3.3", pkg.SIGNERS)
+        with self.assertRaisesRegex(pkg.Error, "downgrade"):
+            self.install(self.base, self.split)
+        check.side_effect = [(43, "2.3.5", pkg.SIGNERS), (42, "2.3.4", pkg.SIGNERS)]
+        with self.assertRaisesRegex(pkg.Error, "same version"):
+            self.install(self.base, self.split)
+        self.assertEqual(self.current.readlink(), Path("builds/42"))
+        self.assertFalse((self.root / "builds/43").exists())
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_combined_and_sync(self, check):
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("lib/x86_64/libroblox.so", HEADER)
+        with patch.object(pkg, "fetch", side_effect=[io.BytesIO(listing()), self.base.open("rb")]):
+            self.install()
+        self.assertEqual((self.current / pkg.SPLIT).readlink(), Path(pkg.BASE))
+        self.assertEqual((self.current / pkg.BASE).read_bytes(), self.base.read_bytes())
+        self.assert_receipt()
+        check.reset_mock()
+        self.sync_installed()
+        check.assert_not_called()
+        self.install(self.base)
+        self.assert_receipt()
+        with patch.object(pkg, "fetch", side_effect=[io.BytesIO(listing(43)), self.base.open("rb")]):
+            with self.assertRaisesRegex(pkg.Error, "mirror listing"):
+                self.install()
+        self.assertEqual(self.current.readlink(), Path("builds/42"))
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_migrate_split_checks_both_apks_and_keeps_extra_files(self, check):
+        self.install(self.base, self.split)
+        (self.current / "verified.txt").unlink()
+        other = self.current / "libunused.so"
+        other.write_bytes(b"previous install")
+        check.reset_mock()
+        self.sync_installed()
+        self.assertEqual(check.call_count, 2)
+        self.assert_receipt()
+        self.assertEqual(other.read_bytes(), b"previous install")
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_reject_different_engine_on_sync_or_import(self, check):
+        self.install(self.base, self.split)
+        receipt = self.current / "verified.txt"
+        receipt.unlink()
+        engine = self.current / "libroblox.so"
+        engine.write_bytes(b"x" * len(HEADER))
+        with self.assertRaisesRegex(pkg.Error, "does not match the signed APK"):
+            self.sync_installed()
+        with self.assertRaisesRegex(pkg.Error, "Different files"):
+            self.install(self.base, self.split)
+        self.assertFalse(receipt.exists())
+        self.assertEqual(engine.read_bytes(), b"x" * len(HEADER))
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_stale_receipt_requires_correct_version_and_signatures(self, check):
+        self.install(self.base, self.split)
+        path = self.current / "verified.txt"
+        path.write_bytes(b"stale")
+        check.return_value = (41, "2.3.3", pkg.SIGNERS)
+        with self.assertRaisesRegex(pkg.Error, "version 41"):
+            self.sync_installed()
+        check.side_effect = pkg.Error("unexpected signer")
+        with self.assertRaisesRegex(pkg.Error, "unexpected signer"):
+            self.sync_installed()
+        self.assertEqual(path.read_bytes(), b"stale")
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_missing_or_wrong_engine(self, check):
+        with self.assertRaisesRegex(pkg.Error, "Missing"):
+            self.install(self.base)
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("lib/x86_64/libroblox.so", b"wrong ABI")
+        with self.assertRaisesRegex(pkg.Error, "shared library"):
+            self.install(self.base)
+        self.assertFalse(self.current.is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()

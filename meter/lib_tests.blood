@@ -1,0 +1,33 @@
+namespace meter
+
+test "empty slots produce no rate" {
+    assert summary([]).frames == 0
+    assert summary([0, 0]).fps == 0.0
+}
+
+test "rate uses elapsed time and preserves a stall" {
+    let s = summary([90000, 0, 10000])
+    assert s.frames == 2
+    assert s.fps == 20.0
+    assert s.p50_us == 10000
+    assert s.p99_us == 90000
+    assert s.max_us == 90000
+}
+
+test "nearest ranks for one hundred intervals" {
+    let samples: Vec<u32> = []
+    for i in 0..100 {
+        samples.push((100 - i).to_u32())
+    }
+    let s = summary(samples)
+    assert s.p50_us == 50
+    assert s.p99_us == 99
+    assert s.max_us == 100
+}
+
+test "elapsed time fits multiple saturated intervals" {
+    let s = summary([std.u32.MAX, std.u32.MAX])
+    assert s.frames == 2
+    assert s.max_us == std.u32.MAX
+    assert s.fps > 0.0 && s.fps < 0.001
+}

@@ -1,0 +1,22 @@
+namespace stain
+
+test "accept only positive canonical place IDs" {
+    assert valid(["play"])
+    assert valid(["meter", "1818"])
+    assert !valid(["play", "0"])
+    assert !valid(["play", "12&secret=1"])
+    assert !valid(["play", "../32"])
+    assert !valid(["meter", "9223372036854775808"])
+    assert !valid(["smoke", "3"])
+    assert !valid(["assets", "unknown"])
+    assert !valid(["import"])
+    assert valid(["import", "base.apk", "split.apk"])
+}
+
+test "no shell expansion and no inherited join data" {
+    let argv = runtime_args("/my dir/stain-runtime", "/pkg", ["play", "1818"])
+    assert argv[0] == "/my dir/stain-runtime"
+    assert argv[4] == "/pkg/base.apk"
+    assert argv[argv.len() - 1] == "roblox://experiences/start?placeId=1818"
+    assert !runtime_args("run", "/pkg", ["assets", "zip"]).contains("--join-url")
+}

@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Stain
+Comment=Play Roblox on Linux
+Exec="@STAIN@"
+Icon=stain
+Terminal=false
+Categories=Game;
+Keywords=Roblox;
+StartupWMClass=stain
+Actions=meter;sync;
+
+[Desktop Action meter]
+Name=Play and record frame statistics
+Exec="@STAIN@" meter
+
+[Desktop Action sync]
+Name=Check for Roblox updates
+Exec=xdg-terminal-exec --hold -- "@STAIN@" sync

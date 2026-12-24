@@ -1,0 +1,8 @@
+Package {
+    name: "depot"
+    version: "0.1.0"
+    toolchain: "0.0.22"
+    ffi: Ffi {
+        symbols: ["stain_map", "mmap", "munmap", "zng_crc32_z"]
+    }
+}

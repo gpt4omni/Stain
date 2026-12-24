@@ -1,0 +1,13 @@
+.blood/
+*.apk
+*.apks
+*.xapk
+*.so
+*.a
+*.log
+*.pyc
+__pycache__/
+/build/
+/vendor/
+/dist/
+/.local/
