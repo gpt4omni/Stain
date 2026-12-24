@@ -3,7 +3,10 @@
 #include <cstdint>
 
 namespace stain {
-struct Extent { uint32_t width, height; };
+struct Extent {
+    uint32_t width, height;
+    bool operator==(const Extent&) const = default;
+};
 struct SurfaceCapabilities {
     uint32_t min_images, max_images;
     Extent current, minimum, maximum;

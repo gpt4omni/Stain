@@ -156,14 +156,57 @@ void check_display(jobject activity) {
     auto resources = call(activity, "getResources", "()Landroid/content/res/Resources;");
     auto metrics = call(resources, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
     auto config = call(resources, "getConfiguration", "()Landroid/content/res/Configuration;");
-    assert(number(metrics, "widthPixels") == 1200);
-    assert(number(config, "orientation") == 2);
-    stain_java_resize(500, 900);
-    assert(number(metrics, "widthPixels") == 500 && number(metrics, "heightPixels") == 900);
-    assert(number(config, "orientation") == 1);
+    auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
+    auto window = call(activity, "getWindow", "()Landroid/view/Window;");
+    auto view = call(window, "getDecorView", "()Landroid/view/View;");
+    auto surface_view = stain_object("android/view/SurfaceView");
+    auto holder = call(surface_view, "getHolder", "()Landroid/view/SurfaceHolder;");
+    auto surface = call(holder, "getSurface", "()Landroid/view/Surface;");
+    auto point = stain_object("android/graphics/Point");
+    auto real = stain_object("android/util/DisplayMetrics");
     auto init = stain_object("com/roblox/engine/jni/autovalue/InitParams");
     auto platform = call(init, "platformParams", "()Lcom/roblox/engine/jni/model/PlatformParams;");
-    assert(number(platform, "viewportWidthMm") == 79);
+    auto device = call(init, "deviceParams", "()Lcom/roblox/engine/jni/model/DeviceParams;");
+    auto dimension = [](jobject obj, const char* name) {
+        return env->CallIntMethod(obj, method(obj, name, "()I"));
+    };
+    auto check = [&](int w, int h, int size_class) {
+        assert(surface == stain_java_surface());
+        assert(call(activity, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;") == metrics);
+        env->CallVoidMethod(display, method(display, "getRealSize", "(Landroid/graphics/Point;)V"), point);
+        env->CallVoidMethod(display, method(display, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V"), real);
+        assert(number(point, "x") == w && number(point, "y") == h);
+        for (auto output : {metrics, real}) {
+            assert(number(output, "widthPixels") == w && number(output, "heightPixels") == h);
+            assert(number(output, "densityDpi") == 160);
+        }
+        assert(number(config, "orientation") == (w > h ? 2 : 1));
+        assert(number(config, "screenWidthDp") == w && number(config, "screenHeightDp") == h);
+        assert(number(config, "smallestScreenWidthDp") == std::min(w, h));
+        assert((number(config, "screenLayout") & 15) == size_class);
+        for (auto obj : {display, view, surface_view, surface})
+            assert(dimension(obj, "getWidth") == w && dimension(obj, "getHeight") == h);
+        auto current = call(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+        auto bounds = call(current, "getBounds", "()Landroid/graphics/Rect;");
+        auto frame = call(holder, "getSurfaceFrame", "()Landroid/graphics/Rect;");
+        for (auto rect : {frame, bounds}) {
+            assert(number(rect, "left") == 0 && number(rect, "top") == 0);
+            assert(dimension(rect, "width") == w && dimension(rect, "height") == h);
+        }
+        assert(number(platform, "viewportWidthMm") == int(w * 25.4 / 160));
+        assert(number(platform, "viewportHeightMm") == int(h * 25.4 / 160));
+        assert(number(device, "displayPhysicalWidthPixels") == w);
+        assert(number(device, "displayPhysicalHeightPixels") == h);
+    };
+    check(1200, 800, 4);
+    stain_java_resize(500, 900);
+    check(500, 900, 3);
+    stain_java_resize(0, 0); // Minimized. Keep the last usable framebuffer.
+    check(500, 900, 3);
+    stain_java_resize(600, 400);
+    check(600, 400, 2);
+    stain_java_resize(1920, 1080);
+    check(1920, 1080, 4);
 }
 
 void check_java() {

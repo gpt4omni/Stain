@@ -5,6 +5,8 @@ union SDL_Event;
 // Main thread only. Pass requested dimensions (zero for default), receive
 // actual pixel dimensions. Stop rendering and destroy surfaces before close.
 void* stain_display(int* width, int* height);
+// Last nonempty framebuffer size, read as one snapshot.
+void stain_display_pixels(int* width, int* height);
 // Once the client draws its pointer, suppress the OS cursor over the active
 // window. Call from the SDL thread when the activity starts or stops rendering.
 void stain_display_client_ready(bool ready);

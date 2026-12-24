@@ -3,6 +3,7 @@
 #include "assets.h"
 #include "audio.h"
 #include "bionic.h"
+#include "configuration.h"
 #include "display.h"
 #include "loader.h"
 #include "looper.h"
@@ -23,15 +24,9 @@ namespace fs = std::filesystem;
 using namespace std::literals;
 fs::path data;
 std::string assets_root;
-struct Config { int w, h; } config;
-Config* config_new(){ return new Config(config); }
-void config_update(Config* c,void*) { if(c) *c=config; }
-void config_delete(Config* c){ delete c; }
-int width(Config* c){return c->w;}
-int height(Config* c){return c->h;}
+using Config = stain::android::Configuration;
 void language(Config*,char* buf){memcpy(buf,"en",2);}
 void country(Config*,char* buf){memcpy(buf,"US",2);}
-int size_class(Config*){return 3;}
 int hidden(Config*){return 1;}
 int device_sdk(){return stain::android::sdk;}
 int config_sdk(Config*){return device_sdk();}
@@ -136,8 +131,7 @@ void* media(std::string_view n){
     return nullptr;
 }
 }
-void stain_configure(const char* files,int w,int h){
-    config={w,h};
+void stain_configure(const char* files){
     data=fs::path(files).parent_path();
     assets_root=(fs::path(getenv("STAIN_PACKAGE"))/"resources/").string();
 }
@@ -147,12 +141,12 @@ void* stain_resolve(const char*,const char* name){
     FN(__android_log_write,log_write); FN(__android_log_buf_write,log_buf);
     FN(__android_log_print,log_print); FN(__android_log_assert,log_assert);
     FN(android_set_abort_message,abort_message);
-    FN(AConfiguration_new,config_new); FN(AConfiguration_fromAssetManager,config_update);
-    FN(AConfiguration_delete,config_delete); FN(AConfiguration_getCountry,country);
+    FN(AConfiguration_new,Config::create); FN(AConfiguration_fromAssetManager,Config::refresh);
+    FN(AConfiguration_delete,Config::destroy); FN(AConfiguration_getCountry,country);
     FN(AConfiguration_getLanguage,language); FN(AConfiguration_getNavHidden,hidden);
-    FN(AConfiguration_getScreenHeightDp,height); FN(AConfiguration_getScreenWidthDp,width);
+    FN(AConfiguration_getScreenHeightDp,Config::height); FN(AConfiguration_getScreenWidthDp,Config::width);
     FN(AConfiguration_getSdkVersion,config_sdk); FN(android_get_device_api_level,device_sdk);
-    FN(AConfiguration_getScreenSize,size_class);
+    FN(AConfiguration_getScreenSize,Config::size_class);
     FN(open,guest_open); FN(__open_2,open2); FN(fopen,guest_fopen);
     FN(mkdir,guest_mkdir); FN(access,guest_access); FN(stat,guest_stat);
     FN(lstat,guest_lstat); FN(__readlink_chk,link_chk);

@@ -1,4 +1,5 @@
 #include "android_api.h"
+#include "configuration.h"
 #include "connectivity.h"
 #include "java.h"
 #include "jni_vm.h"
@@ -30,10 +31,13 @@ using std::string;
 using std::string_view;
 constexpr char package[] = "com.roblox.client";
 static_assert(std::atomic<StainFrameState>::is_always_lock_free);
+struct alignas(8) Pixels {
+    jint width, height;
+};
 struct Platform {
     fs::path apk, files, lib, data;
     string version_name;
-    std::atomic<jint> width, height;
+    std::atomic<Pixels> pixels{};
     jint version;
     bool trace;
     std::atomic<StainFrameState> timing{};
@@ -178,23 +182,22 @@ void set_int(JNIEnv* env, jobject obj, const char* name, jint value) {
 }
 
 // One density-independent pixel per host window pixel.
-void metrics(JNIEnv* env, jobject obj) {
+void metrics(JNIEnv* env, jobject obj, Pixels pixels) {
     if (!obj) return;
-    set_int(env, obj, "widthPixels", app.width);
-    set_int(env, obj, "heightPixels", app.height);
+    set_int(env, obj, "widthPixels", pixels.width);
+    set_int(env, obj, "heightPixels", pixels.height);
     set_int(env, obj, "densityDpi", 160);
-    set_int(env, obj, "touchscreen", 3);
-    set_int(env, obj, "keyboard", 2);
-    set_int(env, obj, "keyboardHidden", 1);
-    set_int(env, obj, "hardKeyboardHidden", 1);
-    set_int(env, obj, "navigation", 1);
-    set_int(env, obj, "navigationHidden", 2);
-    set_int(env, obj, "screenLayout", 3);
-    set_int(env, obj, "uiMode", 1);
     for (auto name : {"density", "scaledDensity"})
         env->SetFloatField(obj, field(env, obj, name, "F"), 1.f);
     for (auto name : {"xdpi", "ydpi"})
         env->SetFloatField(obj, field(env, obj, name, "F"), 160.f);
+}
+
+void frame(JNIEnv* env, jobject rect, Pixels pixels) {
+    set_int(env, rect, "left", 0);
+    set_int(env, rect, "top", 0);
+    set_int(env, rect, "right", pixels.width);
+    set_int(env, rect, "bottom", pixels.height);
 }
 
 struct Service {
@@ -349,8 +352,7 @@ jobject stain_java_configuration() {
 
 void stain_java_resize(int width, int height) {
     if (width <= 0 || height <= 0) return;
-    app.width = width;
-    app.height = height;
+    Pixels pixels{width, height};
     auto env = stain_env();
     auto obj = stain_java_configuration();
     set_int(env, obj, "screenWidthDp", width);
@@ -364,10 +366,12 @@ void stain_java_resize(int width, int height) {
     set_int(env, obj, "hardKeyboardHidden", 1);
     set_int(env, obj, "navigation", 1);
     set_int(env, obj, "navigationHidden", 2);
-    set_int(env, obj, "screenLayout", 3);
+    set_int(env, obj, "screenLayout", stain::android::screen_size_class(width, height));
     set_int(env, obj, "uiMode", 1);
     env->SetFloatField(obj, field(env, obj, "fontScale", "F"), 1.f);
-    metrics(env, singleton("android/util/DisplayMetrics"));
+    metrics(env, singleton("android/util/DisplayMetrics"), pixels);
+    frame(env, singleton("android/graphics/Rect"), pixels);
+    app.pixels.store(pixels);
 }
 
 jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char* method,
@@ -515,6 +519,8 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "getWindowManager") return one("android/view/WindowManager");
         if (name == "getWindow") return one("android/view/Window");
         if (name == "getDisplay") return one("android/view/Display");
+        if (name == "getDisplayMetrics" && sig == "()Landroid/util/DisplayMetrics;")
+            return one("android/util/DisplayMetrics");
         if (name == "getDataDir") return file(env, app.data);
         if (name == "getFilesDir") return directory(env, app.files);
         if (name == "getCacheDir") return directory(env, app.data / "cache");
@@ -563,23 +569,47 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     if (type == "android/view/WindowManager" && name == "getDefaultDisplay")
         return one("android/view/Display");
+    if (type == "android/view/WindowManager" && name == "getCurrentWindowMetrics")
+        return one("android/view/WindowMetrics");
+    if (type == "android/view/WindowMetrics") {
+        if (name == "getBounds") return one("android/graphics/Rect");
+        if (name == "getDensity") return {.f = 1.f};
+    }
+    if (type == "android/view/SurfaceView" && name == "getHolder")
+        return one("android/view/SurfaceHolder");
+    if (type == "android/view/SurfaceHolder") {
+        if (name == "getSurface") return ref(stain_java_surface());
+        if (name == "getSurfaceFrame") return one("android/graphics/Rect");
+    }
+    if (type == "android/graphics/Rect" && (name == "width" || name == "height")) {
+        auto edge = [&](const char* label) {
+            return env->GetIntField(obj, field(env, obj, label, "I"));
+        };
+        return integer(name == "width" ? edge("right") - edge("left") : edge("bottom") - edge("top"));
+    }
     if (type == "android/hardware/display/DisplayManager" && name == "getDisplay" && args)
         return args[0].i == 0 ? one("android/view/Display") : none;
     if (type == "android/view/Window" && name == "getDecorView") return one("android/view/View");
     if (type == "android/view/Display" && name == "getRefreshRate" && sig == "()F")
         return {.f = stain_refresh_rate()};
-    if (type == "android/view/Display" || type == "android/view/View") {
-        if (name == "getWidth") return integer(app.width);
-        if (name == "getHeight") return integer(app.height);
+    if (type == "android/view/Display" || type == "android/view/View" ||
+        type == "android/view/SurfaceView" || type == "android/view/Surface") {
+        auto pixels = app.pixels.load();
+        if (name == "getWidth" || name == "getMeasuredWidth") return integer(pixels.width);
+        if (name == "getHeight" || name == "getMeasuredHeight") return integer(pixels.height);
         if (name == "getDisplayId" || name == "getRotation") return integer(0);
         if (name == "getDisplay") return one("android/view/Display");
         if (name == "getMetrics" || name == "getRealMetrics") {
-            metrics(env, arg());
+            metrics(env, arg(), pixels);
+            return none;
+        }
+        if (name == "getWindowVisibleDisplayFrame" && arg()) {
+            frame(env, arg(), pixels);
             return none;
         }
         if ((name == "getSize" || name == "getRealSize") && arg()) {
-            set_int(env, arg(), "x", app.width);
-            set_int(env, arg(), "y", app.height);
+            set_int(env, arg(), "x", pixels.width);
+            set_int(env, arg(), "y", pixels.height);
             return none;
         }
     }
@@ -696,8 +726,8 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "dpiScale") return {.f = 1.f};
         if (name == "isKeyboardDevice" || name == "isMouseDevice") return boolean(true);
         if (name == "isTouchDevice") return boolean(true);
-        if (name == "viewportWidthMm") return integer(app.width * 25.4 / 160);
-        if (name == "viewportHeightMm") return integer(app.height * 25.4 / 160);
+        if (name == "viewportWidthMm") return integer(app.pixels.load().width * 25.4 / 160);
+        if (name == "viewportHeightMm") return integer(app.pixels.load().height * 25.4 / 160);
     }
     if (type == "com/roblox/engine/jni/model/DeviceParams" ||
         type == "com/roblox/engine/jni/model/DeviceStaticParams") {
@@ -714,9 +744,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             return text("");
         }
         if (name == "appBuildVariant") return text("");
-        if (name == "displayResolution") return text(std::to_string(app.width)+"x"+std::to_string(app.height));
-        if (name == "displayPhysicalWidthPixels") return integer(app.width);
-        if (name == "displayPhysicalHeightPixels") return integer(app.height);
+        auto pixels = app.pixels.load();
+        if (name == "displayResolution")
+            return text(std::to_string(pixels.width) + "x" + std::to_string(pixels.height));
+        if (name == "displayPhysicalWidthPixels") return integer(pixels.width);
+        if (name == "displayPhysicalHeightPixels") return integer(pixels.height);
         if (name == "memoryClass" || name == "largeMemoryClass") return integer(512);
         if (name.starts_with("lowMemoryKiller")) return none;
         if (name == "deviceName") return text("Linux x86_64");

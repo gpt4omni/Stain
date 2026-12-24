@@ -14,13 +14,42 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 namespace {
 std::string trace;
+std::string observed;
+int pixel_w = 1280, pixel_h = 720, snapshots = 0, updates = 0;
+int java_w = pixel_w, java_h = pixel_h;
 void (*dispatch)(const SDL_Event&);
 bool wrong_signature = true;
 jobject activity;
 constexpr jlong token = 0x123456789LL;
+
+constexpr std::string_view stages[] = {
+    "PreCreated", "Created", "PostCreated", "PreStarted", "Started", "PostStarted",
+    "PreResumed", "Resumed", "PostResumed", "PrePaused", "Paused", "PostPaused",
+    "PreStopped", "Stopped", "PostStopped", "PreDestroyed", "Destroyed", "PostDestroyed"};
+jobject observer;
+template <size_t I> void observe(JNIEnv* env, jobject obj, jstring name) {
+    assert(env == stain_env());
+    if (!observer) observer = obj;
+    assert(obj == observer && obj != activity);
+    assert(std::string_view(stain_class(obj)) ==
+           "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks");
+    auto chars = env->GetStringUTFChars(name, nullptr);
+    assert(std::string_view(chars) == "com.roblox.client.startup.MainGameActivity");
+    env->ReleaseStringUTFChars(name, chars);
+    observed += stages[I];
+    observed += ' ';
+}
+
+template <size_t... I> void* observer_symbol(std::string_view name, std::index_sequence<I...>) {
+    static const auto callbacks = {&observe<I>...};
+    for (size_t i = 0; i < std::size(stages); ++i)
+        if (name == stages[i]) return reinterpret_cast<void*>(callbacks.begin()[i]);
+    return nullptr;
+}
 
 template <char event, class... Args> void record(JNIEnv* env, jobject self, jlong code, Args...) {
     assert(env == stain_env() && self == activity && code == token);
@@ -36,8 +65,13 @@ void focus(JNIEnv* env, jobject self, jlong code, jboolean focused) {
 
 void resize(JNIEnv* env, jobject self, jlong code, jobject surface, jint format, jint w, jint h) {
     assert(surface == stain_java_surface() && format == 1);
-    assert((w == 1280 && h == 720) || (w == 960 && h == 540));
+    assert(w == pixel_w && h == pixel_h && w == java_w && h == java_h);
     record<'W'>(env, self, code);
+}
+
+void content(JNIEnv* env, jobject self, jlong code, jint x, jint y, jint w, jint h) {
+    assert(x == 0 && y == 0 && w == pixel_w && h == pixel_h);
+    record<'B'>(env, self, code);
 }
 
 jlong initialize(JNIEnv* env, jobject self, jstring internal, jstring obb, jstring external, jobject assets,
@@ -60,7 +94,7 @@ jlong initialize(JNIEnv* env, jobject self, jstring internal, jstring obb, jstri
     add("onWindowFocusChangedNative", "(JZ)V", focus);
     add("onSurfaceCreatedNative", "(JLandroid/view/Surface;)V", record<'C', jobject>);
     add("onSurfaceChangedNative", "(JLandroid/view/Surface;III)V", resize);
-    add("onContentRectChangedNative", "(JIIII)V", record<'B', jint, jint, jint, jint>);
+    add("onContentRectChangedNative", "(JIIII)V", content);
     add("onSurfaceRedrawNeededNative", "(JLandroid/view/Surface;)V", record<'D', jobject>);
     add("onSurfaceDestroyedNative", wrong_signature ? "(I)V" : "(J)V", record<'X'>);
     trace += 'I';
@@ -160,8 +194,15 @@ void stain_display_client_ready(bool ready) {
     assert(dispatch);
     trace += ready ? '>' : '<';
 }
+void stain_display_pixels(int* w, int* h) {
+    ++snapshots;
+    *w = pixel_w;
+    *h = pixel_h;
+}
 void stain_java_resize(int w, int h) {
-    assert(w == 960 && h == 540);
+    ++updates;
+    java_w = w;
+    java_h = h;
 }
 void stain_direct_input(const SDL_Event&, jobject self, jlong code, const StainDirectInput*, bool) {
     assert(self == activity && code == token);
@@ -169,6 +210,10 @@ void stain_direct_input(const SDL_Event&, jobject self, jlong code, const StainD
 
 void* stain_symbol(void*, const char* symbol) {
     std::string_view s(symbol);
+    constexpr std::string_view prefix =
+        "Java_com_roblox_universalapp_activitylifecyclecallbacks_JNIActivityLifecycleCallbacks_nativeOn";
+    if (s.starts_with(prefix))
+        return observer_symbol(s.substr(prefix.size()), std::make_index_sequence<std::size(stages)>{});
     if (s.ends_with("_initializeNativeCode")) return reinterpret_cast<void*>(initialize);
     if (s.ends_with("_nativePassText")) return reinterpret_cast<void*>(commit);
     if (s.ends_with("_syncTextboxTextAndCursorPosition2")) return reinterpret_cast<void*>(sync_text);
@@ -196,24 +241,36 @@ void* stain_symbol(void*, const char* symbol) {
 int main() {
     test_editor();
     assert(start() != 0 && !dispatch && trace == "IT");
+    assert(observed.empty());
     trace.clear();
     wrong_signature = false;
     assert(start() == 0 && dispatch && trace == "ISRCWBD+");
+    assert(observed == "PreCreated Created PostCreated PreStarted Started PostStarted "
+                       "PreResumed Resumed PostResumed ");
+    observed.clear();
     assert(start() != 0);
     trace.clear();
 
     SDL_Event e{};
     e.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
-    e.window.data1 = 960;
-    e.window.data2 = 540;
+    e.window.data1 = pixel_w = 637;
+    e.window.data2 = pixel_h = 496;
     dispatch(e);
     dispatch(e);
+    stain_activity_tick();
+    assert(trace == "GWBD" && updates == 1 && snapshots == 1);
+    dispatch(e);
+    stain_activity_tick();
+    assert(trace == "GWBD" && updates == 1 && snapshots == 2);
     for (auto type : {SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_RESTORED,
                       SDL_EVENT_WINDOW_FOCUS_GAINED}) {
         e.type = type;
         dispatch(e);
     }
-    assert(trace == "GWBD-PR+");
+    stain_activity_tick();
+    assert(trace == "GWBD-PR+GWBD" && updates == 1 && snapshots == 3);
+    assert(observed == "PrePaused Paused PostPaused PreResumed Resumed PostResumed ");
+    observed.clear();
     trace.clear();
 
     std::thread(stain_activity_flags_failed).join();
@@ -229,17 +286,44 @@ int main() {
     std::thread(stain_activity_engine_ready).join();
     assert(trace == "FAD");
     stain_activity_tick();
-    assert(trace == "FAD>M");
+    assert(trace == "FAD>GWBDM");
     stain_activity_engine_ready();
     stain_activity_tick();
+    assert(trace == "FAD>GWBDMM");
+    trace.clear();
+    // A monitor change can affect the physical drawable without delivering
+    // an extra pixel-size event, even after the engine has started.
+    pixel_w = 1100;
+    pixel_h = 716;
+    auto before = snapshots;
+    for (auto type : {SDL_EVENT_WINDOW_DISPLAY_CHANGED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+                      SDL_EVENT_WINDOW_MAXIMIZED, SDL_EVENT_WINDOW_EXPOSED}) {
+        e.type = type;
+        dispatch(e);
+    }
+    stain_activity_tick();
+    assert(trace == "GWBDM" && updates == 2 && snapshots == before + 1);
+    stain_activity_tick();
+    assert(trace == "GWBDMM" && snapshots == before + 1);
+    trace.clear();
+    e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    dispatch(e);
+    e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    dispatch(e);
+    dispatch(e);
+    stain_activity_tick();
+    assert(trace == "-+GWBDM" && updates == 2);
+    trace.clear();
     stain_ime_focus(stain_env(), 0, nullptr);
     e = {};
     e.type = SDL_EVENT_TEXT_INPUT;
     e.text.text = "abc";
     dispatch(e);
-    assert(trace == "FAD>MMU");
+    assert(trace == "U");
     stain_activity_stop();
     stain_activity_stop();
     stain_activity_tick();
-    assert(!dispatch && trace == "FAD>MMU<-PXET");
+    assert(!dispatch && trace == "U<-PXET");
+    assert(observed == "PrePaused Paused PostPaused PreStopped Stopped PostStopped "
+                       "PreDestroyed Destroyed PostDestroyed ");
 }

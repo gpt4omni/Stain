@@ -52,7 +52,7 @@ int run(int argc,char** argv){
     if(!window){fputs("stain: window creation failed\n",stderr);return 1;}
     auto refresh = stain_display_refresh_rate();
     stain_looper_set_refresh_rate(refresh);
-    stain_configure(files.c_str(),w,h);
+    stain_configure(files.c_str());
     stain_env();
     stain_java_config(apk.c_str(),files.c_str(),package.c_str(),w,h);
     stain_exports();

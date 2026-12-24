@@ -23,6 +23,10 @@ void stain_present() { ++frames; }
 // Exercise the queue result handling in the default, GPU-free test.
 static int queue_result;
 extern "C" int vkQueuePresentKHR(void*, const void*) { return queue_result; }
+extern "C" int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t* out) {
+    *out = 7;
+    return 0;
+}
 
 template<typename T> T lookup(const char* name) {
     void* p = stain_graphics(name);
@@ -66,6 +70,31 @@ static void test_present_count() {
     CHECK(present(nullptr, nullptr) == queue_result && frames == before + 2);
     CHECK(!swap(EGL_NO_DISPLAY, EGL_NO_SURFACE) && frames == before + 2);
     eglGetError();
+}
+
+static void test_old_swapchain(uint64_t handle) {
+    auto present = lookup<int (*)(void*, const void*)>("vkQueuePresentKHR");
+    int result = 0;
+    uint64_t swap = handle + 1;
+    struct {
+        uint32_t type;
+        const void* next;
+        uint32_t wait_count;
+        const uint64_t* waits;
+        uint32_t count;
+        const uint64_t* swaps;
+        const uint32_t* indices;
+        int* results;
+    } info{1000001001, nullptr, 0, nullptr, 1, &swap, nullptr, &result};
+    queue_result = 0;
+    CHECK(present(nullptr, &info) == 0 && result == 0); // unrelated
+    swap = handle;
+    queue_result = -1000001004;
+    CHECK(present(nullptr, &info) == queue_result); // preserve driver failures
+    queue_result = 0;
+    CHECK(present(nullptr, &info) == 1000001003 && result == 1000001003);
+    result = 0;
+    CHECK(present(nullptr, &info) == 0 && result == 0); // no repeated hint
 }
 
 static void test_egl(void* window) {
@@ -230,12 +259,17 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--vulkan")) test_vulkan(window);
         else return 2;
     }
-    static bool resized;
+    static int resizes;
     static bool popup_event;
     stain_on_event([](const SDL_Event& e) {
         if (e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST &&
             e.window.windowID == UINT32_MAX) popup_event = true;
-        if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) resized = true;
+        if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
+            int w, h;
+            stain_display_pixels(&w, &h);
+            CHECK(w > 0 && h > 0 && w == e.window.data1 && h == e.window.data2);
+            ++resizes;
+        }
     });
     SDL_Event event{};
     event.window.windowID = UINT32_MAX;
@@ -250,7 +284,23 @@ int main(int argc, char** argv) {
     event.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
     event.window.windowID = main_id;
     CHECK(SDL_PushEvent(&event));
-    CHECK(stain_pump() && resized && width(window) == 321 && height(window) == 123);
+    CHECK(stain_pump() && !resizes); // stale queued pixel dimensions
+    uint64_t swapchain = 0;
+    auto create = lookup<decltype(&vkCreateSwapchainKHR)>("vkCreateSwapchainKHR");
+    CHECK(!create(nullptr, nullptr, nullptr, &swapchain) && swapchain);
+    auto main = SDL_GetWindowFromID(main_id);
+    CHECK(main && SDL_SetWindowSize(main, 744, 417));
+    CHECK(SDL_SyncWindow(main));
+    SDL_PumpEvents();
+    SDL_FlushEvent(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+    event.type = SDL_EVENT_WINDOW_DISPLAY_CHANGED;
+    CHECK(SDL_PushEvent(&event));
+    CHECK(stain_pump() && resizes == 1);
+    int w, h;
+    CHECK(SDL_GetWindowSizeInPixels(main, &w, &h));
+    CHECK(width(window) == w && height(window) == h && (w != x || h != y));
+    CHECK(stain_pump() && resizes == 1);
+    test_old_swapchain(swapchain);
     test_cursor(main_id);
     event.type = SDL_EVENT_QUIT;
     CHECK(SDL_PushEvent(&event));

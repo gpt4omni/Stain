@@ -35,8 +35,23 @@ struct AndroidSurface {
     uint32_t flags;
     void* window;
 };
+struct PresentInfo {
+    uint32_t type;
+    const void* next;
+    uint32_t wait_count;
+    const uint64_t* waits;
+    uint32_t count;
+    const uint64_t* swaps;
+    const uint32_t* indices;
+    int* results;
+};
+struct Capabilities2 {
+    uint32_t type;
+    void* next;
+    stain::SurfaceCapabilities caps;
+};
 static_assert(sizeof(InstanceInfo) == 64 && sizeof(Extension) == 260 &&
-              sizeof(AndroidSurface) == 32);
+              sizeof(AndroidSurface) == 32 && sizeof(PresentInfo) == 64 && sizeof(Capabilities2) == 72);
 using Proc = void (*)();
 extern "C" {
 int vkEnumerateInstanceExtensionProperties(const char*, uint32_t*, Extension*);
@@ -44,7 +59,9 @@ int vkCreateInstance(const InstanceInfo*, const VkAllocationCallbacks*, VkInstan
 Proc vkGetInstanceProcAddr(VkInstance, const char*);
 Proc vkGetDeviceProcAddr(void*, const char*);
 int vkQueuePresentKHR(void*, const void*);
+int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t*);
 int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, stain::SurfaceCapabilities*);
+int vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice, const void*, Capabilities2*);
 }
 
 struct Display {
@@ -55,6 +72,9 @@ struct Display {
     bool cursor_hidden = false;
     // The render thread must not observe half of a resize.
     std::atomic<stain::Extent> pixels{};
+    std::atomic<uint64_t> swapchain{};
+    std::atomic<stain::Extent> notified_pixels{};
+    Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
     const char* wsi = nullptr;
@@ -100,6 +120,27 @@ void update_refresh_rate() {
     auto display = SDL_GetDisplayForWindow(screen.window);
     auto mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
     screen.refresh_rate = mode ? mode->refresh_rate : 0;
+}
+
+// Configure events can arrive in batches, and a monitor change may update
+// pixel density without changing the logical window size. Read SDL's final
+// drawable size instead of replaying potentially stale event dimensions.
+void sync_pixels(SDL_WindowID id) {
+    screen.next_size_check = SDL_GetTicks() + 100;
+    int w, h;
+    if (!SDL_GetWindowSizeInPixels(screen.window, &w, &h) || w <= 0 || h <= 0) return;
+    stain::Extent pixels{uint32_t(w), uint32_t(h)};
+    if (pixels == screen.pixels.load()) return;
+    screen.pixels = pixels;
+    if (on_event) {
+        SDL_Event resized{};
+        resized.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+        resized.window.timestamp = SDL_GetTicksNS();
+        resized.window.windowID = id;
+        resized.window.data1 = w;
+        resized.window.data2 = h;
+        on_event(resized);
+    }
 }
 
 // The activity owns the only window, which outlives guest references.
@@ -163,9 +204,41 @@ int capabilities(VkPhysicalDevice device, VkSurfaceKHR surface, stain::SurfaceCa
     return result;
 }
 
+int capabilities2(VkPhysicalDevice device, const void* info, Capabilities2* caps) {
+    int result = vkGetPhysicalDeviceSurfaceCapabilities2KHR(device, info, caps);
+    if (result == 0) stain::resolve_extent(caps->caps, screen.pixels.load());
+    return result;
+}
+
+int create_swapchain(void* device, const void* info, const VkAllocationCallbacks* alloc, uint64_t* out) {
+    auto pixels = screen.pixels.load();
+    int result = vkCreateSwapchainKHR(device, info, alloc, out);
+    if (result == 0) {
+        screen.notified_pixels = pixels;
+        screen.swapchain = *out;
+    }
+    return result;
+}
+
 int present(void* queue, const void* info) {
     int result = vkQueuePresentKHR(queue, info);
-    if (result == 0 || result == 1000001003) stain_present(); // VK_SUCCESS or VK_SUBOPTIMAL_KHR
+    constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
+    if (result != 0 && result != suboptimal) return result;
+    stain_present();
+    // Wayland permits a successful present of the previous-size buffer.
+    // Notify the client once, after the driver consumed the image and waits.
+    auto last = screen.notified_pixels.load();
+    auto pixels = screen.pixels.load();
+    if (last != pixels && info) {
+        auto active = screen.swapchain.load();
+        auto& p = *static_cast<const PresentInfo*>(info);
+        for (uint32_t i = 0; i < p.count; ++i) {
+            if (!active || active != p.swaps[i]) continue;
+            screen.notified_pixels = pixels;
+            if (p.results && !p.results[i]) p.results[i] = suboptimal;
+            return suboptimal;
+        }
+    }
     return result;
 }
 
@@ -178,6 +251,8 @@ Proc vulkan(std::string_view name) {
     SYMBOL(vkCreateInstance, create_instance);
     SYMBOL(vkCreateAndroidSurfaceKHR, create_surface);
     SYMBOL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, capabilities);
+    SYMBOL(vkGetPhysicalDeviceSurfaceCapabilities2KHR, capabilities2);
+    SYMBOL(vkCreateSwapchainKHR, create_swapchain);
     SYMBOL(vkGetInstanceProcAddr, instance_proc);
     SYMBOL(vkGetDeviceProcAddr, device_proc);
     SYMBOL(vkQueuePresentKHR, present);
@@ -199,6 +274,8 @@ Proc instance_proc(VkInstance instance, const char* symbol) {
 
 Proc device_proc(void* device, const char* symbol) {
     auto native = vkGetDeviceProcAddr(device, symbol);
+    if (native && !std::strcmp(symbol, "vkCreateSwapchainKHR"))
+        return reinterpret_cast<Proc>(&create_swapchain);
     if (native && !std::strcmp(symbol, "vkQueuePresentKHR"))
         return reinterpret_cast<Proc>(&present);
     return native;
@@ -354,10 +431,14 @@ void* stain_display(int* width, int* height) {
         if (!SDL_StartTextInput(screen.window))
             std::fprintf(stderr, "Stain: SDL text input: %s\n", SDL_GetError());
     }
+    stain_display_pixels(width, height);
+    return &screen;
+}
+
+void stain_display_pixels(int* width, int* height) {
     auto size = screen.pixels.load();
     if (width) *width = int(size.width);
     if (height) *height = int(size.height);
-    return &screen;
 }
 
 float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
@@ -373,6 +454,7 @@ void stain_on_event(void (*handler)(const SDL_Event&)) { on_event = handler; }
 bool stain_pump() {
     if (!screen.window) return false;
     const auto main_id = SDL_GetWindowID(screen.window);
+    bool checked_size = false;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         // Popups have their own size, focus and lifetime.
@@ -384,15 +466,20 @@ bool stain_pump() {
             return false;
         }
         cursor_event(event.type);
-        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
-            screen.pixels = {uint32_t(event.window.data1), uint32_t(event.window.data2)};
-        } else if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
-                   event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
-                   event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
+        if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
+            event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
             update_refresh_rate();
         }
+        if (!checked_size && event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) {
+            sync_pixels(main_id);
+            checked_size = true;
+        }
+        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) continue;
         if (on_event) on_event(event);
     }
+    // Also recover a final configure that produced no window event.
+    if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
     return true;
 }
 
@@ -402,6 +489,10 @@ void stain_display_close() {
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;
     screen.window = nullptr;
+    screen.swapchain = 0;
+    screen.notified_pixels.store({});
+    screen.pixels.store({});
+    screen.next_size_check = 0;
     screen.refresh_rate = 0;
     screen.wsi = nullptr;
     screen.create_wsi = nullptr;

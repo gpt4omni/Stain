@@ -9,6 +9,7 @@
 #include "looper.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <filesystem>
@@ -20,6 +21,7 @@ constexpr auto main_activity = "com/roblox/client/startup/MainGameActivity";
 constexpr auto settings = "com/roblox/engine/jni/NativeSettingsInterface";
 constexpr auto asset_setup = "com/roblox/client/JNIAAssetManagerSetup";
 constexpr auto gl = "com/roblox/engine/jni/NativeGLInterface";
+constexpr auto lifecycle = "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks";
 
 template <class... Args> using Callback = void (*)(JNIEnv*, jobject, jlong, Args...);
 
@@ -29,7 +31,8 @@ struct Activity {
     StainDirectInput direct;
     StainEdit edit;
     void (*sync)(JNIEnv*, jclass, jstring, jint);
-    jobject self, surface;
+    jobject self, surface, observer;
+    jstring activity_name;
     jlong code;
     bool started, resumed, has_surface, focused, ready, retried;
     int width, height;
@@ -44,7 +47,15 @@ struct Activity {
 };
 
 Activity app{};
-enum Event : unsigned { Bootstrap = 1, FlagsFailed = 2, EngineReady = 4, FlagsLoaded = 8 };
+enum Event : unsigned {
+    Bootstrap = 1,
+    FlagsFailed = 2,
+    EngineReady = 4,
+    FlagsLoaded = 8,
+    PixelsChanged = 16,
+    RefreshSurface = 32,
+    Redraw = 64,
+};
 std::atomic<unsigned> pending{};
 
 // GameActivity registers its callbacks while initializing native code.
@@ -88,6 +99,27 @@ bool succeeded(const char* method) {
     return false;
 }
 
+// Application.ActivityLifecycleCallbacks uses an instance receiver. Its
+// Android adapter forwards the same Activity.getClass().getName() throughout.
+void notify(const std::string& method) {
+    using Handler = void (*)(JNIEnv*, jobject, jstring);
+    if (auto fn = exported<Handler>(app.handle, lifecycle, method.c_str())) {
+        fn(app.env, app.observer, app.activity_name);
+        succeeded(method.c_str());
+    }
+}
+
+// GameActivity calls the Activity superclass before each of these native
+// transitions. Creation and destruction have different ordering.
+bool transition(const char* phase, Callback<> action) {
+    notify(std::string("nativeOnPre") + phase);
+    notify(std::string("nativeOn") + phase);
+    action(app.env, app.self, app.code);
+    if (!succeeded(phase)) return false;
+    notify(std::string("nativeOnPost") + phase);
+    return true;
+}
+
 template <class Arg> bool configure(void* handle, const char* cls, const char* method, Arg arg) {
     auto fn = exported<void (*)(JNIEnv*, jclass, Arg)>(handle, cls, method);
     if (!fn || !arg) return false;
@@ -102,26 +134,41 @@ void set_focus(bool focused) {
 }
 
 void resize(int w, int h) {
-    if (w <= 0 || h <= 0 || (w == app.width && h == app.height)) return;
-    bool changed = app.width != 0;
-    app.width = w;
-    app.height = h;
-    if (changed) {
-        stain_java_resize(w, h);
+    if (app.width != 0) {
+        if (w != app.width || h != app.height) stain_java_resize(w, h);
         app.configuration(app.env, app.self, app.code, stain_java_configuration());
     }
+    app.width = w;
+    app.height = h;
     constexpr jint rgba8888 = 1;
     app.resize_surface(app.env, app.self, app.code, app.surface, rgba8888, w, h);
     app.content_rect(app.env, app.self, app.code, 0, 0, w, h);
     app.redraw(app.env, app.self, app.code, app.surface);
 }
 
+// One window transition may send pixel, scale, focus and expose events.
+// Read the final physical dimensions once after SDL drains that batch.
+void refresh_surface(unsigned events) {
+    int w, h;
+    stain_display_pixels(&w, &h);
+    if (w <= 0 || h <= 0) return;
+    if ((events & RefreshSurface) || w != app.width || h != app.height)
+        resize(w, h);
+    else if (events & Redraw)
+        app.redraw(app.env, app.self, app.code, app.surface);
+}
+
 bool start_lifecycle(int width, int height) {
-    app.start(app.env, app.self, app.code);
-    if (!succeeded("onStartNative")) return false;
+    app.observer = stain_object(lifecycle);
+    std::string name = stain_class(app.self);
+    std::replace(name.begin(), name.end(), '/', '.');
+    app.activity_name = app.env->NewStringUTF(name.c_str());
+    notify("nativeOnPreCreated");
+    notify("nativeOnCreated");
+    notify("nativeOnPostCreated");
+    if (!transition("Started", app.start)) return false;
     app.started = true;
-    app.resume(app.env, app.self, app.code);
-    if (!succeeded("onResumeNative")) return false;
+    if (!transition("Resumed", app.resume)) return false;
     app.resumed = true;
     app.create_surface(app.env, app.self, app.code, app.surface);
     if (!succeeded("onSurfaceCreatedNative")) return false;
@@ -145,6 +192,7 @@ void event(const SDL_Event& e) {
     stain_direct_input(e, app.self, app.code, app.ready ? &app.direct : nullptr, consumed);
     switch (e.type) {
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            if (!app.focused) pending.fetch_or(RefreshSurface);
             set_focus(true);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -152,18 +200,25 @@ void event(const SDL_Event& e) {
             break;
         case SDL_EVENT_WINDOW_MINIMIZED:
             set_focus(false);
-            if (app.resumed) app.pause(app.env, app.self, app.code);
+            if (app.resumed) transition("Paused", app.pause);
             app.resumed = false;
             break;
         case SDL_EVENT_WINDOW_RESTORED:
-            if (!app.resumed) app.resume(app.env, app.self, app.code);
-            app.resumed = true;
+            if (!app.resumed) app.resumed = transition("Resumed", app.resume);
+            [[fallthrough]];
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_MAXIMIZED:
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+        case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+        case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+            pending.fetch_or(RefreshSurface);
             break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            resize(e.window.data1, e.window.data2);
+            if (e.window.data1 > 0 && e.window.data2 > 0) pending.fetch_or(PixelsChanged);
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
-            app.redraw(app.env, app.self, app.code, app.surface);
+            pending.fetch_or(Redraw);
             break;
     }
 }
@@ -259,12 +314,15 @@ void stain_activity_tick() {
         if (!configure(app.handle, main_activity, "nativeAppBridgeSetInitParams",
                        stain_object("com/roblox/engine/jni/autovalue/InitParams")))
             return;
-        app.redraw(app.env, app.self, app.code, app.surface);
+        events |= Redraw;
     }
     if ((events & EngineReady) && !app.ready) {
         app.ready = true;
         stain_display_client_ready(true);
+        // Initial layout can settle before the renderer starts listening.
+        events |= RefreshSurface;
     }
+    if (app.resumed && (events & (PixelsChanged | RefreshSurface | Redraw))) refresh_surface(events);
     if (!app.ready && (events & FlagsFailed) && !app.retried) {
         app.retried = true;
         app.retry(app.env, app.env->FindClass(main_activity));
@@ -279,10 +337,15 @@ void stain_activity_stop() {
     if (app.focused) event(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
     stain_ime_blur();
     stain_ime_present(false);
-    if (app.resumed) app.pause(app.env, app.self, app.code);
+    if (app.resumed) transition("Paused", app.pause);
     if (app.has_surface) app.destroy_surface(app.env, app.self, app.code);
-    if (app.started) app.stop(app.env, app.self, app.code);
+    if (app.started) transition("Stopped", app.stop);
+    if (app.observer) notify("nativeOnPreDestroyed");
     if (app.terminate) app.terminate(app.env, app.self, app.code);
+    if (app.observer) {
+        notify("nativeOnDestroyed");
+        notify("nativeOnPostDestroyed");
+    }
     stain_ime_shutdown();
     app = {};
 }
