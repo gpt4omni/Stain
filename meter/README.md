@@ -1,10 +1,11 @@
 # Frame timing
 
-Run `stain meter` or select **Play and record frame statistics** from the
-desktop entry. In another terminal, run `stain report` to see the latest
-window. Use `stain report game` for the most recent gameplay sample. Ordinary
-launches leave the reports alone. The meter writes files without an on-screen
-overlay.
+Open **Stain Meter** from the app menu or run `stain meter`. Both use the
+same player profile as **Stain**. The desktop action **Play and record frame
+statistics** also starts the meter where supported. Run `stain report` in a
+terminal to see the latest window. Use `stain report game` for the most
+recent gameplay sample. Ordinary launches leave the reports alone.
+The meter writes files without an on-screen overlay.
 
 When `stain meter` runs in the foreground with both output streams attached
 to a terminal, a single line on standard error shows the current phase, FPS,

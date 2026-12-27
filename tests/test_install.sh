@@ -10,7 +10,7 @@ unset XDG_DATA_HOME
 cd "$scratch"
 mkdir -p bin build packaging "$HOME"
 cp "$root/bin/install" bin/
-cp "$root"/packaging/stain.{desktop,svg} packaging/
+cp "$root"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} packaging/
 printf '#!/bin/sh\necho "test launcher $*"\n' > build/stain
 printf 'runtime\n' > build/stain-runtime
 printf 'helper\n' > build/packages.py
@@ -18,6 +18,7 @@ printf 'helper\n' > build/packages.py
 app="$HOME/.local/lib/stain"
 link="$HOME/.local/bin/stain"
 desktop="$HOME/.local/share/applications/stain.desktop"
+meter="$HOME/.local/share/applications/stain-meter.desktop"
 icon="$HOME/.local/share/icons/hicolor/scalable/apps/stain.svg"
 expect_refusal() {
     if bin/install --no-build 2>"$scratch/error"; then
@@ -39,7 +40,7 @@ bin/install --no-build
 cmp "$app/packages.py" build/packages.py
 cmp "$icon" packaging/stain.svg
 if command -v desktop-file-validate >/dev/null; then
-    desktop-file-validate "$desktop"
+    desktop-file-validate "$desktop" "$meter"
 fi
 grep -Fxq "Exec=\"$app/stain\"" "$desktop"
 grep -Fxq 'Actions=scale75;meter;sync;' "$desktop"
@@ -49,10 +50,41 @@ grep -Fxq "Exec=\"$app/stain\" play --scale 75" "$desktop"
 grep -Fxq "Exec=\"$app/stain\" meter" "$desktop"
 grep -Fxq "Exec=xdg-terminal-exec --hold -- \"$app/stain\" sync" "$desktop"
 grep -Fxq 'StartupWMClass=stain' "$desktop"
+grep -Fxq 'Name=Stain Meter' "$meter"
+grep -Fxq "Exec=\"$app/stain\" meter" "$meter"
+grep -Fxq 'Icon=stain' "$meter"
+grep -Fxq 'Terminal=false' "$meter"
+grep -Fxq 'StartupWMClass=stain' "$meter"
+
+# Simulate an older receipt. Even an identical unowned shortcut is a conflict.
+python3 - "$app/.stain-install.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+receipt = json.loads(path.read_text())
+del receipt["stain-meter.desktop"]
+path.write_text(json.dumps(receipt))
+PY
+cp "$meter" expected.desktop
+echo upgrade > build/stain-runtime
+expect_refusal
+[[ $(cat "$app/stain-runtime") == runtime ]]
+cmp "$meter" expected.desktop
+rm "$meter"
+ln -s missing "$meter"
+expect_refusal
+[[ -L "$meter" ]]
+rm "$meter"
+bin/install --no-build
+cmp "$meter" expected.desktop
+cmp "$app/stain-runtime" build/stain-runtime
 
 echo replacement > build/stain-runtime
 bin/install --no-build
 cmp "$app/stain-runtime" build/stain-runtime
+echo '# edited meter' >> "$meter"
+expect_refusal
+grep -q 'edited meter' "$meter"
+cp expected.desktop "$meter"
 touch "$app/user-file"
 expect_refusal
 [[ -f "$app/user-file" ]]

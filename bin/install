@@ -45,7 +45,7 @@ def install():
         parser.error("HOME and XDG_DATA_HOME must be absolute paths")
     app = prefix / "lib/stain"
     link = prefix / "bin/stain"
-    entry = data / "applications/stain.desktop"
+    entries = [data / "applications" / name for name in ("stain.desktop", "stain-meter.desktop")]
     icon = data / "icons/hicolor/scalable/apps/stain.svg"
     if link.is_symlink():
         if link.readlink() != app / "stain":
@@ -63,7 +63,8 @@ def install():
         previous = json.loads(receipt.read_text())
         if not isinstance(previous, dict):
             parser.error(f"Invalid receipt at {receipt}")
-    for path in [*(app / name for name in PROGRAMS), entry, icon]:
+    # Older receipts lack stain-meter.desktop. Only create it if the path is free.
+    for path in [*(app / name for name in PROGRAMS), *entries, icon]:
         if path.is_symlink() or (path.exists() and
                 (not path.is_file() or previous.get(path.name) != digest(path))):
             parser.error(f"Refusing to overwrite an unrelated or edited file at {path}")
@@ -83,12 +84,13 @@ def install():
 
         svg = stage(icon)
         shutil.copyfile(ROOT / "packaging/stain.svg", svg)
-        desktop = stage(entry)
-        template = (ROOT / "packaging/stain.desktop").read_text()
-        desktop.write_text(template.replace("@STAIN@", desktop_path(app / "stain")))
+        desktops = {entry: stage(entry) for entry in entries}
+        for entry, desktop in desktops.items():
+            template = (ROOT / "packaging" / entry.name).read_text()
+            desktop.write_text(template.replace("@STAIN@", desktop_path(app / "stain")))
         if shutil.which("desktop-file-validate"):
-            subprocess.run(["desktop-file-validate", desktop], check=True)
-        files = [*bundle.iterdir(), desktop, svg]
+            subprocess.run(["desktop-file-validate", *desktops.values()], check=True)
+        files = [*bundle.iterdir(), *desktops.values(), svg]
         (bundle / RECEIPT).write_text(json.dumps({p.name: digest(p) for p in files}))
 
         # Exchange the whole bundle so a running installation never goes missing.
@@ -99,7 +101,8 @@ def install():
         if not link.is_symlink():
             link.symlink_to(app / "stain")
         svg.replace(icon)
-        desktop.replace(entry)
+        for entry, desktop in desktops.items():
+            desktop.replace(entry)
     print(f"Installed Stain at {link}")
 
 

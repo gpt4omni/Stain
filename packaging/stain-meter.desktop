@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stain Meter
+Comment=Play Roblox with local frame statistics. Run stain report in a terminal to see them.
+Exec="@STAIN@" meter
+Icon=stain
+Terminal=false
+Categories=Game;
+Keywords=Roblox;FPS;Performance;
+StartupWMClass=stain

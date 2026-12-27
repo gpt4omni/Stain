@@ -9,7 +9,7 @@ export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCAL
 unset EXPECTED_SCALE EXIT_BEFORE_SAMPLE
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
-cp "$repo"/packaging/stain.{desktop,svg} "$tmp/packaging/"
+cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
 cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
 printf 'raise SystemExit(13)\n' > build/packages.py

@@ -60,7 +60,9 @@ bin/install --no-build
 ```
 
 The installer puts the programs in `~/.local/lib/stain`, links
-`~/.local/bin/stain` and adds **Stain** to the desktop application menu.
+`~/.local/bin/stain` and adds **Stain** and **Stain Meter** to the app menu.
+Choose **Stain** for ordinary play. **Stain Meter** uses the same player
+profile and records local frame statistics for `stain report`.
 Run `bin/install` to build and install in one step. After changing Blood
 code, rerun `bin/build` to refresh the generated files and host binary.
 The examples below assume `~/.local/bin` is on `PATH`.
