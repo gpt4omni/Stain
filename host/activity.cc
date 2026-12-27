@@ -19,6 +19,8 @@ namespace {
 constexpr auto game = "com/google/androidgamesdk/GameActivity";
 constexpr auto main_activity = "com/roblox/client/startup/MainGameActivity";
 constexpr auto settings = "com/roblox/engine/jni/NativeSettingsInterface";
+constexpr auto web_url = "https://www.roblox.com/";
+constexpr auto api_url = "https://api.roblox.com/";
 constexpr auto asset_setup = "com/roblox/client/JNIAAssetManagerSetup";
 constexpr auto gl = "com/roblox/engine/jni/NativeGLInterface";
 constexpr auto lifecycle = "com/roblox/universalapp/activitylifecyclecallbacks/JNIActivityLifecycleCallbacks";
@@ -35,6 +37,7 @@ struct Activity {
     jstring activity_name;
     jlong code;
     bool started, resumed, has_surface, focused, ready, retried;
+    unsigned surface_events;
     int width, height;
 
     Callback<> start, resume, pause, stop, terminate, destroy_surface;
@@ -52,11 +55,10 @@ enum Event : unsigned {
     FlagsFailed = 2,
     EngineReady = 4,
     FlagsLoaded = 8,
-    PixelsChanged = 16,
-    RefreshSurface = 32,
-    Redraw = 64,
 };
 std::atomic<unsigned> pending{};
+// Only the SDL thread schedules and delivers surface callbacks.
+enum SurfaceEvent : unsigned { PixelsChanged = 1, RefreshSurface = 2, Redraw = 4 };
 
 // GameActivity registers its callbacks while initializing native code.
 template <class Fn> bool bind(Fn& fn, const char* name, const char* signature = "(J)V") {
@@ -82,12 +84,12 @@ bool bind_lifecycle() {
 }
 
 // The names used here contain only ASCII letters and '/'.
-template <class Fn> Fn exported(void* handle, const char* cls, const char* method) {
+template <class Fn> Fn exported(void* handle, const char* cls, const char* method, bool required = true) {
     std::string symbol = std::string("Java_") + cls + "_" + method;
     for (char& c : symbol)
         if (c == '/') c = '_';
     auto fn = reinterpret_cast<Fn>(stain_symbol(handle, symbol.c_str()));
-    if (!fn) std::fprintf(stderr, "stain: missing JNI entry point %s\n", symbol.c_str());
+    if (!fn && required) std::fprintf(stderr, "stain: missing JNI entry point %s\n", symbol.c_str());
     return fn;
 }
 
@@ -130,32 +132,47 @@ template <class Arg> bool configure(void* handle, const char* cls, const char* m
 void set_focus(bool focused) {
     if (focused == app.focused) return;
     app.focused = focused;
+    stain_java_focus(focused ? app.self : nullptr);
     app.focus(app.env, app.self, app.code, focused ? JNI_TRUE : JNI_FALSE);
 }
 
-void resize(int w, int h) {
-    if (app.width != 0) {
-        if (w != app.width || h != app.height) stain_java_resize(w, h);
-        app.configuration(app.env, app.self, app.code, stain_java_configuration());
-    }
+bool publish_size(int w, int h) {
+    if (w == app.width && h == app.height) return false;
+    if (app.width) stain_java_resize(w, h);
     app.width = w;
     app.height = h;
+    return true;
+}
+
+void resize(int w, int h) {
+    bool initial = !app.width;
+    publish_size(w, h);
+    if (!initial) app.configuration(app.env, app.self, app.code, stain_java_configuration());
     constexpr jint rgba8888 = 1;
     app.resize_surface(app.env, app.self, app.code, app.surface, rgba8888, w, h);
     app.content_rect(app.env, app.self, app.code, 0, 0, w, h);
+}
+
+void draw_surface(int w, int h, bool layout) {
+    // These callbacks enter native code directly, without a Java caller to
+    // retire local references such as WindowMetrics after a resize.
+    if (app.env->PushLocalFrame(16) != JNI_OK) return;
+    if (layout) resize(w, h);
     app.redraw(app.env, app.self, app.code, app.surface);
+    app.env->PopLocalFrame(nullptr);
 }
 
 // One window transition may send pixel, scale, focus and expose events.
-// Read the final physical dimensions once after SDL drains that batch.
-void refresh_surface(unsigned events) {
+// Coalesce them until input or the looper needs the new dimensions.
+void refresh_surface() {
+    if (!app.resumed || !app.surface_events) return;
     int w, h;
     stain_display_pixels(&w, &h);
     if (w <= 0 || h <= 0) return;
-    if ((events & RefreshSurface) || w != app.width || h != app.height)
-        resize(w, h);
-    else if (events & Redraw)
-        app.redraw(app.env, app.self, app.code, app.surface);
+    unsigned events = app.surface_events;
+    app.surface_events = 0;
+    bool layout = (events & RefreshSurface) || w != app.width || h != app.height;
+    if (layout || (events & Redraw)) draw_surface(w, h, layout);
 }
 
 bool start_lifecycle(int width, int height) {
@@ -173,8 +190,10 @@ bool start_lifecycle(int width, int height) {
     app.create_surface(app.env, app.self, app.code, app.surface);
     if (!succeeded("onSurfaceCreatedNative")) return false;
     app.has_surface = true;
-    resize(width, height);
+    draw_surface(width, height, true);
     if (!succeeded("GameActivity surface setup")) return false;
+    // Wayland cannot grant keyboard focus until the first buffer maps the
+    // window. Bootstrap rendering, then follow SDL's actual focus changes.
     set_focus(true);
     return succeeded("onWindowFocusChangedNative");
 }
@@ -187,38 +206,69 @@ void update_text(JNIEnv* env, jclass cls, jlong id, jstring text, jboolean submi
 }
 
 void event(const SDL_Event& e) {
+    // The interruption itself releases held input. Ignore queued input until
+    // the window is active again, but keep processing its lifecycle events.
+    bool window = e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST;
+    if (!app.resumed && !window) return;
+    if (!app.focused && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
+                         e.type == SDL_EVENT_TEXT_INPUT || e.type == SDL_EVENT_TEXT_EDITING))
+        return;
+    // Input (including releases on focus loss) uses the new framebuffer
+    // coordinates as soon as the display publishes a pixel change.
+    if ((app.surface_events & PixelsChanged) &&
+        (!window || e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_MINIMIZED ||
+         e.type == SDL_EVENT_WINDOW_HIDDEN))
+        refresh_surface();
     bool consumed = app.ready && (app.sync || app.edit) &&
                     stain_ime_event(e, app.env, app.direct.graphics, update_text);
     stain_direct_input(e, app.self, app.code, app.ready ? &app.direct : nullptr, consumed);
     switch (e.type) {
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
-            if (!app.focused) pending.fetch_or(RefreshSurface);
+            if (!app.focused) app.surface_events |= RefreshSurface;
             set_focus(true);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             set_focus(false);
             break;
+        case SDL_EVENT_WINDOW_HIDDEN:
         case SDL_EVENT_WINDOW_MINIMIZED:
             set_focus(false);
             if (app.resumed) transition("Paused", app.pause);
             app.resumed = false;
+            if (e.type == SDL_EVENT_WINDOW_HIDDEN && app.started) {
+                transition("Stopped", app.stop);
+                app.started = false;
+            }
             break;
-        case SDL_EVENT_WINDOW_RESTORED:
-            if (!app.resumed) app.resumed = transition("Resumed", app.resume);
-            [[fallthrough]];
         case SDL_EVENT_WINDOW_SHOWN:
+            if (!app.started) app.started = transition("Started", app.start);
+            [[fallthrough]];
+        case SDL_EVENT_WINDOW_RESTORED:
         case SDL_EVENT_WINDOW_MAXIMIZED:
+            // All three events clear SDL_WINDOW_MINIMIZED.
+            if (app.started && !app.resumed) {
+                app.resumed = transition("Resumed", app.resume);
+                // SDL may retain keyboard focus through an unmap and omit
+                // FOCUS_GAINED when the same window becomes visible again.
+                if (app.resumed) set_focus(stain_display_focused());
+            }
+            [[fallthrough]];
         case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
         case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
-            pending.fetch_or(RefreshSurface);
+            app.surface_events |= RefreshSurface;
             break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            if (e.window.data1 > 0 && e.window.data2 > 0) pending.fetch_or(PixelsChanged);
+            if (e.window.data1 > 0 && e.window.data2 > 0) {
+                // The display publishes the new native dimensions immediately.
+                // Resume and focus callbacks may read metrics before the next tick.
+                if (publish_size(e.window.data1, e.window.data2)) app.surface_events |= RefreshSurface;
+                app.surface_events |= PixelsChanged;
+            }
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
-            pending.fetch_or(Redraw);
+            app.surface_events |= Redraw;
             break;
     }
 }
@@ -271,22 +321,28 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
     const auto assets = std::filesystem::path(apk).parent_path() / "resources/content/";
     auto path = [](const std::filesystem::path& p) { return app.env->NewStringUTF(p.c_str()); };
     auto internal = path(files);
+    auto cache = path(data / "cache");
     auto external = path(data / "external/files");
     auto manager = stain_java_assets();
-    using Pair = void (*)(JNIEnv*, jclass, jstring, jstring);
-    auto directories = exported<Pair>(handle, settings, "nativeSetBaseDataDirectories");
-    auto urls = exported<Pair>(handle, settings, "nativeSetBaseUrl");
+    auto optional_pair = [handle](const char* name, jstring first, jstring second) {
+        using Pair = void (*)(JNIEnv*, jclass, jstring, jstring);
+        auto fn = exported<Pair>(handle, settings, name, false);
+        if (!fn) return true;
+        if (!first || !second) return false;
+        fn(app.env, app.env->FindClass(settings), first, second);
+        return succeeded(name);
+    };
+    // Set the web and API origins before the engine configures its directories.
+    if (!optional_pair("nativeSetBaseUrl", app.env->NewStringUTF(web_url), app.env->NewStringUTF(api_url)))
+        return 1;
     auto version = std::getenv("STAIN_VERSION_NAME");
-    if (directories) directories(app.env, app.env->FindClass(settings), internal, path(data / "cache"));
-    if (urls)
-        urls(app.env, app.env->FindClass(settings), app.env->NewStringUTF("https://www.roblox.com/"),
-             app.env->NewStringUTF("https://www.roblox.com/"));
     if (version && !configure(handle, settings, "nativeSetRobloxVersion", app.env->NewStringUTF(version)))
         return 1;
     if (!configure(handle, asset_setup, "initNative", manager) ||
         !configure(handle, settings, "nativeSetFilesDirectory", internal) ||
-        !configure(handle, settings, "nativeSetCacheDirectory", path(data / "cache")) ||
+        !configure(handle, settings, "nativeSetCacheDirectory", cache) ||
         !configure(handle, settings, "nativeSetExternalDirectory", external) ||
+        !optional_pair("nativeSetBaseDataDirectories", internal, cache) ||
         !configure(handle, settings, "nativeSetDeviceInfo",
                    stain_object("com/roblox/engine/jni/model/DeviceParams")) ||
         !configure(handle, main_activity, "nativeSetAssetPath", path(assets)))
@@ -305,24 +361,28 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
     return 0;
 }
 
+void stain_activity_poll() {
+    // AChoreographer can draw inside pollOnce, even on an early input wake.
+    if (app.surface_events & PixelsChanged) refresh_surface();
+    ALooper_pollOnce(0, nullptr, nullptr, nullptr);
+}
+
 void stain_activity_tick() {
     if (!app.code) return;
-    ALooper_pollOnce(0, nullptr, nullptr, nullptr);
+    stain_activity_poll();
     stain_ime_present(app.focused && app.resumed);
     unsigned events = pending.exchange(0);
-    if (events & FlagsLoaded) {
-        if (!configure(app.handle, main_activity, "nativeAppBridgeSetInitParams",
-                       stain_object("com/roblox/engine/jni/autovalue/InitParams")))
-            return;
-        events |= Redraw;
-    }
+    if ((events & FlagsLoaded) &&
+        configure(app.handle, main_activity, "nativeAppBridgeSetInitParams",
+                  stain_object("com/roblox/engine/jni/autovalue/InitParams")))
+        app.surface_events |= Redraw;
     if ((events & EngineReady) && !app.ready) {
         app.ready = true;
         stain_display_client_ready(true);
         // Initial layout can settle before the renderer starts listening.
-        events |= RefreshSurface;
+        app.surface_events |= RefreshSurface;
     }
-    if (app.resumed && (events & (PixelsChanged | RefreshSurface | Redraw))) refresh_surface(events);
+    refresh_surface();
     if (!app.ready && (events & FlagsFailed) && !app.retried) {
         app.retried = true;
         app.retry(app.env, app.env->FindClass(main_activity));
@@ -334,7 +394,12 @@ void stain_activity_stop() {
     if (!app.code) return;
     if (app.ready) stain_display_client_ready(false);
     stain_on_event(nullptr);
-    if (app.focused) event(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
+    // Pointer input can arrive without keyboard focus. Cancel any held
+    // gestures on their original activity before tearing down its surface.
+    if (app.has_surface) {
+        event(SDL_Event{.type = SDL_EVENT_WINDOW_DESTROYED});
+        set_focus(false);
+    }
     stain_ime_blur();
     stain_ime_present(false);
     if (app.resumed) transition("Paused", app.pause);

@@ -1,8 +1,10 @@
 #include "java.h"
+#include "display.h"
 #include "platform.h"
 
 #include <cassert>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,9 +16,19 @@ namespace fs = std::filesystem;
 namespace {
 using Phase = StainFrameState::Phase;
 auto& state = stain::join::state;
+float refresh_hz;
+int render_width = 1280, output_width = 1920;
+unsigned display_reads;
+unsigned revision;
+bool change_during_read;
 
-double first_present_ms(const std::string& report) {
-    const std::string key = "\"first_present_ms\":";
+void transition(StainFrameState next) {
+    auto previous = state.load();
+    while (!stain::join::transition(previous, next)) {}
+}
+
+double number(const std::string& report, const std::string& field) {
+    const auto key = "\"" + field + "\":";
     auto pos = report.find(key);
     assert(pos != std::string::npos);
     return std::stod(report.substr(pos + key.size()));
@@ -31,13 +43,35 @@ std::string read_report(const fs::path& path) {
     return json;
 }
 
-std::string check(const fs::path& path, const std::string& phase, int total, int intervals) {
+std::string check(const fs::path& path, const std::string& phase, int total, int intervals,
+                  bool current = true) {
     auto json = read_report(path);
+    assert(json.find(stain::join::enabled ? "\"build_code\":9223372036854775807,"
+                                         : "\"build_code\":null,") != std::string::npos);
     assert(json.find("\"phase\":\"" + phase + "\"") != std::string::npos);
     assert(json.find(phase == "game" ? "\"game_loaded\":true" : "\"game_loaded\":false") != std::string::npos);
+    if (path.filename() == "game.json")
+        assert(json.find("sample_current") == std::string::npos);
+    else
+        assert(json.find(current ? "\"sample_current\":true" : "\"sample_current\":false") != std::string::npos);
+    if (path.filename() == "game.json" || !stain::join::enabled) {
+        assert(json.find("buffer_presents") == std::string::npos);
+        assert(json.find("resources_unsupported") == std::string::npos);
+        assert(json.find("window_unsupported") == std::string::npos);
+        assert(json.find("asset_lookup_normalized") == std::string::npos);
+        assert(json.find("join_duration_ms") == std::string::npos);
+        assert(json.find("join_outcome") == std::string::npos);
+    }
     assert(json.find("\"total_frames\":" + std::to_string(total) + ",") != std::string::npos);
     assert(json.find("\"frames\":" + std::to_string(intervals) + ",") != std::string::npos);
     assert(json.find("\"fps\":") != std::string::npos && json.find("\"p99_ms\":") != std::string::npos);
+    auto elapsed = number(json, "elapsed_ms");
+    assert(elapsed > 0);
+    auto fps = number(json, "fps");
+    assert(std::abs(fps - intervals * 1000.0 / elapsed) <= 0.00000051);
+    auto low = number(json, "low_1pct_fps");
+    assert(low > 0 && low <= fps);
+    if (intervals == 1) assert(low == fps && elapsed == number(json, "max_ms"));
     return json;
 }
 
@@ -46,19 +80,169 @@ void present() {
     using namespace std::chrono;
     auto start = steady_clock::now();
     while (steady_clock::now() - start < microseconds(2)) {}
-    stain_present();
+    if (stain_meter_present) stain_meter_present(revision, render_width, 720);
+    else stain_present();
+}
+
+void check_buffers(const fs::path& frames) {
+    transition({Phase::Left, 0, state.load().attempt});
+    render_width = output_width = 1114;
+    refresh_hz = 100;
+    revision += 2;
+    present();
+    present();
+    stain_checkpoint(true);
+    auto menu = check(frames, "menu", stain_frames(), 1);
+    assert(number(menu, "buffer_presents") == 2 && number(menu, "buffer_mismatches") == 0);
+    assert(number(menu, "buffer_width") == 1114 && number(menu, "buffer_height") == 720);
+
+    // Two resizes with no new frames. Even a previously stale timing
+    // window must update the target while retaining the measured size.
+    for (int width : {637, 1119}) {
+        revision += 2;
+        render_width = width;
+        stain_checkpoint(true);
+        auto stopped = check(frames, "menu", stain_frames(), 1, false);
+        assert(number(stopped, "render_width") == 1114);
+        assert(number(stopped, "target_width") == width && number(stopped, "target_height") == 720);
+        assert(number(stopped, "buffer_presents") == 0);
+        assert(stopped.find("\"buffer_width\":null,\"buffer_height\":null") != std::string::npos);
+    }
+    stain_meter_present(revision - 2, 1114, 720); // Late observation from the previous revision.
+    stain_meter_present(revision, 637, 496);
+    stain_checkpoint(true);
+    auto old = read_report(frames);
+    assert(number(old, "buffer_presents") == 1 && number(old, "buffer_mismatches") == 1);
+    assert(number(old, "buffer_width") == 637 && number(old, "buffer_height") == 496);
+    stain_meter_present(revision, 0, 0);
+    stain_checkpoint(true);
+    auto unknown = read_report(frames);
+    assert(number(unknown, "buffer_presents") == 2 && number(unknown, "buffer_unknown") == 1);
+    assert(unknown.find("\"buffer_width\":null,\"buffer_height\":null") != std::string::npos);
+    present();
+    stain_checkpoint(true);
+    auto settled = read_report(frames);
+    assert(number(settled, "buffer_width") == 1119 && number(settled, "buffer_height") == 720);
+    assert(number(settled, "buffer_presents") == 3 && number(settled, "buffer_unknown") == 1);
+    assert(number(settled, "buffer_mismatches") == 1);
+}
+
+// Exercise every combination of zero, one or two presents while joining
+// and after a load. Only two presents can replace an earlier measurement.
+void check_reconnects(const fs::path& frames, const fs::path& game) {
+    unsigned attempt = state.load().attempt;
+    // A rejected attempt can begin and end between checkpoints, without
+    // ever producing a joining interval or receiving a load callback.
+    auto saved = read_report(game);
+    int prior = stain_frames();
+    transition({Phase::Joining, 0, ++attempt});
+    present();
+    transition({Phase::Failed, 0, attempt});
+    // Exercise the complete observation buffer with the longest possible duration.
+    stain::join::timing.duration_ms = UINT64_MAX;
+    stain_checkpoint(false); // Next UI tick, inside the usual one-second window.
+    assert(read_report(frames).find("\"join_duration_ms\":18446744073709551615,\"join_outcome\":\"failed\"") !=
+           std::string::npos);
+    assert(check(frames, "game", prior, 1, false).find("\"join_status\":\"failed\"") != std::string::npos);
+    assert(read_report(game) == saved);
+
+    // A stop can precede the error callback, both before the next present.
+    transition({Phase::Joining, 0, ++attempt});
+    stain_checkpoint(false);
+    auto pending = check(frames, "game", prior, 1, false);
+    assert(pending.find("\"join_status\":\"joining\"") != std::string::npos);
+    assert(pending.find("\"join_duration_ms\":null") != std::string::npos);
+    transition({Phase::Left, 0, attempt});
+    stain_checkpoint(false);
+    assert(check(frames, "game", prior, 1, false).find("\"join_status\":\"left\"") != std::string::npos);
+    stain_checkpoint(true); // End of the event loop.
+    transition({Phase::Failed, 0, attempt});
+    stain_checkpoint(true); // Late shutdown callbacks must be visible.
+    auto stopped = check(frames, "game", prior, 1, false);
+    assert(stopped.find("\"join_outcome\":\"left\"") != std::string::npos);
+    assert(stopped.find("\"join_status\":\"failed\"") != std::string::npos);
+
+    for (int joining = 0; joining <= 2; ++joining) {
+        for (int loaded = 0; loaded <= 2; ++loaded) {
+            auto archived = read_report(game);
+            int total = number(archived, "total_frames");
+            std::string phase = "game";
+            transition({Phase::Joining, 0, ++attempt});
+            for (int i = 0; i < joining; ++i) present();
+            if (joining == 2) {
+                phase = "joining";
+                total = stain_frames();
+            }
+            transition({Phase::Game, 0, attempt});
+            for (int i = 0; i < loaded; ++i) present();
+            if (loaded == 2) {
+                phase = "game";
+                total = stain_frames();
+            }
+            // The phase can remain Game across attempts with no presents.
+            stain_checkpoint(false);
+            auto latest = check(frames, phase, total, 1, loaded == 2);
+            auto duration = number(latest, "join_duration_ms");
+            assert(latest.find("\"join_status\":\"loaded\"") != std::string::npos);
+            assert(latest.find("\"join_outcome\":\"loaded\"") != std::string::npos);
+            if (loaded == 2) archived = check(game, "game", total, 1);
+            else assert(read_report(game) == archived);
+
+            // No additional presentation between a leave and a late error.
+            transition({Phase::Left, 0, attempt});
+            stain_checkpoint(true);
+            assert(check(frames, phase, total, 1, false).find("\"join_status\":\"left\"") != std::string::npos);
+            transition({Phase::Failed, 0, attempt});
+            stain_checkpoint(true);
+            auto ended = check(frames, phase, total, 1, false);
+            assert(ended.find("\"join_status\":\"failed\"") != std::string::npos);
+            assert(ended.find("\"join_outcome\":\"loaded\"") != std::string::npos);
+            assert(number(ended, "join_duration_ms") == duration);
+            assert(read_report(game) == archived);
+
+            // Seed a measured game for the next rapid reconnect.
+            transition({Phase::Joining, 0, ++attempt});
+            transition({Phase::Game, 0, attempt});
+            present();
+            present();
+            stain_checkpoint(true);
+            check(frames, "game", stain_frames(), 1);
+        }
+    }
 }
 } // namespace
+
+unsigned stain_display_revision() {
+    ++display_reads;
+    return revision;
+}
+float stain_display_refresh_rate() {
+    ++display_reads;
+    return refresh_hz;
+}
+void stain_display_pixels(int* w, int* h) {
+    ++display_reads;
+    *w = render_width;
+    *h = 720;
+}
+void stain_display_output_pixels(int* w, int* h) {
+    ++display_reads;
+    if (change_during_read) revision += 2;
+    *w = output_width;
+    *h = 1080;
+}
 
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "meter";
     if (mode == "disabled") {
         stain_record(nullptr);
+        assert(!stain_meter_present);
         assert(!stain::join::enabled);
         stain_present();
         stain_present();
         stain_checkpoint(true);
         assert(stain_frames() == 2);
+        assert(!display_reads);
         return 0;
     }
     char tmp[] = "/tmp/stain-frames-XXXXXX";
@@ -67,9 +251,13 @@ int main(int argc, char** argv) {
     auto game = fs::path(tmp) / "game.json";
     using Clock = std::chrono::steady_clock;
     using Millis = std::chrono::duration<double, std::milli>;
+    if (mode == "meter") setenv("STAIN_VERSION_CODE", "9223372036854775807", 1);
+    else unsetenv("STAIN_VERSION_CODE");
     const auto before_record = Clock::now();
     stain_record(frames.c_str(), mode == "meter");
+    assert(bool(stain_meter_present) == (mode == "meter"));
     const auto after_record = Clock::now();
+    setenv("STAIN_VERSION_CODE", "42", 1); // Both reports retain the configured code.
     std::this_thread::sleep_for(std::chrono::milliseconds(2));
     const auto before_present = Clock::now();
     present();
@@ -81,20 +269,23 @@ int main(int argc, char** argv) {
     auto startup = check(frames, "startup", 2, 1);
     // Bound the observed time with the clocks either side of each call.
     // Permit rounding to the printed microsecond, regardless of scheduling.
-    const auto first = first_present_ms(startup);
+    assert(startup.find("\"refresh_hz\":null") != std::string::npos);
+    assert(startup.find("\"budget_us\":null") != std::string::npos);
+    assert(startup.find("\"within_budget_pct\":null") != std::string::npos);
+    const auto first = number(startup, "first_present_ms");
     assert(first >= Millis(before_present - after_record).count() - 0.001);
     assert(first <= Millis(after_present - before_record).count() + 0.001);
-    state.store({Phase::Menu});
+    transition({Phase::Menu});
     present();
     stain_checkpoint(true);
-    assert(read_report(frames) == startup);
+    check(frames, "startup", 2, 1, false);
     present();
     present();
     stain_checkpoint(true);
     check(frames, "menu", 5, 2);
     assert(!fs::exists(game));
 
-    state.store({Phase::Joining, 0, 1});
+    transition({Phase::Joining, 0, 1});
     present();
     stain::join::note(stain::join::Network);
     for (int i = 1; i < 580; ++i) present();
@@ -104,18 +295,33 @@ int main(int argc, char** argv) {
         assert(joining.find("\"network_query\":true") != std::string::npos);
         assert(joining.find("\"network_unsupported\":false") != std::string::npos);
         assert(joining.find("\"resolver_called\":false") != std::string::npos);
+        assert(joining.find("\"resources_unsupported\":null") != std::string::npos);
+        assert(joining.find("\"window_unsupported\":null") != std::string::npos);
+        assert(joining.find("\"asset_lookup_normalized\":null") != std::string::npos);
+        assert(joining.find("\"join_duration_ms\":null") != std::string::npos);
+        assert(joining.find("\"join_outcome\":null") != std::string::npos);
     } else {
         assert(!stain::join::enabled && joining.find("network_query") == std::string::npos);
     }
     assert(!fs::exists(game));
     stain::join::note(stain::join::Resolver);
+    stain::join::note(stain::join::Resources);
+    stain::join::note(stain::join::Window);
+    stain::join::note(stain::join::AssetNormalized);
     stain_checkpoint(true); // An observation alone updates the current report.
     if (mode == "meter")
         assert(check(frames, "joining", 585, 579).find("\"resolver_called\":true") != std::string::npos);
-    state.store({Phase::Failed, state.load().flags, 1});
+    transition({Phase::Failed, state.load().flags, 1});
     stain_checkpoint(true);
-    auto ended = check(frames, "joining", 585, 579);
+    auto ended = check(frames, "joining", 585, 579, false);
     assert(ended.find("\"join_status\":\"failed\"") != std::string::npos);
+    if (mode == "meter") {
+        assert(ended.find("\"resources_unsupported\":true") != std::string::npos);
+        assert(ended.find("\"window_unsupported\":true") != std::string::npos);
+        assert(ended.find("\"asset_lookup_normalized\":true") != std::string::npos);
+        assert(ended.find("\"join_outcome\":\"failed\"") != std::string::npos);
+        assert(number(ended, "join_duration_ms") == stain::join::snapshot().duration_ms.value());
+    }
     present();
     present();
     stain_checkpoint(true);
@@ -124,14 +330,16 @@ int main(int argc, char** argv) {
     assert(!fs::exists(game));
 
     // Leave the game before the next UI checkpoint. Both windows must survive.
-    state.store({Phase::Joining, 0, 2});
+    transition({Phase::Joining, 0, 2});
     present();
     present();
-    state.store({Phase::Game, 0, 2});
+    transition({Phase::Game, 0, 2});
+    refresh_hz = 59.94f;
     present();
     present();
     present();
-    state.store({Phase::Left, 0, 2});
+    transition({Phase::Left, 0, 2});
+    refresh_hz = 120;
     present();
     present();
     stain_checkpoint(true);
@@ -140,9 +348,17 @@ int main(int argc, char** argv) {
     if (mode == "meter") {
         assert(left.find("\"network_query\":false") != std::string::npos);
         assert(left.find("\"resolver_failed\":false") != std::string::npos);
+        assert(left.find("\"resources_unsupported\":null") != std::string::npos);
+        assert(left.find("\"window_unsupported\":null") != std::string::npos);
+        assert(left.find("\"asset_lookup_normalized\":null") != std::string::npos);
         auto previous = check(game, "game", 592, 2);
+        assert(number(previous, "refresh_hz") == 59.94);
+        assert(number(previous, "budget_us") == 16683);
+        assert(number(previous, "render_width") == 1280 && number(previous, "render_height") == 720);
+        assert(number(previous, "output_width") == 1920 && number(previous, "output_height") == 1080);
         assert(previous.find("resolver_called") == std::string::npos);
-        state.store({Phase::Game, 0, 3});
+        transition({Phase::Joining, 0, 3});
+        transition({Phase::Game, 0, 3});
         present();
         stain_checkpoint(true);
         assert(read_report(game) == previous);
@@ -151,20 +367,105 @@ int main(int argc, char** argv) {
         check(game, "game", 596, 1);
         check(frames, "game", 596, 1);
         // A fast rejoin can complete without any intervening menu presents.
-        state.store({Phase::Game, 0, 4});
+        transition({Phase::Joining, 0, 4});
+        transition({Phase::Game, 0, 4});
         present();
         present();
         stain_checkpoint(true);
         check(game, "game", 598, 1);
         for (int i = 0; i < 1100; ++i) present();
         stain_checkpoint(true);
-        assert(first_present_ms(check(game, "game", 1698, 1024)) == first);
+        auto full = check(game, "game", 1698, 1024);
+        assert(number(full, "first_present_ms") == first);
+        assert(number(full, "budget_us") == 8333);
         check(frames, "game", 1698, 1024);
+        refresh_hz = 60;
+        stain_checkpoint(true);
+        check(frames, "game", 1698, 1024, false);
+        present();
+        stain_checkpoint(true);
+        assert(read_report(game) == full);
+        check(frames, "game", 1698, 1024, false);
+        present();
+        stain_checkpoint(true);
+        auto changed = check(game, "game", 1700, 1);
+        assert(number(changed, "budget_us") == 16667);
+        assert(number(changed, "within_budget_pct") ==
+               (number(changed, "elapsed_ms") <= 16.667 ? 100 : 0));
+        render_width = 1200;
+        present();
+        present();
+        stain_checkpoint(true);
+        assert(number(check(game, "game", 1702, 1), "render_width") == 1200);
+        output_width = 1800;
+        present();
+        present();
+        stain_checkpoint(true);
+        assert(number(check(game, "game", 1704, 1), "output_width") == 1800);
+        // Observing a round trip between presentations invalidates the old
+        // sample even when the next present uses the original display.
+        auto prior = read_report(game);
+        refresh_hz = 144;
+        stain_checkpoint(true);
+        check(frames, "game", 1704, 1, false);
+        refresh_hz = 60;
+        present();
+        stain_checkpoint(true);
+        check(frames, "game", 1704, 1, false);
+        assert(read_report(game) == prior);
+        // A resize after only one present must invalidate that baseline too.
+        output_width = 1920;
+        stain_checkpoint(true);
+        output_width = 1800;
+        present();
+        stain_checkpoint(true);
+        assert(read_report(game) == prior);
+        present();
+        stain_checkpoint(true);
+        check(frames, "game", 1707, 1);
+        // An SDL batch publishes output size, render size and refresh in
+        // separate steps. Two presents mid-update must not form a sample.
+        prior = read_report(game);
+        ++revision;
+        output_width = 1920;
+        present();
+        present();
+        render_width = 1280;
+        refresh_hz = 144;
+        ++revision;
+        stain_checkpoint(true);
+        check(frames, "game", 1707, 1, false);
+        assert(read_report(game) == prior);
+        // A whole change inside the second read must not close an interval.
+        present();
+        change_during_read = true;
+        present();
+        change_during_read = false;
+        present();
+        stain_checkpoint(true);
+        assert(read_report(game) == prior);
+        present();
+        stain_checkpoint(true);
+        auto settled = check(frames, "game", 1713, 1);
+        assert(number(settled, "refresh_hz") == 144 && number(settled, "output_width") == 1920);
+        check_reconnects(frames, game);
+        check_buffers(frames);
         fs::remove(game);
     } else {
         assert(!fs::exists(game));
     }
-    assert(first_present_ms(read_report(frames)) == first);
+    assert(number(read_report(frames), "first_present_ms") == first);
+    if (mode == "smoke") {
+        for (auto code : {"1", "", "0", "01", "+1", "-1", " 42", "42x", "9223372036854775808"}) {
+            setenv("STAIN_VERSION_CODE", code, 1);
+            stain_record(frames.c_str(), false);
+            present();
+            present();
+            stain_checkpoint(true);
+            auto expected = std::string(code) == "1" ? "\"build_code\":1," : "\"build_code\":null,";
+            assert(read_report(frames).find(expected) != std::string::npos);
+        }
+    }
     fs::remove(frames);
     assert(fs::remove(tmp)); // No temporary files left behind.
 }

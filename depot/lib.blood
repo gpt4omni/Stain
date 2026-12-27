@@ -16,23 +16,21 @@ pub struct Entry {
 }
 
 priv fn half(b: [u8], offset: u64) -> u64 {
-    b[offset].to_u64() + b[offset+1].to_u64() * 256
+    std.bytes.load_u16_le(b, offset).to_u64()
 }
 
 priv fn word(b: [u8], offset: u64) -> u64 {
-    half(b, offset) + 65536 * half(b, offset + 2)
+    std.bytes.load_u32_le(b, offset).to_u64()
 }
 
 // Android signing blocks can precede the central directory. The installer
 // limits APKs to 512 MiB. Reject multi-disk and ZIP64 sentinels.
-@export("stain_directory")
 pub fn directory(b: [u8]) -> u64 {
     let end = directory_end(b)
     if end == 0 { return 0 }
     word(b, end+16)
 }
 
-@export("stain_directory_end")
 pub fn directory_end(b: [u8]) -> u64 {
     if b.len() < 22 || b.len() > 536870912 { return 0 }
     let e = b.len() - 22
@@ -54,7 +52,6 @@ priv fn invalid() -> Entry {
     Entry { next: 0, name: 0, name_len: 0, data: 0, size: 0, compressed: 0, crc: 0, method: 0 }
 }
 
-@export("stain_entry")
 pub fn entry(b: [u8], pos: u64) -> Entry {
     if pos > b.len() || b.len()-pos < 46 || word(b,pos) != 0x02014b50 { return invalid() }
     let local = word(b, pos+42)
@@ -69,10 +66,12 @@ pub fn entry(b: [u8], pos: u64) -> Entry {
        (method == 0 && size != packed) || size > 536870912 { return invalid() }
     let data = local + 30 + name_len + half(b,local+28)
     if data + packed > pos { return invalid() }
-    for i in 0..name_len {
-        if b[local+30+i] != b[pos+46+i] { return invalid() }
+    let name = pos + 46
+    let local_name = local + 30
+    if !std.bytes.eq(b[local_name..local_name + name_len], b[name..name + name_len]) {
+        return invalid()
     }
-    Entry { next, name: pos+46, name_len, data, size, compressed: packed,
+    Entry { next, name, name_len, data, size, compressed: packed,
             crc: word(b, pos+16).to_u32(), method: method.to_u32() }
 }
 

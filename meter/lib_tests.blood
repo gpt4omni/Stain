@@ -1,14 +1,19 @@
 namespace meter
 
 test "empty slots produce no rate" {
-    assert summary([]).frames == 0
-    assert summary([0, 0]).fps == 0.0
+    assert summary([], 0.0).frames == 0
+    let s = summary([0, 0], 60.0)
+    assert s.fps == 0.0 && s.elapsed_us == 0
+    assert s.low_1pct_fps == 0.0 && s.within_budget_pct == 0.0
 }
 
 test "rate uses elapsed time and preserves a stall" {
-    let s = summary([90000, 0, 10000])
+    let s = summary([90000, 0, 10000], 100.0)
     assert s.frames == 2
+    assert s.elapsed_us == 100000
     assert s.fps == 20.0
+    assert s.low_1pct_fps == 1000000.0 / 90000.0
+    assert s.within_budget_pct == 50.0
     assert s.p50_us == 10000
     assert s.p99_us == 90000
     assert s.max_us == 90000
@@ -19,15 +24,52 @@ test "nearest ranks for one hundred intervals" {
     for i in 0..100 {
         samples.push((100 - i).to_u32())
     }
-    let s = summary(samples)
+    let s = summary(samples, 0.0)
+    assert s.budget_us == 0
+    assert s.low_1pct_fps == 10000.0
     assert s.p50_us == 50
     assert s.p99_us == 99
     assert s.max_us == 100
 }
 
 test "elapsed time fits multiple saturated intervals" {
-    let s = summary([std.u32.MAX, std.u32.MAX])
+    let s = summary([std.u32.MAX, std.u32.MAX], 60.0)
     assert s.frames == 2
+    assert s.elapsed_us == 8589934590
     assert s.max_us == std.u32.MAX
     assert s.fps > 0.0 && s.fps < 0.001
+}
+
+test "one percent low uses elapsed time of the longest intervals" {
+    let samples: Vec<u32> = [30000, 0, 10000]
+    for _ in 0..99 {
+        samples.push(5000)
+    }
+    let s = summary(samples, 120.0)
+    assert s.frames == 101
+    assert s.p99_us == 10000
+    assert s.low_1pct_fps == 50.0
+}
+
+test "full window includes all eleven slow intervals without overflow" {
+    let samples: Vec<u32> = [10000]
+    for _ in 0..10 {
+        samples.push(std.u32.MAX)
+    }
+    for _ in 0..1013 {
+        samples.push(8000)
+    }
+    let s = summary(samples, 120.0)
+    assert s.frames == 1024
+    assert s.p99_us == 10000
+    assert s.low_1pct_fps == 11000000.0 / 42949682950.0
+    assert s.within_budget_pct == 101300.0 / 1024.0
+}
+
+test "display budget rounds to microseconds and includes ties" {
+    let s = summary([16666, 16667, 16668, 18000, 0], 60.0)
+    assert s.budget_us == 16667
+    assert s.within_budget_pct == 50.0
+    assert summary([16683], 59.94).budget_us == 16683
+    assert summary([1], -1.0).budget_us == 0
 }

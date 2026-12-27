@@ -13,14 +13,10 @@ if ! pkg-config --exists zlib-ng; then
     exit 1
 fi
 
-(cd src && blood build --release --opt z -o "$out/stain")
+blood build stain.main --release --opt z -o "$out/stain"
 install -m 644 tools/packages.py "$out/packages.py"
-for package in depot meter; do
-    prefix=stain
-    [[ $package != depot ]] || prefix=stain_depot
-    (cd "$package" && blood build "$package" --emit staticlib --release --opt 3 \
-        --rt-prefix "$prefix" -o "$out/libstain_${package}.a" --emit-header "$out/$package.h")
-done
+blood build runtime --emit staticlib --release --opt 3 --rt-prefix stain \
+    -o "$out/libstain_runtime.a" --emit-header "$out/runtime.h"
 
 if [[ -z ${JAVA_HOME:-} ]]; then
     for jdk in "$HOME"/.local/share/java/jdk-* "$HOME/.local/share/mise/installs/java/17" /usr/lib/jvm/default /usr/lib/jvm/java-*-openjdk*; do

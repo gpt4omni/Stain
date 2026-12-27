@@ -1,0 +1,49 @@
+namespace runtime
+
+priv service Host {
+    fn pump() -> bool
+    fn refresh() -> f32
+    fn set_refresh(hz: f32)
+    fn tick()
+    fn poll()
+    fn checkpoint(finish: bool)
+    fn wait() -> bool
+    fn now_ns() -> u64
+    fn ready() -> bool
+    fn announce(elapsed_ns: u64)
+    fn frames() -> u64
+    fn report(ready: bool, frames: u64)
+}
+
+// The monotonic nanosecond counter may wrap between samples.
+@overflow(wrap)
+priv fn elapsed(now: u64, start: u64) -> u64 { now - start }
+
+// Wait can wake for input before the next frame. Drain it promptly without
+// advancing either the activity or the frame meter until a tick is due.
+priv fn run(initial_hz: f32, smoke: bool, launch_ns: u64) -> i32 needs { Host } {
+    let start = Host.now_ns()
+    let refresh = initial_hz
+    let announced = false
+    let tick = true
+    while Host.pump() {
+        let hz = Host.refresh()
+        if hz != refresh {
+            refresh = hz
+            Host.set_refresh(hz)
+        }
+        if tick { Host.tick() } else { Host.poll() }
+        if smoke && Host.ready() && !announced {
+            Host.announce(elapsed(Host.now_ns(), launch_ns))
+            announced = true
+        }
+        if tick { Host.checkpoint(false) }
+        if smoke && elapsed(Host.now_ns(), start) > 15_000_000_000 { break }
+        tick = Host.wait()
+    }
+    Host.checkpoint(true)
+    let frames = Host.frames()
+    let ready = Host.ready()
+    if smoke { Host.report(ready, frames) }
+    if smoke && (!ready || frames == 0) { 6 } else { 0 }
+}

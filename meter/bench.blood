@@ -7,7 +7,8 @@ pub fn bench_full_window(mut b: std.perf.Bencher) -> u64 {
     }
     let checksum: u64 = 0
     while b.step() {
-        checksum += summary(intervals).p99_us.to_u64()
+        let s = summary(intervals, 90.0)
+        checksum += s.p99_us.to_u64() + s.low_1pct_fps.to_u64() + s.within_budget_pct.to_u64()
     }
     checksum
 }

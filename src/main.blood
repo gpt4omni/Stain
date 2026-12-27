@@ -8,15 +8,20 @@ priv fn help() -> str {
     """
 Stain 0.2 · Roblox for Linux x86-64
   stain                         Start Roblox
-  stain play                    Open Roblox
-  stain meter                   Start Roblox and record frame statistics
+  stain play [--scale N]        Open Roblox
+  stain meter [--scale N]       Start Roblox and record frame statistics
   stain report                  Print the latest meter sample as JSON
   stain report game             Print the latest loaded game's frame sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
   stain sync                    Check APKPure for a signed x86-64 update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
-  stain smoke                   Run a separate 15-second startup test
+  stain smoke [--scale N]       Run a separate 15-second startup test
+
+  Meter reports persist after exit. Ordinary play leaves them unchanged.
+
+  --scale N   Wayland render scale for one launch, 50 to 100% (default 100%).
+              Lower values render fewer pixels and may soften the image.
 """
 }
 
@@ -32,6 +37,46 @@ priv fn loaded_game(report: str) -> bool {
     sample.phase == "game" && sample.game_loaded
 }
 
+@derive(std.Json)
+priv struct MeterStatus {
+    phase: str,
+    game_loaded: bool,
+    join_status: str,
+    sample_current: Option<bool>,
+    join_outcome: Option<str>,
+}
+
+// frames.json can retain the last measured phase after a later exit callback.
+// game.json preserves a confirmed sample even across launches.
+priv fn meter_notice(latest: str, archived: bool) -> str {
+    if archived && latest.is_empty() { return "No current meter report is available." }
+    let sample = std.json.decode<MeterStatus>(latest) ?? return ""
+    if archived && sample.sample_current.is_some() {
+        if sample.join_status == "joining" { return "The latest meter report shows a join in progress." }
+        if sample.join_status == "unknown" && (sample.phase == "startup" || sample.phase == "menu") {
+            return "The latest meter report covers startup or menus."
+        }
+    }
+    if sample.join_status == "loaded" && sample.sample_current is .Some(false) {
+        return "The meter recorded a game load. Its latest timing sample is stale (sample_current=false)."
+    }
+    // The first outcome can be a successful load even when the client later exits.
+    let loaded = sample.join_outcome is .Some("loaded")
+    if sample.join_status == "failed" {
+        if loaded { return "The game loaded, then exited with an error (join_status=failed)." }
+        return "The latest meter report records an exit with an error (join_status=failed)."
+    }
+    if sample.join_status == "left" && !loaded {
+        if sample.join_outcome is .Some("left") {
+            return "The client left before confirming a game load (join_status=left)."
+        }
+        if sample.phase == "joining" && !sample.game_loaded {
+            return "The client left (join_status=left). The latest frame sample covers joining."
+        }
+    }
+    ""
+}
+
 priv fn number(value: str) -> bool {
     if value.is_empty() || value.len() > 19 || value.starts_with("0") { return false }
     for i in 0..value.len() {
@@ -41,11 +86,17 @@ priv fn number(value: str) -> bool {
     (std.num.parse_u64(value) ?? 0) <= 9223372036854775807
 }
 
+priv fn valid_scale(value: str) -> bool {
+    let percent = std.num.parse_u64(value) ?? return false
+    percent >= 50 && percent <= 100 && value == "$percent"
+}
+
 priv fn valid(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
     let n = args.len()
     match args[0] {
-        "play" | "meter" | "sync" | "doctor" | "smoke" | "help" | "--help" => n == 1,
+        "play" | "meter" | "smoke" => n == 1 || (n == 3 && args[1] == "--scale" && valid_scale(args[2])),
+        "sync" | "doctor" | "help" | "--help" => n == 1,
         "report" => n == 1 || (n == 2 && args[1] == "game"),
         "import" => n == 2 || n == 3,
         "assets" => n == 1 || (n == 2 && args[1] == "zip"),
@@ -66,6 +117,32 @@ priv fn selected(root: str) -> str needs { std.sys.Fs } {
         actual.push("$file ${info.len} ${info.modified.ns} ${info.inode}\n")
     }
     if actual == expected { dir } else { "" }
+}
+
+@derive(Copy, std.Json)
+priv struct ReportBuild {
+    build_code: i64,
+}
+
+priv fn report_code(report: str) -> i64 {
+    let sample = std.json.decode<ReportBuild>(report) ?? return 0
+    if sample.build_code > 0 { sample.build_code } else { 0 }
+}
+
+// Keep old reports readable even if the runtime or package was removed.
+priv fn report_notice(code: i64, path: str, packages: str, runtime: str) -> str needs { std.sys.Fs } {
+    if code > 0 {
+        let installed = std.path.file_name(selected(packages)) ?? ""
+        if !installed.is_empty() && installed != "$code" {
+            return "This report covers Android build $code. The selected build is $installed."
+        }
+    }
+    let saved = std.sys.Fs.lstat(path) ?? return ""
+    let host = std.sys.Fs.lstat(runtime) ?? return ""
+    if saved.kind is .File && host.kind is .File && saved.modified.ns < host.modified.ns {
+        return "This report predates the installed Stain runtime."
+    }
+    ""
 }
 
 priv fn updater(path: str, root: str, args: Vec<str>) -> bool needs { std.sys.Process } {
@@ -115,6 +192,9 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     env = env.set("XDG_CACHE_HOME", "$root/cache")?
     env = env.set("XDG_CONFIG_HOME", "$root/config")?
     env = env.set("XDG_STATE_HOME", "$root/state")?
+    if args.len() == 3 && args[1] == "--scale" && args[2] != "100" {
+        env = env.set("STAIN_RENDER_SCALE", args[2])?
+    }
     let profile = if command == "smoke" { "$root/smoke" } else { "$root/player" }
     if command == "smoke" {
         std.sys.Fs.make_dir_all(profile)?
@@ -128,6 +208,10 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         let frames = if command == "smoke" { "$profile/frames.json" } else { "$root/frames.json" }
         if std.sys.Fs.exists(frames)? { std.sys.Fs.remove(frames)? }
         env = env.set("STAIN_METER", frames)?
+        if command == "meter" {
+            let code = std.path.file_name(build) ?? "unknown"
+            std.sys.Stdio.write_out("Metering Android build $code. No FPS overlay is shown.\nRun stain report in another terminal for a live sample.\n")?
+        }
         std.sys.Stdio.write_out("Stain frame sample → $frames\n")?
     }
     std.sys.exec_replace(binary, runtime_args(binary, build, profile, args), env) ?? {}
@@ -139,7 +223,12 @@ priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
-        std.sys.Stdio.eprintln(help())
+        if args.contains("--scale") {
+            std.sys.Stdio.eprintln("Use --scale once after play, meter or smoke with a whole number from 50 to 100.")
+            std.sys.Stdio.eprintln("Try stain play --scale 75.")
+        } else {
+            std.sys.Stdio.eprintln(help())
+        }
         return 2
     }
     let command = args[0]
@@ -159,14 +248,21 @@ priv fn run(args: Vec<str>) -> u8
         let gameplay = args.len() == 2
         let path = if gameplay { "$root/game.json" } else { "$root/frames.json" }
         let report = std.sys.Fs.read_text(path) ?? ""
-        if report.is_empty() || (gameplay && !loaded_game(report)) {
-            if gameplay {
-                std.sys.Stdio.eprintln("No gameplay sample yet. Run stain meter and wait for a game to load.")
-            } else {
-                std.sys.Stdio.eprintln("No frame sample yet. Run stain meter first.")
+        if gameplay {
+            let archived = loaded_game(report)
+            let notice = meter_notice(std.sys.Fs.read_text("$root/frames.json") ?? "", archived)
+            if !notice.is_empty() { std.sys.Stdio.eprintln(notice) }
+            if !archived {
+                std.sys.Stdio.eprintln("No gameplay sample yet. With stain meter running, wait for two frames after the game loads.")
+                return 1
             }
+            if !notice.is_empty() { std.sys.Stdio.eprintln("Showing the last confirmed gameplay sample.") }
+        } else if report.is_empty() {
+            std.sys.Stdio.eprintln("No frame sample yet. If stain meter is running, wait for two frames and check again.")
             return 1
         }
+        let warning = report_notice(report_code(report), path, packages, "$dir/stain-runtime")
+        if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
         std.sys.Stdio.write_out(report)?
         return 0
     }

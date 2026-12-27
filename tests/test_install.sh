@@ -42,6 +42,10 @@ if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$desktop"
 fi
 grep -Fxq "Exec=\"$app/stain\"" "$desktop"
+grep -Fxq 'Actions=scale75;meter;sync;' "$desktop"
+grep -Fxq '[Desktop Action scale75]' "$desktop"
+grep -Fxq 'Name=Play at 75% render scale' "$desktop"
+grep -Fxq "Exec=\"$app/stain\" play --scale 75" "$desktop"
 grep -Fxq "Exec=\"$app/stain\" meter" "$desktop"
 grep -Fxq "Exec=xdg-terminal-exec --hold -- \"$app/stain\" sync" "$desktop"
 grep -Fxq 'StartupWMClass=stain' "$desktop"

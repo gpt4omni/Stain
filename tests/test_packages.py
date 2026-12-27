@@ -121,6 +121,29 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.current.readlink(), Path("builds/42"))
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_sync_restores_missing_build_but_keeps_version_floor(self, check):
+        self.root.mkdir()
+        self.current.symlink_to("builds/42")
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("lib/x86_64/libroblox.so", HEADER)
+        with patch.object(pkg, "fetch", return_value=io.BytesIO(listing(41))) as fetch:
+            with self.assertRaisesRegex(pkg.Error, "older than installed"):
+                self.install()
+            fetch.assert_called_once()
+        with patch.object(pkg, "fetch", side_effect=[io.BytesIO(listing()), self.base.open("rb")]):
+            check.side_effect = pkg.Error("unexpected signer")
+            with self.assertRaisesRegex(pkg.Error, "unexpected signer"):
+                self.install()
+        self.assertFalse(self.current.exists())
+        self.assertEqual(self.current.readlink(), Path("builds/42"))
+        check.side_effect = None
+        with patch.object(pkg, "fetch", side_effect=[io.BytesIO(listing()), self.base.open("rb")]):
+            self.install()
+        self.assertEqual((self.current / pkg.BASE).read_bytes(), self.base.read_bytes())
+        self.assert_receipt()
+        self.sync_installed()
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_migrate_split_checks_both_apks_and_keeps_extra_files(self, check):
         self.install(self.base, self.split)
         (self.current / "verified.txt").unlink()
@@ -131,6 +154,83 @@ class Packages(unittest.TestCase):
         self.assertEqual(check.call_count, 2)
         self.assert_receipt()
         self.assertEqual(other.read_bytes(), b"previous install")
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_sync_repairs_derived_files_without_downloading_again(self, check):
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("assets/content/fonts/a", b"first", zipfile.ZIP_DEFLATED)
+            z.writestr("assets/android/icons/b", b"stored")
+            z.writestr("assets/content/fonts/c", b"second", zipfile.ZIP_DEFLATED)
+        self.install(self.base, self.split)
+        version = self.current / "version.txt"
+        cache = self.current / "deflated.bin"
+        nested = self.current / "resources/android/icons"
+        for damage in (lambda: version.write_bytes(b"2.3.1\n"), nested.rmdir,
+                       lambda: cache.write_bytes(b""), lambda: cache.write_bytes(b"xxxxxsecond")):
+            damage()
+            check.reset_mock()
+            self.sync_installed()
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(version.read_bytes(), b"2.3.4\n")
+            self.assertTrue(nested.is_dir())
+            self.assertEqual(cache.read_bytes(), b"firstsecond")
+            self.assert_receipt()
+        check.reset_mock()
+        self.sync_installed()
+        check.assert_not_called()
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_sync_uses_signed_version_for_repairs(self, check):
+        self.install(self.base, self.split)
+        version = self.current / "version.txt"
+        version.unlink()
+        with patch.object(pkg, "fetch", return_value=io.BytesIO(listing(name="9.9.9"))):
+            self.install()
+        self.assertEqual(version.read_bytes(), b"2.3.4\n")
+        version.unlink()
+        check.return_value = (41, "2.3.3", pkg.SIGNERS)
+        with self.assertRaisesRegex(pkg.Error, "version 41"):
+            self.sync_installed()
+        self.assertFalse(version.exists())
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_interrupted_repair_does_not_publish_receipt(self, check):
+        self.install(self.base, self.split)
+        receipt = self.current / pkg.RECEIPT
+        version = self.current / "version.txt"
+        replace = Path.replace
+
+        def interrupt(path, dest):
+            if path.name == "version.txt":
+                raise InterruptedError("metadata write interrupted")
+            return replace(path, dest)
+
+        for repair in (self.sync_installed, lambda: self.install(self.base, self.split)):
+            receipt.write_bytes(b"stale")
+            version.unlink()
+            with patch.object(Path, "replace", interrupt), self.assertRaises(InterruptedError):
+                repair()
+            self.assertEqual(receipt.read_bytes(), b"stale")
+            self.assertEqual(self.current.readlink(), Path("builds/42"))
+            repair()
+            self.assert_receipt()
+            self.assertEqual(version.read_bytes(), b"2.3.4\n")
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_reimport_repairs_directories_without_following_links(self, check):
+        with zipfile.ZipFile(self.base, "a") as z:
+            z.writestr("assets/content/fonts/a", b"stored")
+        self.install(self.base, self.split)
+        content = self.current / "resources/content"
+        (content / "fonts").rmdir()
+        content.rmdir()
+        content.symlink_to(self.folder)
+        with self.assertRaisesRegex(pkg.Error, "asset directory"):
+            self.install(self.base, self.split)
+        self.assertFalse((self.folder / "fonts").exists())
+        content.unlink()
+        self.install(self.base, self.split)
+        self.assertTrue((content / "fonts").is_dir())
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_reject_different_engine_on_sync_or_import(self, check):

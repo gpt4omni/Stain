@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -63,6 +64,12 @@ void sync_test() {
     auto timed = lookup<int(void*, void*, const timespec*)>("pthread_cond_timedwait");
     timespec past{};
     assert(timed(cond, m, &past) == ETIMEDOUT);
+    auto clockwait = lookup<int(void*, void*, clockid_t, const timespec*)>("pthread_cond_clockwait");
+    auto monotonic = lookup<int(void*, void*, const timespec*)>("pthread_cond_timedwait_monotonic_np");
+    assert(clockwait(cond, m, CLOCK_REALTIME, &past) == ETIMEDOUT);
+    assert(clockwait(cond, m, CLOCK_PROCESS_CPUTIME_ID, nullptr) == EINVAL);
+    assert(monotonic(cond, m, &past) == ETIMEDOUT);
+    assert(trylock(m) == EBUSY);
     bool ready = false;
     std::thread t([&] {
         assert(lock(m) == 0);
@@ -91,6 +98,56 @@ void sync_test() {
     assert(lookup<Op>("sem_destroy")(sem) == 0 && sem[4] == 42);
 }
 
+void deadline_test() {
+    using Op = int(void*);
+    using Timed = int(void*, const timespec*);
+    using Clock = int(void*, clockid_t, const timespec*);
+    const timespec past{};
+    uint32_t m[10]{}, rw[14]{};
+    assert(lookup<Op>("pthread_mutex_lock")(m) == 0);
+    assert(lookup<Op>("pthread_rwlock_wrlock")(rw) == 0);
+    // An expired deadline still succeeds on a free lock. These calls must
+    // observe the locks acquired above, even when called on another thread.
+    std::thread contender([&] {
+        assert(lookup<Op>("pthread_rwlock_tryrdlock")(rw) == EBUSY);
+        assert(lookup<Op>("pthread_rwlock_trywrlock")(rw) == EBUSY);
+        for (auto name : {"pthread_mutex_timedlock", "pthread_mutex_timedlock_monotonic_np"})
+            assert(lookup<Timed>(name)(m, &past) == ETIMEDOUT);
+        for (auto name : {"pthread_rwlock_timedrdlock", "pthread_rwlock_timedwrlock",
+                          "pthread_rwlock_timedrdlock_monotonic_np", "pthread_rwlock_timedwrlock_monotonic_np"})
+            assert(lookup<Timed>(name)(rw, &past) == ETIMEDOUT);
+        assert(lookup<Clock>("pthread_mutex_clocklock")(m, CLOCK_MONOTONIC, &past) == ETIMEDOUT);
+        assert(lookup<Clock>("pthread_rwlock_clockrdlock")(rw, CLOCK_REALTIME, &past) == ETIMEDOUT);
+        assert(lookup<Clock>("pthread_rwlock_clockwrlock")(rw, CLOCK_MONOTONIC, &past) == ETIMEDOUT);
+    });
+    contender.join();
+    assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
+    assert(lookup<Op>("pthread_mutex_unlock")(m) == 0);
+    assert(lookup<Timed>("pthread_mutex_timedlock")(m, nullptr) == 0);
+    assert(lookup<Op>("pthread_mutex_unlock")(m) == 0);
+    assert(lookup<Op>("pthread_mutex_destroy")(m) == 0);
+    assert(lookup<Timed>("pthread_rwlock_timedrdlock")(rw, &past) == 0);
+    assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
+    assert(lookup<Op>("pthread_rwlock_destroy")(rw) == 0);
+
+    alignas(8) uint32_t sem[5]{0, 0, 0, 0, 42};
+    int permits;
+    auto getvalue = lookup<int(void*, int*)>("sem_getvalue");
+    auto trywait = lookup<Op>("sem_trywait");
+    assert(lookup<int(void*, int, unsigned)>("sem_init")(sem, 0, 1) == 0);
+    assert(getvalue(sem, &permits) == 0 && permits == 1);
+    assert(trywait(sem) == 0);
+    assert(trywait(sem) == -1 && errno == EAGAIN);
+    assert(getvalue(sem, &permits) == 0 && permits == 0);
+    assert(lookup<Clock>("sem_clockwait")(sem, CLOCK_MONOTONIC, &past) == -1 && errno == ETIMEDOUT);
+    for (auto name : {"sem_timedwait", "sem_timedwait_monotonic_np"}) {
+        assert(lookup<Timed>(name)(sem, &past) == -1 && errno == ETIMEDOUT);
+        assert(lookup<Op>("sem_post")(sem) == 0);
+        assert(lookup<Timed>(name)(sem, &past) == 0);
+    }
+    assert(lookup<Op>("sem_destroy")(sem) == 0 && sem[4] == 42);
+}
+
 void stdio_test() {
     auto* streams = lookup<unsigned char>("__sF");
     auto fd = lookup<int(FILE*)>("fileno");
@@ -114,7 +171,8 @@ void address_test() {
     using stain::bionic::Address;
     auto resolve = lookup<int(const char*, const char*, const Address*, Address**)>("getaddrinfo");
     auto release = lookup<void(Address*)>("freeaddrinfo");
-    auto reverse = lookup<int(const sockaddr*, socklen_t, char*, socklen_t, char*, socklen_t, int)>("getnameinfo");
+    auto reverse = lookup<int(const sockaddr*, socklen_t, char*, size_t, char*, size_t, int)>("getnameinfo");
+    auto message = lookup<const char*(int)>("gai_strerror");
     Address hint{}, *result{};
     using namespace stain::join;
     using Phase = StainFrameState::Phase;
@@ -131,13 +189,37 @@ void address_test() {
     char host[32]{}, service[16]{};
     assert(reverse(result->addr, result->len, host, sizeof(host), service, sizeof(service), 2 | 8) == 0);
     assert(!strcmp(host, "127.0.0.1") && !strcmp(service, "8080"));
+    constexpr size_t oversized = size_t{std::numeric_limits<socklen_t>::max()} + 1;
+    assert(reverse(result->addr, result->len, host, oversized, service, sizeof(service), 2 | 8) == 14);
+    assert(reverse(result->addr, result->len, host, sizeof(host), service, oversized, 2 | 8) == 14);
     release(result);
     assert(resolve("invalid", "8080", &hint, &result) == 8 && !result);
     assert(state.load().flags == (Resolver | Failed));
     state.store({Phase::Joining, 0, 3});
-    assert(!note(Failed, 2) && !state.load().flags); // Delayed response from a previous attempt.
-    state.store({Phase::Game, 0, 3});
-    assert(!note(Failed, 3) && !state.load().flags);
+    hint.family = AF_INET6;
+    hint.type = SOCK_DGRAM;
+    hint.protocol = IPPROTO_UDP;
+    assert(resolve("::1", "65535", &hint, &result) == 0);
+    assert(result && result->family == AF_INET6 && result->protocol == IPPROTO_UDP);
+    assert(reverse(result->addr, result->len, host, sizeof(host), service, sizeof(service), 2 | 8) == 0);
+    assert(!strcmp(host, "::1") && !strcmp(service, "65535"));
+    assert(reverse(result->addr, result->len, host, 1, service, sizeof(service), 2 | 8) == 14);
+    release(result);
+    assert(state.load().flags == Resolver);
+    // glibc silently truncates oversized decimal ports to 16 bits.
+    assert(resolve("::1", "65536", &hint, &result) == 9 && !result);
+    assert(state.load().flags == (Resolver | Failed));
+    hint.protocol = IPPROTO_TCP;
+    assert(resolve("::1", "8080", &hint, &result) == 12 && !result);
+    hint.type = SOCK_STREAM;
+    hint.protocol = IPPROTO_UDP;
+    assert(resolve("::1", "8080", &hint, &result) == 12 && !result);
+    assert(!strcmp(message(12), "Invalid value for hints"));
+    assert(!strcmp(message(13), "Resolved protocol is unknown"));
+    state.store({Phase::Joining, 0, 4});
+    assert(!note(Failed, 3) && !state.load().flags); // Delayed response from a previous attempt.
+    state.store({Phase::Game, 0, 4});
+    assert(!note(Failed, 4) && !state.load().flags);
 }
 }  // namespace
 
@@ -158,6 +240,7 @@ int main() {
     assert(lookup<int(int, const uint64_t*, uint64_t*)>("pthread_sigmask")(SIG_SETMASK, nullptr, mask) == 0);
     assert(mask[1] == 123);
     sync_test();
+    deadline_test();
     stdio_test();
     address_test();
 }

@@ -6,6 +6,7 @@
 #include "loader.h"
 #include "looper.h"
 #include "platform.h"
+#include "runtime.h"
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,9 +17,51 @@
 namespace fs=std::filesystem;
 using namespace std::literals;
 using Clock=std::chrono::steady_clock;
+
+// Blood owns scheduling. The host owns the window, activity and looper.
+// Keep native exceptions out of the C ABI and preserve main's exit behavior.
+namespace {
+template<auto operation, typename... Args>
+auto invoke_host(Args... args) noexcept {
+    try {
+        return operation(args...);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "stain: %s\n", error.what());
+        std::_Exit(1);
+    } catch (...) {
+        std::fputs("stain: native event processing failed\n", stderr);
+        std::_Exit(1);
+    }
+}
+}
+
+extern "C" {
+bool stain_loop_pump() noexcept { return invoke_host<stain_pump>(); }
+float stain_loop_refresh() noexcept { return invoke_host<stain_display_refresh_rate>(); }
+void stain_loop_set_refresh(float hz) noexcept { invoke_host<stain_looper_set_refresh_rate>(hz); }
+void stain_loop_tick() noexcept { invoke_host<stain_activity_tick>(); }
+void stain_loop_poll() noexcept { invoke_host<stain_activity_poll>(); }
+void stain_loop_checkpoint(bool finish) noexcept { invoke_host<stain_checkpoint>(finish); }
+bool stain_loop_wait() noexcept {
+    return invoke_host<stain_display_wait>(invoke_host<stain_looper_fd>(), invoke_host<stain_looper_frame_fd>());
+}
+uint64_t stain_loop_now_ns() noexcept {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+bool stain_loop_ready() noexcept { return invoke_host<stain_app_ready>(); }
+void stain_loop_announce(uint64_t elapsed_ns) noexcept {
+    std::fprintf(stderr, "stain: app ready after %.3f s\n", elapsed_ns / 1e9);
+}
+uint64_t stain_loop_frames() noexcept { return invoke_host<stain_frames>(); }
+void stain_loop_report(bool ready, uint64_t frames) noexcept {
+    std::fprintf(stderr, "stain: app ready: %s, %llu successful presentations\n",
+                 ready ? "yes" : "no", static_cast<unsigned long long>(frames));
+}
+}
+
 namespace {
 int run(int argc,char** argv){
-    auto launch=Clock::now();
+    auto launch=stain_loop_now_ns();
     umask(0077);
     if(argc>=3 && argv[1]=="--assets"sv){
         if(!stain_assets_init(argv[2]))return 1;
@@ -66,32 +109,17 @@ int run(int argc,char** argv){
     if(smoke)fputs("stain: JNI initialized\n",stderr);
     if(stain_activity_start(handle,apk.c_str(),files.c_str(),package.c_str(),w,h,window))return 5;
     if(smoke)fputs("stain: activity started\n",stderr);
-    auto start=Clock::now();
-    bool announced=false;
-    bool tick=true;
-    while(stain_pump()){
-        if(auto hz = stain_display_refresh_rate(); hz != refresh) {
-            refresh = hz;
-            stain_looper_set_refresh_rate(hz);
-        }
-        if(tick) stain_activity_tick();
-        else ALooper_pollOnce(0,nullptr,nullptr,nullptr);
-        if(smoke && stain_app_ready() && !announced) {
-            fprintf(stderr,"stain: app ready after %.3f s\n",std::chrono::duration<double>(Clock::now()-launch).count());
-            announced=true;
-        }
-        if(tick) stain_checkpoint(false);
-        if(smoke && Clock::now()-start>15s)break;
-        tick=stain_display_wait(stain_looper_fd());
+    int status = stain_runtime_run(refresh, smoke, launch);
+    if (stain_last_trap_code()) {
+        std::fprintf(stderr, "stain: event loop failed: %s\n", stain_last_trap_msg());
+        status = 1;
     }
-    stain_checkpoint(true);
-    const auto frames = stain_frames();
-    const bool ready = stain_app_ready();
-    if(smoke)fprintf(stderr,"stain: app ready: %s, %llu successful presentations\n",
-                     ready ? "yes" : "no", frames);
     stain_activity_stop();
+    // The loop flushes before shutdown. Stop/terminate can deliver another
+    // outcome even when the client never presents a further frame.
+    if (stain::join::enabled) stain_checkpoint(true);
     stain_display_close();
-    return smoke && (!ready || !frames) ? 6 : 0;
+    return status;
 }
 }
 int main(int argc,char** argv) {

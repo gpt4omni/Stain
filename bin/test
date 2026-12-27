@@ -2,12 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
-for package in src depot meter; do
-    (cd "$package" && blood test && blood check && blood lint)
-done
+blood test
+blood check
+blood lint
 meter/smoke.sh
 ctest --test-dir build/standalone --output-on-failure
 python3 -B -m unittest discover -s tests
+if [[ $OSTYPE == linux* ]]; then
+    timeout --kill-after=2s 20s python3 -B tests/test_meter_tty.py build/standalone/frames
+fi
 tests/test_install.sh
 if [[ -x build/stain ]]; then
     tests/test_launcher.sh

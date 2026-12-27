@@ -1,6 +1,7 @@
 #include "jni_vm.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,8 @@ struct Registry {
     std::mutex lock;
     std::unordered_map<jobject, std::shared_ptr<Object>> objects;
     std::unordered_map<jobject, TemporaryBytes> temporary_bytes;
+    struct Refs { size_t locals = 1, globals = 0; };
+    std::unordered_map<jobject, Refs> snapshots;
     std::unordered_map<std::string_view, jclass> classes;
     std::map<Member, _jmethodID, Member::Less> methods;
     std::map<Member, _jfieldID, Member::Less> fields;
@@ -78,11 +81,29 @@ Registry& registry() {
 
 thread_local bool attached;
 thread_local jthrowable pending;
+// Only snapshots and temporary byte arrays have local cleanup. These
+// flags avoid locking for ordinary handles. Registry updates are serialized
+// and precede handing each reference to its caller.
+std::atomic<bool> has_snapshots{}, has_temporary_bytes{};
 struct Monitor {
     std::shared_ptr<Object> object;
     size_t depth = 0;
 };
-thread_local std::unordered_map<jobject, Monitor> held;
+// A pthread key may call DetachCurrentThread after C++ thread-local
+// destructors. Retire the frames while they are still alive and make that
+// later detach a no-op for reference cleanup.
+struct ThreadRefs;
+thread_local ThreadRefs* active_refs;
+struct ThreadRefs {
+    std::vector<std::unordered_map<jobject, size_t>> frames{1};
+    std::unordered_map<jobject, Monitor> held;
+
+    ThreadRefs() { active_refs = this; }
+    ~ThreadRefs() { clear(); active_refs = nullptr; }
+    void clear();
+    void pop_locked(Registry& r);
+};
+thread_local ThreadRefs thread_refs;
 
 std::shared_ptr<Object> lookup(jobject obj) {
     auto& r = registry();
@@ -332,6 +353,39 @@ std::shared_ptr<Text> text(jstring str, size_t Text::*borrow = nullptr) {
 
 enum class Drop { Host, Global, Wide, Utf, Local, Bytes };
 
+// Only primitive-field snapshots opt into local frame management. Retire
+// their fields too, before a later allocation can reuse the address.
+void drop_snapshot_locked(Registry& r, jobject obj, Drop kind, size_t count = 1) {
+    auto it = r.snapshots.find(obj);
+    if (it == r.snapshots.end()) return;
+    auto& refs = it->second;
+    if (kind == Drop::Local) refs.locals -= count;
+    if (kind == Drop::Global && refs.globals) --refs.globals;
+    if (refs.locals || refs.globals) return;
+    auto field = r.values.lower_bound({obj, nullptr});
+    while (field != r.values.end() && field->first.first == obj) field = r.values.erase(field);
+    r.snapshots.erase(it);
+    if (r.snapshots.empty()) has_snapshots.store(false, std::memory_order_relaxed);
+    r.objects.erase(obj);
+}
+
+void ThreadRefs::pop_locked(Registry& r) {
+    for (auto [obj, count] : frames.back()) drop_snapshot_locked(r, obj, Drop::Local, count);
+    if (frames.size() > 1) frames.pop_back();
+    else frames.back().clear();
+}
+
+void ThreadRefs::clear() {
+    for (auto& [obj, monitor] : held)
+        for (size_t i = 0; i < monitor.depth; ++i) monitor.object->monitor.unlock();
+    held.clear();
+    if (frames.size() == 1 && frames.back().empty()) return;
+    auto& r = registry();
+    std::lock_guard guard(r.lock);
+    while (frames.size() > 1) pop_locked(r);
+    pop_locked(r);
+}
+
 // A local conversion belongs to the synchronous call that supplied the
 // source. Explicit DeleteLocalRef may end it earlier. A retained array or
 // character pointer can outlive both the source string and that call.
@@ -344,6 +398,7 @@ void drop_bytes_locked(Registry& r, jobject obj, Drop kind, const void* data = n
     if (kind == Drop::Bytes && b.borrows && data == r.objects.at(obj)->payload.get()) --b.borrows;
     if (!b.source && !b.globals && !b.borrows) {
         r.temporary_bytes.erase(it);
+        if (r.temporary_bytes.empty()) has_temporary_bytes.store(false, std::memory_order_relaxed);
         r.objects.erase(obj);
     }
 }
@@ -353,6 +408,16 @@ void drop_string(jobject obj, Drop kind, const void* data = nullptr) {
     std::lock_guard guard(r.lock);
     auto s = text_locked(r, obj);
     if (!s) {
+        if (kind == Drop::Global) drop_snapshot_locked(r, obj, kind);
+        if (kind == Drop::Local && r.snapshots.contains(obj)) {
+            for (auto frame = thread_refs.frames.rbegin(); frame != thread_refs.frames.rend(); ++frame) {
+                auto local = frame->find(obj);
+                if (local == frame->end()) continue;
+                if (!--local->second) frame->erase(local);
+                drop_snapshot_locked(r, obj, kind);
+                break;
+            }
+        }
         drop_bytes_locked(r, obj, kind, data);
         return;
     }
@@ -524,22 +589,57 @@ JNINativeInterface_ build_table() {
         std::lock_guard guard(r.lock);
         if (auto s = text_locked(r, obj)) ++s->globals;
         if (auto it = r.temporary_bytes.find(obj); it != r.temporary_bytes.end()) ++it->second.globals;
+        if (auto it = r.snapshots.find(obj); it != r.snapshots.end()) ++it->second.globals;
         return r.objects.contains(obj) ? obj : nullptr;
     };
     t.DeleteGlobalRef = [](JNIEnv*, jobject obj) { drop_string(obj, Drop::Global); };
-    t.NewWeakGlobalRef = t.NewLocalRef = [](JNIEnv*, jobject o) { return o; };
+    t.NewWeakGlobalRef = [](JNIEnv*, jobject o) { return o; };
+    t.NewLocalRef = [](JNIEnv*, jobject o) {
+        if (!has_snapshots.load(std::memory_order_relaxed)) return o;
+        auto& r = registry();
+        std::lock_guard guard(r.lock);
+        if (auto it = r.snapshots.find(o); it != r.snapshots.end()) {
+            ++it->second.locals;
+            ++thread_refs.frames.back()[o];
+        }
+        return o;
+    };
     t.DeleteWeakGlobalRef = [](JNIEnv*, jobject) {};
-    t.DeleteLocalRef = [](JNIEnv*, jobject obj) { drop_string(obj, Drop::Local); };
+    t.DeleteLocalRef = [](JNIEnv*, jobject obj) {
+        if (has_snapshots.load(std::memory_order_relaxed) || has_temporary_bytes.load(std::memory_order_relaxed))
+            drop_string(obj, Drop::Local);
+    };
     t.GetObjectRefType = [](JNIEnv*, jobject o) {
         auto& r = registry();
         std::lock_guard guard(r.lock);
         if (auto s = text_locked(r, o); s && s->globals) return JNIGlobalRefType;
         if (auto it = r.temporary_bytes.find(o); it != r.temporary_bytes.end() && it->second.globals)
             return JNIGlobalRefType;
+        if (auto it = r.snapshots.find(o); it != r.snapshots.end() && it->second.globals)
+            return JNIGlobalRefType;
         return r.objects.contains(o) ? JNILocalRefType : JNIInvalidRefType;
     };
-    t.EnsureLocalCapacity = t.PushLocalFrame = [](JNIEnv*, jint n) { return n < 0 ? JNI_ERR : JNI_OK; };
-    t.PopLocalFrame = t.NewLocalRef;
+    t.EnsureLocalCapacity = [](JNIEnv*, jint n) { return n < 0 ? JNI_ERR : JNI_OK; };
+    t.PushLocalFrame = [](JNIEnv*, jint n) {
+        if (n < 0) return JNI_ERR;
+        thread_refs.frames.emplace_back();
+        return JNI_OK;
+    };
+    t.PopLocalFrame = [](JNIEnv*, jobject result) {
+        if (thread_refs.frames.size() == 1) return result;
+        if (thread_refs.frames.back().empty() && (!result || !has_snapshots.load(std::memory_order_relaxed))) {
+            thread_refs.frames.pop_back();
+            return result;
+        }
+        auto& r = registry();
+        std::lock_guard guard(r.lock);
+        if (auto it = r.snapshots.find(result); it != r.snapshots.end()) {
+            ++it->second.locals;
+            ++thread_refs.frames[thread_refs.frames.size() - 2][result];
+        }
+        thread_refs.pop_locked(r);
+        return result;
+    };
     t.Throw = [](JNIEnv*, jthrowable obj) { pending = obj; return obj ? JNI_OK : JNI_ERR; };
     t.ThrowNew = [](JNIEnv*, jclass c, const char*) { raise(stain_class(c)); return JNI_OK; };
     t.ExceptionOccurred = [](JNIEnv*) { return pending; };
@@ -719,16 +819,16 @@ JNINativeInterface_ build_table() {
         auto o = lookup(obj);
         if (!o) return JNI_ERR;
         o->monitor.lock();
-        auto& monitor = held[obj];
+        auto& monitor = thread_refs.held[obj];
         monitor.object = std::move(o);
         ++monitor.depth;
         return JNI_OK;
     };
     t.MonitorExit = [](JNIEnv*, jobject obj) {
-        auto it = held.find(obj);
-        if (it == held.end()) return JNI_ERR;
+        auto it = thread_refs.held.find(obj);
+        if (it == thread_refs.held.end()) return JNI_ERR;
         it->second.object->monitor.unlock();
-        if (!--it->second.depth) held.erase(it);
+        if (!--it->second.depth) thread_refs.held.erase(it);
         return JNI_OK;
     };
     t.GetJavaVM = [](JNIEnv*, JavaVM** out) {
@@ -747,9 +847,7 @@ jint attach(JavaVM*, void** out, void*) {
 
 jint detach(JavaVM*) {
     if (!attached) return JNI_EDETACHED;
-    for (auto& [obj, monitor] : held)
-        for (size_t i = 0; i < monitor.depth; ++i) monitor.object->monitor.unlock();
-    held.clear();
+    if (active_refs) active_refs->clear();
     pending = nullptr;
     attached = false;
     return JNI_OK;
@@ -783,6 +881,17 @@ JNIEnv* stain_env() {
 
 jobject stain_object(const char* name) {
     return name && *name ? make<jobject>(name) : nullptr;
+}
+
+jobject stain_local_object(const char* name) {
+    if (!name || !*name) return nullptr;
+    auto& r = registry();
+    std::lock_guard guard(r.lock);
+    auto obj = r.create<jobject>(name);
+    r.snapshots.try_emplace(obj);
+    has_snapshots.store(true, std::memory_order_relaxed);
+    ++thread_refs.frames.back()[obj];
+    return obj;
 }
 
 const char* stain_class(jobject obj) {
@@ -830,5 +939,6 @@ jbyteArray stain_temporary_byte_array(jsize n, jstring source) {
     o.length = n;
     o.payload = std::move(bytes);
     r.temporary_bytes.emplace(array, TemporaryBytes{source});
+    has_temporary_bytes.store(true, std::memory_order_relaxed);
     return array;
 }

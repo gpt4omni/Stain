@@ -1,5 +1,7 @@
 #pragma once
+#include <EGL/egl.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace stain {
@@ -21,4 +23,26 @@ inline void resolve_extent(SurfaceCapabilities& caps, Extent pixels) {
     caps.current.width = std::clamp(pixels.width, caps.minimum.width, caps.maximum.width);
     caps.current.height = std::clamp(pixels.height, caps.minimum.height, caps.maximum.height);
 }
+
+// EGL can report the previous Wayland buffer size until the first swap.
+// Clients caching that result in the resize callback draw only a corner.
+// Limit corrections to the active window, leaving offscreen surfaces alone.
+class EglWindow {
+    std::atomic<EGLSurface> active{};
+public:
+    void created(EGLSurface surface) {
+        if (surface) active = surface;
+    }
+    void destroyed(EGLSurface surface) {
+        active.compare_exchange_strong(surface, EGL_NO_SURFACE);
+    }
+    void clear() { active = EGL_NO_SURFACE; }
+    bool current(EGLSurface surface) const { return surface && surface == active.load(); }
+    EGLBoolean resolve(EGLBoolean success, EGLSurface surface, EGLint attribute,
+                       EGLint* value, Extent pixels) const {
+        if (success && (attribute == EGL_WIDTH || attribute == EGL_HEIGHT) && current(surface))
+            *value = EGLint(attribute == EGL_WIDTH ? pixels.width : pixels.height);
+        return success;
+    }
+};
 }

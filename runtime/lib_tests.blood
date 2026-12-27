@@ -1,0 +1,127 @@
+namespace runtime
+
+@derive(Copy)
+priv enum Call {
+    Pump(bool)
+    Refresh(f32)
+    Set(f32)
+    Tick
+    Poll
+    Checkpoint(bool)
+    Wait(bool)
+    Now(u64)
+    Ready(bool)
+    Announce(u64)
+    Frames(u64)
+    Report { ready: bool, frames: u64 }
+}
+
+// Each operation consumes the next expected call, including its arguments.
+// The layer borrows the cursor, so the test can also check for missing calls.
+priv fn next(calls: [Call], cursor: std.sync.Atomic<u64>) -> Call {
+    calls[cursor.fetch_add(1, .Relaxed)]
+}
+
+priv layer Host.Script(calls: [Call], cursor: view std.sync.Atomic<u64>): Host {
+    fn pump() -> bool {
+        let .Pump(v) = next(calls, cursor) else { assert false; return false }
+        v
+    }
+    fn refresh() -> f32 {
+        let .Refresh(v) = next(calls, cursor) else { assert false; return 0.0 }
+        v
+    }
+    fn set_refresh(hz: f32) {
+        let .Set(v) = next(calls, cursor) else { assert false; return }
+        assert v == hz
+    }
+    fn tick() { assert next(calls, cursor) is .Tick }
+    fn poll() { assert next(calls, cursor) is .Poll }
+    fn checkpoint(finish: bool) {
+        let .Checkpoint(v) = next(calls, cursor) else { assert false; return }
+        assert v == finish
+    }
+    fn wait() -> bool {
+        let .Wait(v) = next(calls, cursor) else { assert false; return false }
+        v
+    }
+    fn now_ns() -> u64 {
+        let .Now(v) = next(calls, cursor) else { assert false; return 0 }
+        v
+    }
+    fn ready() -> bool {
+        let .Ready(v) = next(calls, cursor) else { assert false; return false }
+        v
+    }
+    fn announce(elapsed_ns: u64) {
+        let .Announce(v) = next(calls, cursor) else { assert false; return }
+        assert v == elapsed_ns
+    }
+    fn frames() -> u64 {
+        let .Frames(v) = next(calls, cursor) else { assert false; return 0 }
+        v
+    }
+    fn report(ready: bool, frames: u64) {
+        let .Report { ready: r, frames: f } = next(calls, cursor) else { assert false; return }
+        assert r == ready && f == frames
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play(calls: [Call], smoke: bool, status: i32) {
+    let cursor = std.sync.Atomic.new<u64>(0)
+    provide { Host.Script(calls, cursor) } {
+        assert run(60.0, smoke, 7) == status
+    }
+    assert cursor.load(.Relaxed) == calls.len()
+}
+
+test "immediate close still finalizes" {
+    play([.Now(10), .Pump(false), .Checkpoint(true), .Frames(0), .Ready(false)], false, 0)
+}
+
+test "normal ticks update refresh only on a change" {
+    play([
+        .Now(10), .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(true),
+        .Pump(true), .Refresh(120.0), .Set(120.0), .Tick, .Checkpoint(false), .Wait(true),
+        .Pump(true), .Refresh(120.0), .Tick, .Checkpoint(false), .Wait(true),
+        .Pump(false), .Checkpoint(true), .Frames(3), .Ready(true)
+    ], false, 0)
+}
+
+test "early input drains without ticking or sampling" {
+    play([
+        .Now(10), .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(false),
+        .Pump(true), .Refresh(0.0), .Set(0.0), .Poll, .Wait(false),
+        .Pump(true), .Refresh(0.0), .Poll, .Wait(true),
+        .Pump(true), .Refresh(60.0), .Set(60.0), .Tick, .Checkpoint(false), .Wait(true),
+        .Pump(false), .Checkpoint(true), .Frames(2), .Ready(true)
+    ], false, 0)
+}
+
+test "smoke announces once and expires strictly after fifteen seconds" {
+    play([
+        .Now(10), .Pump(true), .Refresh(60.0), .Tick, .Ready(false),
+        .Checkpoint(false), .Now(200), .Wait(false),
+        .Pump(true), .Refresh(60.0), .Poll, .Ready(true), .Now(227), .Announce(220),
+        .Now(15_000_000_010), .Wait(true),
+        .Pump(true), .Refresh(60.0), .Tick, .Ready(true), .Checkpoint(false),
+        .Now(15_000_000_011), .Checkpoint(true), .Frames(2), .Ready(true),
+        .Report { ready: true, frames: 2 }
+    ], true, 0)
+}
+
+test "smoke requires both readiness and presentations" {
+    play([
+        .Now(10), .Pump(false), .Checkpoint(true), .Frames(0), .Ready(true),
+        .Report { ready: true, frames: 0 }
+    ], true, 6)
+    play([
+        .Now(10), .Pump(false), .Checkpoint(true), .Frames(3), .Ready(false),
+        .Report { ready: false, frames: 3 }
+    ], true, 6)
+}
+
+test "elapsed time crosses the monotonic counter wrap" {
+    assert elapsed(2, std.u64.MAX - 1) == 4
+}

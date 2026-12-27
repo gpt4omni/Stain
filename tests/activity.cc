@@ -15,15 +15,23 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <sys/eventfd.h>
+#include <unistd.h>
 
 namespace {
 std::string trace;
 std::string observed;
+std::string startup;
+bool have_urls = true, have_base_dirs = true;
 int pixel_w = 1280, pixel_h = 720, snapshots = 0, updates = 0;
 int java_w = pixel_w, java_h = pixel_h;
+int input_events = 0;
 void (*dispatch)(const SDL_Event&);
 bool wrong_signature = true;
-jobject activity;
+bool fail_params = false;
+bool display_focus = false;
+jobject focused_activity;
+jobject activity, local_metrics;
 constexpr jlong token = 0x123456789LL;
 
 constexpr std::string_view stages[] = {
@@ -57,6 +65,8 @@ template <char event, class... Args> void record(JNIEnv* env, jobject self, jlon
 }
 
 void focus(JNIEnv* env, jobject self, jlong code, jboolean focused) {
+    assert(focused_activity == (focused ? self : nullptr));
+    if (focused) assert(java_w == pixel_w && java_h == pixel_h);
     if (focused)
         record<'+'>(env, self, code);
     else
@@ -66,6 +76,8 @@ void focus(JNIEnv* env, jobject self, jlong code, jboolean focused) {
 void resize(JNIEnv* env, jobject self, jlong code, jobject surface, jint format, jint w, jint h) {
     assert(surface == stain_java_surface() && format == 1);
     assert(w == pixel_w && h == pixel_h && w == java_w && h == java_h);
+    local_metrics = stain_local_object("android/view/WindowMetrics");
+    assert(env->GetObjectRefType(local_metrics) == JNILocalRefType);
     record<'W'>(env, self, code);
 }
 
@@ -74,9 +86,56 @@ void content(JNIEnv* env, jobject self, jlong code, jint x, jint y, jint w, jint
     record<'B'>(env, self, code);
 }
 
+void check_string(JNIEnv* env, jstring value, std::string_view expected) {
+    assert(value);
+    auto chars = env->GetStringUTFChars(value, nullptr);
+    assert(chars && expected == chars);
+    env->ReleaseStringUTFChars(value, chars);
+}
+
+void check_settings(JNIEnv* env, jclass cls) {
+    assert(env == stain_env());
+    assert(cls && env->IsSameObject(cls, env->FindClass("com/roblox/engine/jni/NativeSettingsInterface")));
+}
+void set_urls(JNIEnv* env, jclass cls, jstring web, jstring api) {
+    check_settings(env, cls);
+    check_string(env, web, "https://www.roblox.com/");
+    check_string(env, api, "https://api.roblox.com/");
+    startup += "urls ";
+}
+void set_base_dirs(JNIEnv* env, jclass cls, jstring files, jstring cache) {
+    check_settings(env, cls);
+    check_string(env, files, "/profile/files");
+    check_string(env, cache, "/profile/cache");
+    startup += "base ";
+}
+template <char kind> void set_path(JNIEnv* env, jclass cls, jstring path) {
+    if constexpr (kind != 'A') check_settings(env, cls);
+    if (kind == 'F') {
+        check_string(env, path, "/profile/files");
+        startup += "files ";
+    } else if (kind == 'C') {
+        check_string(env, path, "/profile/cache");
+        startup += "cache ";
+    } else if (kind == 'E') {
+        check_string(env, path, "/profile/external/files");
+        startup += "external ";
+    } else {
+        check_string(env, path, "/package/resources/content/");
+        startup += "assets ";
+    }
+}
+
 jlong initialize(JNIEnv* env, jobject self, jstring internal, jstring obb, jstring external, jobject assets,
                  jbyteArray saved, jobject config) {
     assert(ALooper_forThread() && internal && obb && external);
+    check_string(env, internal, "/profile/files");
+    check_string(env, obb, "/profile/external/obb");
+    check_string(env, external, "/profile/external/files");
+    std::string expected = have_urls ? "urls " : "";
+    expected += "files cache external ";
+    if (have_base_dirs) expected += "base ";
+    assert(startup == expected + "assets ");
     assert(!saved && config == stain_java_configuration() && assets == stain_java_assets());
     activity = self;
     auto cls = env->FindClass("com/google/androidgamesdk/GameActivity");
@@ -111,14 +170,11 @@ void retry(JNIEnv*, jclass) {
 void messages(JNIEnv*, jclass) {
     trace += 'M';
 }
-void init_params(JNIEnv*, jclass, jobject params) {
+void init_params(JNIEnv* env, jclass, jobject params) {
     assert(std::string_view(stain_class(params)) == "com/roblox/engine/jni/autovalue/InitParams");
     trace += 'A';
+    if (fail_params) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "setup failed");
 }
-void configure_pair(JNIEnv*, jclass, jstring a, jstring b) {
-    assert(a && b);
-}
-
 void sync_text(JNIEnv* env, jclass, jstring s, jint position) {
     assert(env->GetStringLength(s) == 3 && position == 3);
     trace += 'U';
@@ -166,8 +222,114 @@ void test_editor() {
 }
 
 int start() {
+    startup.clear();
     return stain_activity_start(&trace, "/package/base.apk", "/profile/files", "/package", 1280, 720,
                                 &dispatch);
+}
+
+void check_resize_before_poll(void (*pump)()) {
+    // pollOnce may draw immediately in a choreographer callback. Queue a
+    // ready descriptor to exercise the same ordering without relying on timing.
+    bool polled = false;
+    int fd = eventfd(1, EFD_CLOEXEC);
+    assert(fd >= 0);
+    auto frame = [](int, int, void* data) {
+        assert(trace == "GWBD" && java_w == pixel_w && java_h == pixel_h);
+        *static_cast<bool*>(data) = true;
+        return 0;
+    };
+    assert(ALooper_addFd(ALooper_forThread(), fd, 0, ALOOPER_EVENT_INPUT, frame, &polled) == 1);
+    pump();
+    assert(polled);
+    close(fd);
+}
+
+void test_surface_transitions() {
+    auto send = [](SDL_EventType type) { dispatch(SDL_Event{.type = type}); };
+    auto change_size = [](int w, int h) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+        e.window.data1 = pixel_w = w;
+        e.window.data2 = pixel_h = h;
+        dispatch(e);
+    };
+    // SDL can clear MINIMIZED without a RESTORED event.
+    for (auto type : {SDL_EVENT_WINDOW_MAXIMIZED, SDL_EVENT_WINDOW_SHOWN}) {
+        bool hide = type == SDL_EVENT_WINDOW_SHOWN;
+        if (hide) {
+            // A hidden window can change state before it is visible again.
+            send(SDL_EVENT_WINDOW_HIDDEN);
+            send(SDL_EVENT_WINDOW_HIDDEN);
+            assert(trace == "-PE");
+            send(SDL_EVENT_WINDOW_MAXIMIZED);
+        }
+        send(SDL_EVENT_WINDOW_MINIMIZED);
+        change_size(637, 496);
+        int count = input_events;
+        for (auto event : {SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_KEY_DOWN,
+                           SDL_EVENT_TEXT_INPUT, SDL_EVENT_FINGER_DOWN})
+            send(event);
+        assert(input_events == count);
+        stain_activity_tick();
+        assert(trace == (hide ? "-PEM" : "-PM"));
+        assert(java_w == pixel_w && java_h == pixel_h);
+        // A remap can retain focus without a new SDL focus event. Otherwise
+        // keyboard input must wait until focus actually returns.
+        display_focus = hide;
+        send(type);
+        send(type);
+        assert(focused_activity == (hide ? activity : nullptr));
+        send(SDL_EVENT_KEY_DOWN);
+        assert(input_events == count + int(hide));
+        count = input_events;
+        if (!hide) send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        stain_activity_tick();
+        assert(trace == (hide ? "-PEMSR+GWBDM" : "-PMR+GWBDM"));
+        assert(observed == (hide ? "PrePaused Paused PostPaused PreStopped Stopped PostStopped "
+                                    "PreStarted Started PostStarted PreResumed Resumed PostResumed "
+                                  : "PrePaused Paused PostPaused PreResumed Resumed PostResumed "));
+        trace.clear();
+        observed.clear();
+
+        // The pointer is already in the new pixel space when it reaches the activity.
+        auto before = snapshots;
+        change_size(1100, 716);
+        send(SDL_EVENT_WINDOW_EXPOSED);
+        send(type == SDL_EVENT_WINDOW_MAXIMIZED ? SDL_EVENT_MOUSE_MOTION : SDL_EVENT_FINGER_DOWN);
+        assert(trace == "GWBD" && input_events == count + 1);
+        auto published = updates;
+        for (int i = 0; i < 64; ++i) send(SDL_EVENT_MOUSE_MOTION);
+        stain_activity_tick();
+        assert(trace == "GWBDM" && snapshots == before + 1 && updates == published);
+        trace.clear();
+    }
+    // The backend may publish a short intermediate size and then the original
+    // dimensions before a native message pump. Reconfirm the final bounds once.
+    change_size(637, 496);
+    assert(java_w == 637 && java_h == 496 && trace.empty());
+    change_size(1100, 716);
+    assert(java_w == 1100 && java_h == 716 && trace.empty());
+    check_resize_before_poll(stain_activity_poll);
+    assert(trace == "GWBD");
+    stain_activity_tick();
+    assert(trace == "GWBDM");
+    trace.clear();
+    // A key or audio event can also precede the first frame at a new size.
+    for (auto type : {SDL_EVENT_KEY_DOWN, SDL_EVENT_AUDIO_DEVICE_ADDED}) {
+        change_size(type == SDL_EVENT_KEY_DOWN ? 637 : 1100, 716);
+        send(type);
+        assert(trace == "GWBD");
+        trace.clear();
+    }
+    // A temporarily empty drawable must neither reach Java nor lose the last refresh.
+    send(SDL_EVENT_WINDOW_RESTORED);
+    pixel_w = 0;
+    stain_activity_tick();
+    assert(trace == "M" && java_w == 1100);
+    pixel_w = 1100;
+    stain_activity_tick();
+    assert(trace == "MGWBDM");
+    trace.clear();
 }
 } // namespace
 
@@ -190,6 +352,8 @@ jobject stain_java_surface() {
 void stain_on_event(void (*handler)(const SDL_Event&)) {
     dispatch = handler;
 }
+void stain_java_focus(jobject self) { focused_activity = self; }
+bool stain_display_focused() { return display_focus; }
 void stain_display_client_ready(bool ready) {
     assert(dispatch);
     trace += ready ? '>' : '<';
@@ -204,8 +368,13 @@ void stain_java_resize(int w, int h) {
     java_w = w;
     java_h = h;
 }
-void stain_direct_input(const SDL_Event&, jobject self, jlong code, const StainDirectInput*, bool) {
+void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const StainDirectInput*, bool) {
     assert(self == activity && code == token);
+    if (e.type == SDL_EVENT_WINDOW_DESTROYED) trace += 'Q';
+    if (e.type > SDL_EVENT_WINDOW_LAST) ++input_events;
+    if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_FINGER_DOWN ||
+        e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_AUDIO_DEVICE_ADDED)
+        assert(java_w == pixel_w && java_h == pixel_h);
 }
 
 void* stain_symbol(void*, const char* symbol) {
@@ -228,13 +397,20 @@ void* stain_symbol(void*, const char* symbol) {
     if (s.ends_with("_nativeRetryInit")) return reinterpret_cast<void*>(retry);
     if (s.ends_with("_nativeCallMessagesFromMainThread")) return reinterpret_cast<void*>(messages);
     if (s.ends_with("_nativeAppBridgeSetInitParams")) return reinterpret_cast<void*>(init_params);
-    if (s.ends_with("_nativeSetBaseDataDirectories") || s.ends_with("_nativeSetBaseUrl"))
-        return reinterpret_cast<void*>(configure_pair);
+    constexpr std::string_view settings = "Java_com_roblox_engine_jni_NativeSettingsInterface_";
+    if (s.starts_with(settings)) {
+        auto method = s.substr(settings.size());
+        if (method == "nativeSetBaseUrl") return have_urls ? reinterpret_cast<void*>(set_urls) : nullptr;
+        if (method == "nativeSetBaseDataDirectories")
+            return have_base_dirs ? reinterpret_cast<void*>(set_base_dirs) : nullptr;
+        if (method == "nativeSetFilesDirectory") return reinterpret_cast<void*>(set_path<'F'>);
+        if (method == "nativeSetCacheDirectory") return reinterpret_cast<void*>(set_path<'C'>);
+        if (method == "nativeSetExternalDirectory") return reinterpret_cast<void*>(set_path<'E'>);
+    }
+    if (s.ends_with("_nativeSetAssetPath")) return reinterpret_cast<void*>(set_path<'A'>);
     if (s.ends_with("_initNative") || s.ends_with("_nativeSetDeviceInfo"))
         return reinterpret_cast<void*>(configure<jobject>);
-    if (s.ends_with("Directory") || s.ends_with("_nativeSetAssetPath") ||
-        s.ends_with("_nativeSetRobloxVersion"))
-        return reinterpret_cast<void*>(configure<jstring>);
+    if (s.ends_with("_nativeSetRobloxVersion")) return reinterpret_cast<void*>(configure<jstring>);
     return nullptr;
 }
 
@@ -257,8 +433,9 @@ int main() {
     e.window.data2 = pixel_h = 496;
     dispatch(e);
     dispatch(e);
-    stain_activity_tick();
+    check_resize_before_poll(stain_activity_tick);
     assert(trace == "GWBD" && updates == 1 && snapshots == 1);
+    assert(stain_env()->GetObjectRefType(local_metrics) == JNIInvalidRefType);
     dispatch(e);
     stain_activity_tick();
     assert(trace == "GWBD" && updates == 1 && snapshots == 2);
@@ -308,12 +485,16 @@ int main() {
     trace.clear();
     e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
     dispatch(e);
+    auto count = input_events;
+    dispatch(SDL_Event{.type = SDL_EVENT_KEY_DOWN});
+    assert(input_events == count && observed.empty());
     e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
     dispatch(e);
     dispatch(e);
     stain_activity_tick();
     assert(trace == "-+GWBDM" && updates == 2);
     trace.clear();
+    test_surface_transitions();
     stain_ime_focus(stain_env(), 0, nullptr);
     e = {};
     e.type = SDL_EVENT_TEXT_INPUT;
@@ -323,7 +504,37 @@ int main() {
     stain_activity_stop();
     stain_activity_stop();
     stain_activity_tick();
-    assert(!dispatch && trace == "U<-PXET");
+    assert(!dispatch && trace == "U<Q-PXET");
     assert(observed == "PrePaused Paused PostPaused PreStopped Stopped PostStopped "
                        "PreDestroyed Destroyed PostDestroyed ");
+
+    // A setup exception cannot consume an independent ready notification.
+    observer = nullptr;
+    pixel_w = java_w = 1280;
+    pixel_h = java_h = 720;
+    trace.clear();
+    assert(start() == 0 && trace == "ISRCWBD+" && focused_activity == activity);
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_GAINED});
+    assert(trace == "ISRCWBD+" && focused_activity == activity);
+    trace.clear();
+    fail_params = true;
+    stain_activity_flags_loaded();
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    assert(trace == "A>GWBDM" && !stain_env()->ExceptionCheck());
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
+    dispatch(SDL_Event{.type = SDL_EVENT_MOUSE_BUTTON_DOWN});
+    trace.clear();
+    stain_activity_stop();
+    assert(trace == "<QPXET");
+
+    for (auto [urls, dirs] : {std::pair{true, false}, {false, true}, {false, false}}) {
+        have_urls = urls;
+        have_base_dirs = dirs;
+        observer = nullptr;
+        trace.clear();
+        assert(start() == 0 && trace == "ISRCWBD+");
+        stain_activity_stop();
+        assert(!dispatch);
+    }
 }

@@ -1,13 +1,24 @@
 # Stain 0.2.0
 
-Stain is an experimental Linux x86-64 launcher and compatibility host for
-the unmodified x86-64 Android build of Roblox. It runs the native client
-in a desktop window. The repository contains no Roblox APK or game assets.
+Stain runs the unmodified Android x86-64 build of Roblox on Linux x86-64.
+The [Blood launcher](src/main.blood) starts an experimental compatibility
+host with a [Blood event loop](runtime/lib.blood) and [C/C++ adapters](host/).
+The client supplies the game engine. This repository contains no Roblox
+APK or game assets.
 
-**Compatibility is incomplete.** On this Linux host, Roblox for Android
-2.749.1427 (24086) reached the menus, but recent attempts to join public
-experiences returned error 524 before the client confirmed loading.
-In-game performance remains unverified.
+The current goal is steadier frame times on high-refresh displays. With a
+client installed, run [`stain meter --scale 75`](#try-a-lower-render-resolution)
+on Wayland to test a smaller render target. Ordinary launches use 100%.
+
+**Gameplay FPS is unverified.** Roblox for Android 2.749.1427 (24086)
+reached the menus. Earlier attempts to join public experiences returned
+error 524 before the client confirmed a game load.
+
+Those attempts predate a change to [Stain's startup sequence](host/activity.cc).
+Following [Cordial's published example](https://github.com/luohoa97/cordial/commit/8311c22fae512fbcae9c8be567898d4ab7f9763e),
+Stain now passes the web origin (`www.roblox.com`) and API origin
+(`api.roblox.com`) to `nativeSetBaseUrl` when available, before configuring
+Android data directories. The effect on signed-in joins remains unverified.
 
 The host implements a subset of Android and JNI. Android media codecs and
 image capture are unavailable. A successful startup test checks the app-ready
@@ -27,15 +38,20 @@ drivers. Install the following tools and development files.
   C++20 support, CMake 3.22+, Ninja, Git, pkg-config and a C compiler at `cc`.
 - Bash, `flock`, GNU coreutils with `mv --exchange`, and Python 3.11+ at
   `/usr/bin/python3`.
-- SDL3, Vulkan, EGL, OpenGL ES 2, libelf, libzip, libdeflate, zlib and
-  zlib-ng with its native API.
+- SDL3, Vulkan, EGL, OpenGL ES 2, `wayland-egl`, libelf, libzip, libdeflate,
+  zlib and zlib-ng with its native API. The build requires `wayland-egl`
+  even if you use X11.
 - JDK 17+ with JNI headers. Set `JAVA_HOME` if CMake cannot find the JDK.
   Package verification uses `aapt` and `apksigner` from Android SDK Build
   Tools. Set `ANDROID_HOME` to the SDK, use `~/Android/Sdk`, or put both
   tools on `PATH`.
 
-Run from the repository root. The build downloads the pinned Android linker,
-its two submodules and OpenSL ES headers. The tests use synthetic fixtures.
+Run from the [Blood workspace](workspace.blood) root. For a quick offline
+check of the Blood packages, use `blood test`. For the full build and
+synthetic tests, run the commands below. `bin/build` builds the launcher and
+generates `build/runtime.h` and `build/libstain_runtime.a` before running
+CMake. It downloads the pinned Android linker, its two submodules and
+OpenSL ES headers.
 
 ```sh
 bin/build
@@ -45,8 +61,9 @@ bin/install --no-build
 
 The installer puts the programs in `~/.local/lib/stain`, links
 `~/.local/bin/stain` and adds **Stain** to the desktop application menu.
-Run `bin/install` to build and install in one step. The examples below assume
-`~/.local/bin` is on `PATH`.
+Run `bin/install` to build and install in one step. After changing Blood
+code, rerun `bin/build` to refresh the generated files and host binary.
+The examples below assume `~/.local/bin` is on `PATH`.
 
 ## Install the client and launch
 
@@ -64,19 +81,14 @@ then open **Stain** or run `stain` in a terminal.
 
 | Command | Purpose |
 | --- | --- |
-| `stain` or `stain play` | Launch with the player profile. |
-| `stain smoke` | Run a 15-second startup test in a separate profile. |
-| `stain meter` | Launch with [frame timing](meter/README.md) enabled. |
+| `stain` or `stain play [--scale N]` | Launch with the player profile. |
+| `stain smoke [--scale N]` | Run a 15-second startup test in a separate profile. |
+| `stain meter [--scale N]` | Launch with [frame timing](meter/README.md) enabled. |
 | `stain report` | Print the latest timing window as JSON, including menus. |
 | `stain report game` | Print the latest frame sample from a loaded game as JSON. |
 | `stain assets` | Time the mapped asset reader and verify every asset. |
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
-
-Menus and join attempts leave the last gameplay report in place, so it can
-come from an earlier session. `stain report game` ignores older samples that
-lack load confirmation. Run `stain meter` and wait for an experience to load
-to record a new one.
 
 With no valid installation, launching Stain triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
@@ -94,13 +106,114 @@ Stain stores packages, the `player/` and `smoke/` profiles and timing reports
 under `$XDG_DATA_HOME/stain`, defaulting to `~/.local/share/stain`. The
 native client runs with your user permissions. Keep profiles and logs private.
 
-## How the host reads assets
+## Try a lower render resolution
 
-The [C/C++ host](host/) uses a [generic Android linker](host/linker.cmake)
-to load the client's native library. Stain supplies Android and JNI adapters
-for the application lifecycle, assets, graphics, input and audio. SDL3 handles
-desktop windows, events and audio. [Blood](meter/lib.blood) computes the
-frame timing summaries.
+On Wayland, run `stain play --scale 75` or choose **Play at 75% render scale**
+from Stain's desktop menu. Stain keeps the same window size and adjusts
+Android display density so controls keep their apparent size, subject to
+pixel rounding. At 1920×1080, 75% requests a 1440×810 render target,
+about 44% fewer pixels. Text and fine details may look softer. The setting
+doesn't change the client's frame limit.
+
+`--scale` accepts a whole percentage from 50 to 100 for one launch.
+Omit it to return to 100%. Scaling requires SDL3 to obtain a viewport from
+a Wayland compositor with `wp_viewporter` support. If you request scaling on
+X11 or Stain cannot set up the scaled surface, it warns and uses native
+resolution.
+
+To check scaling from a menu, run `stain meter --scale 75`, then
+`stain report` in another terminal. Look for `sample_current` set to `true`.
+The `render_width` and `render_height` should be roughly 75% of
+`output_width` and `output_height`. Equal dimensions indicate native resolution.
+After resizing, wait for the new output dimensions and `sample_current` set
+to `true`. The previous dimensions and FPS can remain visible until the
+meter records two frames at the new size.
+
+### Compare frame timing
+
+Run `stain meter` in the foreground with both output streams attached to
+a terminal to see one live line showing phase, FPS, requested render size
+and join status. There is no in-game overlay. For desktop launches or
+redirected output, use `stain report`.
+
+Match the report's `build_code` to the Android build printed at launch.
+The same Android build can appear in reports from different sessions
+and Stain revisions.
+
+1. Run `stain meter` and wait for a game to load. In another terminal,
+   run `stain report`. Look for `"phase":"game"`, `"join_status":"loaded"`
+   and `"sample_current":true`. After the scene settles, wait for 1,024 more
+   presentations in `total_frames` to fill the timing window.
+2. Save the sample with `stain report game > native.json`. Close Stain and
+   repeat with `stain meter --scale 75` in the same scene, window size and
+   display mode. Check the current report again before saving `scaled.json`.
+3. Confirm the dimensions and `"frames":1024` in both files. Compare
+   `fps` with `low_1pct_fps`, the rate over the 11 slowest intervals in a
+   full window. Check `p99_ms` for delays. When SDL reports a refresh rate,
+   `within_budget_pct` shows the share of intervals no longer than one
+   refresh period (`budget_us`).
+
+`stain report game` preserves the last confirmed gameplay sample across
+sessions and package updates. After a failed join it can show an older
+build. Check `stain report` for the latest attempt. `join_outcome` gives
+the first result and `join_status` tracks later changes. The meter cannot
+identify an error code.
+
+The [meter](meter/README.md) measures intervals between successful presentation
+calls. It cannot measure scanout or the engine's internal rendering resolution.
+
+### Test rendering without a client
+
+After `bin/build`, run `tests/test_display_wayland.sh` to check EGL resizing
+at 100%, 75% and 50% with headless Weston 15, Pixman and Mesa software rendering.
+
+For GPU timings, run the optional [OpenGL ES 2 benchmark](tests/gpu.cc).
+This example uses headless Weston 15 with its OpenGL renderer and kiosk shell.
+It needs GPU acceleration and `highp` fragment shader support.
+
+```sh
+(
+  set -eu
+  cmake --build build/standalone --target stain-gpu
+  tmp=$(mktemp -d)
+  trap 'rm -r -- "$tmp"' EXIT
+  for scale in 100 75 50; do
+    env -i PATH="$PATH" HOME="$tmp" XDG_RUNTIME_DIR="$tmp" \
+      SDL_VIDEO_DRIVER=wayland STAIN_RENDER_SCALE="$scale" \
+      timeout 45 weston --no-config --backend=headless --renderer=gl \
+      --shell=kiosk --fake-seat --width=1920 --height=1080 --refresh-rate=240000 \
+      -- "$PWD/build/standalone/stain-gpu" --draws 12 --seconds 5
+  done
+)
+```
+
+Check that `output` stays at 1920×1080 and `extent` shrinks. This example
+requests a virtual 240 Hz display and 12 draws per frame. Each full-screen
+draw contributes one lighting sample to the frame. The benchmark accepts
+1 to 16 draws and defaults to 1. For repeated trials, rotate the order to
+`75 50 100`, then `50 100 75`. Keep the draw count and refresh rate fixed.
+
+With `--seconds N` (1 to 30), each run warms up for 76 frames and repeats
+the same 61-frame lighting cycle for at least N seconds. Omit the option
+for 15 warm-up frames and 61 timed frames. `samples` counts timed frames.
+`presents` also includes warm-up and one final verification frame.
+
+`draw_finish_ms_p50` and `p95` measure milliseconds for all draws in one
+frame through `glFinish`.
+`swaps_per_second` also includes event handling, clearing the buffer and
+waiting for swaps. It measures synthetic throughput and can be limited by
+the virtual display's refresh rate.
+
+## How the host works
+
+The [native host](host/main.cc) loads the client through an
+[Android linker](host/linker.cmake) and handles startup, shutdown, JNI
+and SDL3 calls. The [Blood event loop](runtime/lib.blood) tracks refresh
+changes, processes early input without advancing a frame, requests meter
+updates and checks smoke test completion. Blood also calculates
+[render dimensions, pointer scale and Android display metrics](surface/lib.blood) and
+[frame timing summaries](meter/lib.blood). The build links these packages
+and the APK index into the host through [one C interface](runtime/abi.blood).
 
 The [Blood APK index](depot/lib.blood) locates ZIP entries in a read-only
 mapping. The [asset reader](host/assets.cc) returns views of stored entries

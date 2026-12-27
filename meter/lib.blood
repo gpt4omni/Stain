@@ -4,7 +4,11 @@ namespace meter
 @derive(Copy)
 pub struct Summary {
     pub frames: u64
+    pub elapsed_us: u64
     pub fps: f64
+    pub low_1pct_fps: f64
+    pub within_budget_pct: f64
+    pub budget_us: u32
     pub p50_us: u32
     pub p99_us: u32
     pub max_us: u32
@@ -12,29 +16,49 @@ pub struct Summary {
 
 // Zero is an empty slot or a sub-microsecond interval. Keep long gaps,
 // including idle periods, so a real stall never silently disappears.
-@export("stain_meter_summary")
-pub fn summarize(intervals: [u32]) -> Summary {
-    summary(intervals)
-}
-
-priv fn summary(intervals: [u32]) -> Summary {
+pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
+    // Use the same microsecond precision as the intervals. A zero budget
+    // signals that no display rate was available for this window.
+    let budget: u32 = if refresh_hz >= 1.0 && refresh_hz <= 1000000.0 {
+        (1000000.0 / refresh_hz + 0.5).to_u32()
+    } else {
+        0
+    }
     let samples = Vec.with_capacity<u32>(intervals.len())
     let elapsed: u64 = 0
+    let within: u64 = 0
     for us in intervals {
         if us > 0 {
             elapsed += us.to_u64()
+            if us <= budget {
+                within += 1
+            }
             samples.push(us)
         }
     }
     let n = samples.len()
     if n == 0 {
-        return Summary { frames: 0, fps: 0.0, p50_us: 0, p99_us: 0, max_us: 0 }
+        return Summary {
+            frames: 0, elapsed_us: 0, fps: 0.0, low_1pct_fps: 0.0
+            within_budget_pct: 0.0, budget_us: budget
+            p50_us: 0, p99_us: 0, max_us: 0
+        }
     }
     samples.sort()
+    // Throughput over the longest ceil(n/100) intervals.
+    let tail = (n - 1) / 100 + 1
+    let slow_us: u64 = 0
+    for i in (n - tail)..n {
+        slow_us += samples[i].to_u64()
+    }
     // Nearest-rank percentiles. ceil(0.99*n)-1 == n-1-floor(n/100).
     Summary {
         frames: n
+        elapsed_us: elapsed
         fps: n.to_f64() * 1000000.0 / elapsed.to_f64()
+        low_1pct_fps: tail.to_f64() * 1000000.0 / slow_us.to_f64()
+        within_budget_pct: within.to_f64() * 100.0 / n.to_f64()
+        budget_us: budget
         p50_us: samples[(n - 1) / 2]
         p99_us: samples[n - 1 - n / 100]
         max_us: samples[n - 1]

@@ -1,7 +1,9 @@
 // Synthetic SDL events and GameActivity receivers. No display or devices needed.
 #include "input.h"
+#include "display.h"
 #include "jni_vm.h"
 #include <SDL3/SDL.h>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
@@ -15,6 +17,7 @@ namespace {
 _jobject activity, key, motion;
 int objects;
 constexpr jlong handle = 0x123456789L;
+StainWindowSize window{1280, 720, 2.f, 2.f};
 
 jvalue get(jobject obj, const char* name, const char* signature = "()I", int a = 0, int b = 0) {
     jvalue value{}, args[] = {{.i = a}, {.i = b}};
@@ -70,6 +73,8 @@ jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint
         ids |= 1u << id;
         CHECK(axis(0, i) == get(e, "getRawX", "(I)F", i).f);
         CHECK(axis(1, i) == get(e, "getRawY", "(I)F", i).f);
+        CHECK(axis(0, i) == get(e, "getX", "(I)F", i).f);
+        CHECK(axis(1, i) == get(e, "getY", "(I)F", i).f);
     }
     sample = {source, action, button, buttons, count, get(e, "getPointerId", "(I)I").i,
         get(e, "getToolType", "(I)I").i, time, down,
@@ -157,24 +162,141 @@ void fingers() {
     CHECK(sample.source == 0x1002 && sample.tool == 1 && sample.action == 0);
     CHECK(sample.x == 640 && sample.y == 180 && sample.pressure == .75f);
     e.tfinger.fingerID = 9;
+    e.tfinger.x = .75f;
+    e.tfinger.y = .5f;
+    // The MotionEvent path stays in pixels, even with a non-unit density.
+    window = {637, 496, 1, 1, 1.f / .75f};
     send(e, SDL_EVENT_FINGER_DOWN);
     CHECK(sample.count == 2 && sample.action == 0x105);
+    CHECK(sample.x == 318.5f && sample.y == 124); // stationary finger
+    window = {1100, 716, 1, 1};
+    send(e, SDL_EVENT_FINGER_MOTION);
+    CHECK(sample.x == 550 && sample.y == 179);
     e.tfinger.fingerID = 5;
     send(e, SDL_EVENT_FINGER_UP);
     CHECK(sample.action == 6 && sample.count == 2);
     e.tfinger.fingerID = 9;
     send(e, SDL_EVENT_FINGER_MOTION);
-    CHECK(sample.first_id == 1 && sample.action == 2 && sample.down == sample.time - 30);
+    CHECK(sample.first_id == 1 && sample.action == 2 && sample.down == sample.time - 40);
+    CHECK(sample.x == 825 && sample.y == 358);
     for (int i = 0; i < 10; ++i) {
         e.tfinger.fingerID = i + 10;
         send(e, SDL_EVENT_FINGER_DOWN);
     }
-    CHECK(motions == 11 && sample.count == 8);
+    CHECK(motions == 12 && sample.count == 8);
+    window = {1280, 720, 2, 2};
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST);
-    CHECK(sample.action == 3);
+    CHECK(sample.action == 3 && sample.x == 960 && sample.y == 360);
     e.tfinger.touchID = SDL_MOUSE_TOUCHID;
     send(e, SDL_EVENT_FINGER_DOWN);
-    CHECK(motions == 12);
+    CHECK(motions == 13);
+}
+
+void pointer_resize() {
+    // Rounded drawable sizes on a fractional scale display. SDL can deliver
+    // a drag before the raw resize event, with the new transform available.
+    const StainWindowSize tiled{637, 496, 637.f / 510, 496.f / 397};
+    const StainWindowSize floating{1100, 716, 1100.f / 880, 716.f / 573};
+    const StainDirectInput api{
+        nullptr, nullptr,
+        [](JNIEnv*, jclass, float x, float y, float dx, float dy) {
+            sample.x = x;
+            sample.y = y;
+            sample.dx = dx;
+            sample.dy = dy;
+        },
+        [](JNIEnv*, jclass, float x, float y, jboolean down, jint button) {
+            CHECK(button == 0);
+            sample.x = x;
+            sample.y = y;
+            sample.buttons = down;
+        },
+        [](JNIEnv*, jclass, float x, float y, float distance) {
+            sample.x = x;
+            sample.y = y;
+            sample.sy = distance;
+        },
+        nullptr
+    };
+    auto near = [](float value, float expected) { return std::abs(value - expected) < .0002f; };
+    for (bool direct : {false, true}) {
+        const auto* path = direct ? &api : nullptr;
+        window = tiled;
+        SDL_Event e{};
+        e.button.windowID = 1;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = 255;
+        e.button.y = 198.5f;
+        send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, path);
+        CHECK(sample.buttons == 1 && near(sample.x, 318.5f) && near(sample.y, 248));
+
+        // With native density, each axis maps directly to render pixels.
+        window = {478, 372, 478.f / 637, 372.f / 496};
+        e = {};
+        e.motion.windowID = 1;
+        e.motion.x = 636.5f;
+        e.motion.y = 495.5f;
+        send(e, SDL_EVENT_MOUSE_MOTION, path);
+        CHECK(near(sample.x, 478 - 239.f / 637) && sample.y == 371.625f);
+        CHECK(sample.dx == 0 && sample.dy == 0);
+
+        window = floating;
+        e.motion.x = -4;
+        e.motion.y = 574;
+        e.motion.xrel = 2.5f;
+        e.motion.yrel = -14.25f;
+        send(e, SDL_EVENT_MOUSE_MOTION, path);
+        CHECK(sample.x == -5 && near(sample.y, 716 + 716.f / 573));
+        CHECK(sample.dx == 3.125f && near(sample.dy, -14.25f * 716 / 573));
+        e = {};
+        e.wheel.windowID = 1;
+        e.wheel.mouse_x = 440;
+        e.wheel.mouse_y = 286.5f;
+        e.wheel.y = .25f;
+        send(e, SDL_EVENT_MOUSE_WHEEL, path);
+        CHECK(sample.x == 550 && near(sample.y, 358) && sample.sy == .25f);
+
+        window = tiled;
+        send(e, SDL_EVENT_WINDOW_HIDDEN, path);
+        CHECK(direct ? !sample.buttons : sample.action == 3);
+        CHECK(near(sample.x, 440.f * 637 / 510) && near(sample.y, 286.5f * 496 / 397));
+
+        // At 75% render scale the engine expects dp while GameActivity's
+        // MotionEvent uses render pixels. A held gesture stays on its path.
+        window = {478, 372, 478.f / 637, 372.f / 496, 1.f / .75f};
+        const float units = direct ? .75f : 1.f;
+        const float x = 318.f * 478 / 637 / units;
+        const float y = 381.f * 372 / 496 / units;
+        e = {};
+        e.button.windowID = 1;
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = 318;
+        e.button.y = 381;
+        send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, path);
+        CHECK(sample.buttons && near(sample.x, x) && near(sample.y, y));
+        e = {};
+        e.motion.windowID = 1;
+        e.motion.x = 318;
+        e.motion.y = 381;
+        e.motion.xrel = -1.25f;
+        e.motion.yrel = 3.75f;
+        send(e, SDL_EVENT_MOUSE_MOTION, &api);
+        CHECK(near(sample.x, x) && near(sample.y, y));
+        CHECK(near(sample.dx, -1.25f * 478 / 637 / units));
+        CHECK(near(sample.dy, 3.75f * 372 / 496 / units));
+        e = {};
+        e.wheel.windowID = 1;
+        e.wheel.mouse_x = 318;
+        e.wheel.mouse_y = 381;
+        e.wheel.y = .125f;
+        send(e, SDL_EVENT_MOUSE_WHEEL, &api);
+        CHECK(near(sample.x, x) && near(sample.y, y) && sample.sy == .125f);
+        window = {825, 537, .75f, .75f, 1.f / .75f};
+        send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+        CHECK(near(sample.x, 238.5f / units) && near(sample.y, 285.75f / units));
+        CHECK(direct ? !sample.buttons : sample.action == 3);
+    }
+    window = {1280, 720, 2, 2};
 }
 
 void direct_events() {
@@ -293,16 +415,7 @@ void* stain_native(const char* cls, const char* name, const char* sig) {
     return reinterpret_cast<void*>(on_key<1>);
 }
 
-SDL_Window* SDL_GetWindowFromID(SDL_WindowID id) {
-    CHECK(id == 1);
-    return reinterpret_cast<SDL_Window*>(&activity);
-}
-float SDL_GetWindowPixelDensity(SDL_Window*) { return 2.f; }
-bool SDL_GetWindowSizeInPixels(SDL_Window*, int* w, int* h) {
-    *w = 1280;
-    *h = 720;
-    return true;
-}
+StainWindowSize stain_window_size() { return window; }
 SDL_Keycode SDL_GetKeyFromScancode(SDL_Scancode sc, SDL_Keymod mod, bool) {
     return sc == SDL_SCANCODE_W ? ((mod & SDL_KMOD_SHIFT) ? 'W' : 'w') : SDLK_ESCAPE;
 }
@@ -311,6 +424,7 @@ int main() {
     keyboard();
     mouse();
     fingers();
+    pointer_resize();
     direct_events();
     CHECK(objects == 2);
 }

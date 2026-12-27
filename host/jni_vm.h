@@ -10,6 +10,11 @@ JNIEnv* stain_env();  // Attaches the calling thread.
 jobject stain_object(const char* slash_class);
 const char* stain_class(jobject object);
 
+// Primitive-field snapshots returned directly to JNI callers. The VM
+// retires these once the last local and global references are released.
+// Do not use for objects stored in other Java fields or arrays.
+jobject stain_local_object(const char* slash_class);
+
 // Name-only lookup fails for overloaded native methods.
 void* stain_native(const char* slash_class, const char* name);
 void* stain_native(const char* slash_class, const char* name, const char* signature);

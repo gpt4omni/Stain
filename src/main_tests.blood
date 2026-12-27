@@ -16,12 +16,37 @@ test "package directory and command validation" {
     assert valid(["import", "base.apk", "split.apk"])
 }
 
+test "render scale accepts only whole percentages on launch commands" {
+    for command in ["play", "meter", "smoke"] {
+        for percent in 50..=100 {
+            assert valid([command.clone(), "--scale", "$percent"])
+        }
+        assert !valid([command.clone(), "--scale"])
+        assert !valid([command.clone(), "--scale", "75", "--scale", "50"])
+        assert !valid([command.clone(), "--other", "75"])
+    }
+    for value in ["", "0", "49", "101", "-75", "+75", "075", "75.0", "75%", "75 ", " 75", "75\n", "18446744073709551691"] {
+        assert !valid(["play", "--scale", value.clone()])
+    }
+    assert !valid(["assets", "--scale", "75"])
+    assert !valid(["report", "--scale", "75"])
+    assert !valid(["sync", "--scale", "75"])
+    assert !valid(["doctor", "--scale", "75"])
+}
+
 test "report accepts only the gameplay selector" {
     assert valid(["report"])
     assert valid(["report", "game"])
     assert !valid(["report", "menu"])
     assert !valid(["report", "../game.json"])
     assert !valid(["report", "game", "extra"])
+}
+
+test "only positive numeric build codes identify a report" {
+    assert report_code("{\"phase\":\"menu\",\"build_code\":24086}") == 24086
+    for report in ["{}", "invalid", "{\"build_code\":null}", "{\"build_code\":\"123\"}", "{\"build_code\":-1}", "{\"build_code\":2.5}"] {
+        assert report_code(report) == 0
+    }
 }
 
 test "only a confirmed game load qualifies for a gameplay report" {
@@ -31,6 +56,14 @@ test "only a confirmed game load qualifies for a gameplay report" {
     assert !loaded_game("{\"phase\":\"joining\",\"game_loaded\":true}")
     assert !loaded_game("{\"phase\":\"game\",\"game_loaded\":\"true\"}")
     assert !loaded_game("{\"phase\":\"game\",\"game_loaded\":true")
+}
+
+test "meter notices describe callbacks separately from measured phases" {
+    assert meter_notice("{\"phase\":\"menu\",\"game_loaded\":false,\"join_status\":\"failed\"}", true).contains("join_status=failed")
+    assert meter_notice("{\"phase\":\"joining\",\"game_loaded\":false,\"join_status\":\"left\"}", true).contains("join_status=left")
+    assert meter_notice("{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"left\"}", true).is_empty()
+    assert meter_notice("{\"phase\":\"joining\",\"game_loaded\":false,\"join_status\":\"joining\"}", true).is_empty()
+    assert meter_notice("{\"phase\":\"joining\",\"game_loaded\":false}", true).is_empty()
 }
 
 test "runtime arguments handle spaces without a shell" {
@@ -46,4 +79,27 @@ test "runtime arguments handle spaces without a shell" {
     assert bench[1] == "--assets"
     assert bench[2] == "/pkg/base.apk"
     assert bench[3] == "zip"
+}
+
+test "loaded games can still be waiting for fresh timings" {
+    assert meter_notice("{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"loaded\",\"sample_current\":false}", true).contains("sample_current=false")
+    assert meter_notice("{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"loaded\",\"sample_current\":true}", true).is_empty()
+    assert meter_notice("{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"loaded\"}", true).is_empty()
+}
+
+test "an exit after loading is distinct from a failed join" {
+    let exited = "{\"phase\":\"joining\",\"game_loaded\":false,\"join_status\":\"failed\",\"join_outcome\":\"loaded\"}"
+    assert meter_notice(exited, true).contains("game loaded")
+    assert meter_notice(exited.replace("failed", "left"), true).is_empty()
+    assert meter_notice(exited.replace(":\"loaded\"", ":\"failed\""), true).contains("join_status=failed")
+    let left = "{\"phase\":\"menu\",\"game_loaded\":false,\"join_status\":\"left\",\"join_outcome\":\"left\"}"
+    assert meter_notice(left, true).contains("before confirming")
+}
+
+test "warn when an archive precedes the latest meter window" {
+    let pending = "{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"joining\",\"sample_current\":false}"
+    assert meter_notice(pending, true).contains("join in progress")
+    assert meter_notice(pending, false).is_empty()
+    assert meter_notice("", true).contains("No current meter")
+    assert meter_notice("", false).is_empty()
 }

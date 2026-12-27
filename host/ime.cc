@@ -74,6 +74,11 @@ void stain_ime_blur() {
 }
 
 bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit edit) {
+    if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+        dirty.store(true);
+        return false;
+    }
     if (!edit || (event.type != SDL_EVENT_TEXT_INPUT && event.type != SDL_EVENT_KEY_DOWN &&
                   event.type != SDL_EVENT_KEY_UP))
         return false;
@@ -168,13 +173,55 @@ struct PreserveContext {
     }
 };
 
-// No text is sent to the tooltip. Only the number of dots and the cursor
-// offset leave the editor.
-void draw_indicator(SDL_Window* tip, int count, int caret, bool selected) {
+// Only the visible geometry leaves the editor. Once the caret scrolls
+// past the last dot, the masked strip looks the same at every offset.
+struct Indicator {
+    int dots = 0;
+    int caret = 0;
+    bool selected = false;
+    bool operator==(const Indicator&) const = default;
+};
+
+// SDL can replace the window surface. Keep the renderer and its glyph
+// cache on a private software canvas until the popup closes.
+struct Canvas {
+    SDL_Surface* surface{};
+    SDL_Renderer* renderer{};
+    SDL_PropertiesID destination{};
+    Indicator displayed{};
+
+    void reset() {
+        if (renderer) SDL_DestroyRenderer(renderer);
+        if (surface) SDL_DestroySurface(surface);
+        *this = {};
+    }
+} canvas;
+
+void draw_indicator(SDL_Window* tip, Indicator state) {
     SDL_Surface* surface = SDL_GetWindowSurface(tip);
-    if (!surface) return;
-    SDL_Renderer* r = SDL_CreateSoftwareRenderer(surface);
-    if (!r) return;
+    if (!surface) {
+        canvas.reset();
+        return;
+    }
+    // A replacement window surface must be painted even if its size and
+    // the masked indicator are unchanged. Never retain its borrowed pointer.
+    auto destination = SDL_GetSurfaceProperties(surface);
+    if (canvas.surface && (canvas.surface->w != surface->w || canvas.surface->h != surface->h ||
+                           canvas.surface->format != surface->format))
+        canvas.reset();
+    if (destination && destination == canvas.destination && state == canvas.displayed) return;
+    canvas.destination = 0;
+    if (!canvas.surface) {
+        canvas.surface = SDL_CreateSurface(surface->w, surface->h, surface->format);
+        if (!canvas.surface) return;
+        SDL_SetSurfaceBlendMode(canvas.surface, SDL_BLENDMODE_NONE);
+        canvas.renderer = SDL_CreateSoftwareRenderer(canvas.surface);
+        if (!canvas.renderer) {
+            canvas.reset();
+            return;
+        }
+    }
+    SDL_Renderer* r = canvas.renderer;
     auto rectangle = [r](float x, float y, float w, float h) {
         SDL_FRect area{x, y, w, h};
         SDL_RenderFillRect(r, &area);
@@ -185,64 +232,67 @@ void draw_indicator(SDL_Window* tip, int count, int caret, bool selected) {
     SDL_RenderDebugText(r, 12, 12, "STAIN");
     SDL_SetRenderDrawColor(r, 69, 78, 87, 255);
     rectangle(64, 7, 1, 18);
-    constexpr int visible = 16;
-    int first = std::max(0, caret - visible);
-    int dots = std::min(visible, count - first);
-    if (selected) rectangle(74, 6, 9 * dots + 2, 20);
+    if (state.selected) rectangle(74, 6, 9 * state.dots + 2, 20);
     SDL_SetRenderDrawColor(r, 222, 230, 243, 255);
-    for (int i = 0; i < dots; i++) {
+    for (int i = 0; i < state.dots; i++) {
         int x = 78 + 9 * i;
         rectangle(x, 15, 5, 3);
         rectangle(x + 1, 14, 3, 5);
     }
     SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
-    rectangle(75 + 9 * (caret - first), 9, 2, 15);
-    SDL_RenderPresent(r);
-    SDL_DestroyRenderer(r);
-    SDL_UpdateWindowSurface(tip);
+    rectangle(75 + 9 * state.caret, 9, 2, 15);
+    if (SDL_RenderPresent(r) && SDL_BlitSurface(canvas.surface, nullptr, surface, nullptr) &&
+        SDL_UpdateWindowSurface(tip)) {
+        canvas.destination = destination;
+        canvas.displayed = state;
+    }
 }
 } // namespace
 
 void stain_ime_present(bool focused) {
     static SDL_Window* tip = nullptr;
+    static int anchor_height = 0;
     static bool last_focus = false;
-    if (!dirty.exchange(false) && last_focus == focused) return;
+    if (last_focus == focused && !dirty.load()) return;
+    dirty.store(false);
     last_focus = focused;
-    int count = 0, caret = 0;
-    bool selected = false;
+    Indicator state;
     if (focused) {
         std::lock_guard lock(guard);
         focused = editor.active;
-        selected = editor.all;
-        for (int i = 0; i < editor.end; i = editor.step(i, 1)) {
-            if (i < editor.cursor) ++caret;
-            ++count;
+        state.selected = editor.all;
+        constexpr int visible = 16;
+        for (int i = 0; i < editor.end && state.dots < visible; i = editor.step(i, 1)) {
+            if (i < editor.cursor) ++state.caret;
+            ++state.dots;
         }
     }
-    if (!focused) {
-        if (tip) {
-            PreserveContext previous;
-            SDL_DestroyWindow(tip);
-            tip = nullptr;
-        }
-        return;
-    }
+    if (!tip && (!focused || !state.dots)) return;
 
     // X11 can drop keyboard focus even for an unfocusable tooltip.
     const char* driver = SDL_GetCurrentVideoDriver();
     if (!driver || strcmp(driver, "wayland") != 0) return;
     PreserveContext previous;
-    if (!tip && count) {
-        auto parent = SDL_GetKeyboardFocus();
-        if (!parent) return;
-        int w, h;
-        if (!SDL_GetWindowSize(parent, &w, &h) || w < 256 || h < 64) return;
+    // Tooltip offsets use parent window units, even on scaled render targets.
+    auto parent = tip ? SDL_GetWindowParent(tip) : SDL_GetKeyboardFocus();
+    int w, h;
+    bool fits = focused && parent && SDL_GetWindowSize(parent, &w, &h) && w >= 256 && h >= 64;
+    if (tip && (!fits || (h != anchor_height && !SDL_SetWindowPosition(tip, 12, h - 44)))) {
+        canvas.reset();
+        SDL_DestroyWindow(tip);
+        tip = nullptr;
+    }
+    if (!fits) return;
+    if (!tip && state.dots) {
         if (!retained_gl) retained_gl = SDL_GL_LoadLibrary(nullptr);
         if (!retained_gl) return;
         tip = SDL_CreatePopupWindow(parent, 12, h - 44, 232, 32,
                                     SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE);
     }
-    if (tip) draw_indicator(tip, count, caret, selected);
+    if (tip) {
+        anchor_height = h;
+        draw_indicator(tip, state);
+    }
 }
 
 void stain_ime_shutdown() {

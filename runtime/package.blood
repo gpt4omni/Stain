@@ -1,0 +1,16 @@
+Package {
+    name: "runtime"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "meter" }
+        Dep { name: "surface" }
+        Dep { name: "depot" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "stain_runtime_run", "stain_loop_*"
+            "stain_directory", "stain_directory_end", "stain_entry"
+            "stain_meter_summary", "stain_surface_layout", "stain_surface_metrics"
+        ]
+    }
+}

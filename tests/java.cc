@@ -12,8 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <latch>
+#include <limits>
 #include <string>
+#include <thread>
 
+static int test_percent = 100;
+int stain_render_percent() { return test_percent; }
 static unsigned notifications;
 static stain::Link fixture;
 stain::Link stain::default_link() { return fixture; }
@@ -44,7 +49,8 @@ std::string text(jobject obj) {
     return copy;
 }
 
-void check_context(jobject activity, const std::string& files) {
+void check_context(jobject activity, const std::string& data) {
+    auto files = data + "/files";
     auto assets = call(activity, "getAssets", "()Landroid/content/res/AssetManager;");
     assert(assets == stain_java_assets());
     auto file = call(activity, "getFilesDir", "()Ljava/io/File;");
@@ -59,6 +65,30 @@ void check_context(jobject activity, const std::string& files) {
     auto own = env->CallObjectMethod(manager, info, env->NewStringUTF("com.roblox.client"), 0);
     assert(own && number(own, "versionCode") == 42);
     assert(!env->CallObjectMethod(manager, info, env->NewStringUTF("test.another"), 0));
+    auto property = [](jobject obj, const char* name) {
+        auto id = env->GetFieldID(env->GetObjectClass(obj), name, "Ljava/lang/String;");
+        return text(env->GetObjectField(obj, id));
+    };
+    auto app_info = call(app, "getApplicationInfo", "()Landroid/content/pm/ApplicationInfo;");
+    auto field = env->GetFieldID(env->GetObjectClass(own), "applicationInfo", "Landroid/content/pm/ApplicationInfo;");
+    assert(app_info && env->GetObjectField(own, field) == app_info);
+    assert(property(own, "versionName") == "2.3.4");
+    assert(property(app_info, "sourceDir") == data + "/base.apk");
+    assert(property(app_info, "publicSourceDir") == text(call(app, "getPackageResourcePath", "()Ljava/lang/String;")));
+    assert(property(app_info, "nativeLibraryDir") == data && property(app_info, "dataDir") == data);
+
+    auto resources = call(activity, "getResources", "()Landroid/content/res/Resources;");
+    assert(resources && call(resources, "getAssets", "()Landroid/content/res/AssetManager;") == assets);
+    auto by_name = method(manager, "getResourcesForApplication", "(Ljava/lang/String;)Landroid/content/res/Resources;");
+    auto by_info = method(manager, "getResourcesForApplication",
+                          "(Landroid/content/pm/ApplicationInfo;)Landroid/content/res/Resources;");
+    auto name = call(app, "getPackageName", "()Ljava/lang/String;");
+    assert(env->CallObjectMethod(manager, by_name, name) == resources);
+    assert(env->CallObjectMethod(manager, by_info, app_info) == resources);
+    assert(!env->CallObjectMethod(manager, by_name, env->NewStringUTF("test.another")));
+    auto exception = env->ExceptionOccurred();
+    env->ExceptionClear();
+    assert(exception && !std::strcmp(stain_class(exception), "android/content/pm/PackageManager$NameNotFoundException"));
 }
 
 void check_network(jobject activity) {
@@ -146,6 +176,34 @@ void check_network(jobject activity) {
     assert(!network() && !info());
 }
 
+void check_locales(jobject config) {
+    auto list = call(config, "getLocales", "()Landroid/os/LocaleList;");
+    assert(list && env->CallIntMethod(list, method(list, "size", "()I")) == 1);
+    auto lists = env->FindClass("android/os/LocaleList");
+    for (auto name : {"getDefault", "getAdjustedDefault"})
+        assert(env->CallStaticObjectMethod(lists, env->GetStaticMethodID(lists, name, "()Landroid/os/LocaleList;")) == list);
+    assert(!env->CallBooleanMethod(list, method(list, "isEmpty", "()Z")));
+    auto get = method(list, "get", "(I)Ljava/util/Locale;");
+    assert(!env->CallObjectMethod(list, get, -1) && !env->CallObjectMethod(list, get, 1));
+    auto locale = env->CallObjectMethod(list, get, 0);
+    auto legacy = env->GetFieldID(env->GetObjectClass(config), "locale", "Ljava/util/Locale;");
+    assert(locale && env->GetObjectField(config, legacy) == locale);
+    auto cls = env->FindClass("java/util/Locale");
+    auto default_locale = env->GetStaticMethodID(cls, "getDefault", "()Ljava/util/Locale;");
+    assert(env->CallStaticObjectMethod(cls, default_locale) == locale);
+    assert(text(call(locale, "getLanguage", "()Ljava/lang/String;")) == "en");
+    assert(text(call(locale, "getCountry", "()Ljava/lang/String;")) == "US");
+    // GameActivity can read all four locale components during initialization.
+    // An unspecified script or variant still supplies a valid UTF-8 buffer.
+    for (auto name : {"getScript", "getVariant"}) {
+        auto component = call(locale, name, "()Ljava/lang/String;");
+        assert(component && text(component).empty());
+    }
+    assert(text(call(locale, "toString", "()Ljava/lang/String;")) == "en_US");
+    assert(text(call(locale, "toLanguageTag", "()Ljava/lang/String;")) == "en-US");
+    assert(text(call(list, "toLanguageTags", "()Ljava/lang/String;")) == "en-US");
+}
+
 void check_display(jobject activity) {
     auto display = call(activity, "getDisplay", "()Landroid/view/Display;");
     auto get_rate = method(display, "getRefreshRate", "()F");
@@ -157,13 +215,27 @@ void check_display(jobject activity) {
     auto metrics = call(resources, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;");
     auto config = call(resources, "getConfiguration", "()Landroid/content/res/Configuration;");
     auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
+    assert(call(manager, "getDefaultDisplay", "()Landroid/view/Display;") == display);
+    assert(config == stain_java_configuration());
     auto window = call(activity, "getWindow", "()Landroid/view/Window;");
     auto view = call(window, "getDecorView", "()Landroid/view/View;");
+    auto focused = [](jobject target) {
+        return env->CallBooleanMethod(target, method(target, "hasWindowFocus", "()Z"));
+    };
+    assert(!focused(activity) && !focused(view));
+    stain_java_focus(activity);
+    assert(focused(activity) && focused(view));
+    assert(!focused(stain_object("com/roblox/client/startup/MainGameActivity")));
+    assert(!focused(stain_object("android/view/View")));
+    stain_java_focus(nullptr);
+    assert(!focused(activity) && !focused(view));
     auto surface_view = stain_object("android/view/SurfaceView");
     auto holder = call(surface_view, "getHolder", "()Landroid/view/SurfaceHolder;");
     auto surface = call(holder, "getSurface", "()Landroid/view/Surface;");
     auto point = stain_object("android/graphics/Point");
     auto real = stain_object("android/util/DisplayMetrics");
+    auto size = stain_object("android/graphics/Rect");
+    auto visible = stain_object("android/graphics/Rect");
     auto init = stain_object("com/roblox/engine/jni/autovalue/InitParams");
     auto platform = call(init, "platformParams", "()Lcom/roblox/engine/jni/model/PlatformParams;");
     auto device = call(init, "deviceParams", "()Lcom/roblox/engine/jni/model/DeviceParams;");
@@ -172,6 +244,8 @@ void check_display(jobject activity) {
     };
     auto check = [&](int w, int h, int size_class) {
         assert(surface == stain_java_surface());
+        assert(call(resources, "getConfiguration", "()Landroid/content/res/Configuration;") == config);
+        check_locales(config);
         assert(call(activity, "getDisplayMetrics", "()Landroid/util/DisplayMetrics;") == metrics);
         env->CallVoidMethod(display, method(display, "getRealSize", "(Landroid/graphics/Point;)V"), point);
         env->CallVoidMethod(display, method(display, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V"), real);
@@ -184,29 +258,145 @@ void check_display(jobject activity) {
         assert(number(config, "screenWidthDp") == w && number(config, "screenHeightDp") == h);
         assert(number(config, "smallestScreenWidthDp") == std::min(w, h));
         assert((number(config, "screenLayout") & 15) == size_class);
+        assert((number(config, "screenLayout") & 0xc0) == 0x40);
+        assert(env->CallIntMethod(config, method(config, "getLayoutDirection", "()I")) == 0);
+        assert(number(config, "colorMode") == 0);
+        assert(number(config, "mcc") == 0 && number(config, "mnc") == 0);
+        assert(number(config, "fontWeightAdjustment") == std::numeric_limits<jint>::max());
         for (auto obj : {display, view, surface_view, surface})
             assert(dimension(obj, "getWidth") == w && dimension(obj, "getHeight") == h);
         auto current = call(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+        assert(env->CallFloatMethod(current, method(current, "getDensity", "()F")) == 1.f);
         auto bounds = call(current, "getBounds", "()Landroid/graphics/Rect;");
         auto frame = call(holder, "getSurfaceFrame", "()Landroid/graphics/Rect;");
-        for (auto rect : {frame, bounds}) {
+        env->CallVoidMethod(display, method(display, "getRectSize", "(Landroid/graphics/Rect;)V"), size);
+        env->CallVoidMethod(view, method(view, "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V"), visible);
+        for (auto rect : {frame, bounds, size, visible}) {
             assert(number(rect, "left") == 0 && number(rect, "top") == 0);
             assert(dimension(rect, "width") == w && dimension(rect, "height") == h);
         }
+        env->DeleteLocalRef(bounds);
+        env->DeleteLocalRef(current);
         assert(number(platform, "viewportWidthMm") == int(w * 25.4 / 160));
         assert(number(platform, "viewportHeightMm") == int(h * 25.4 / 160));
         assert(number(device, "displayPhysicalWidthPixels") == w);
         assert(number(device, "displayPhysicalHeightPixels") == h);
     };
     check(1200, 800, 4);
+    auto previous = call(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+    auto previous_bounds = call(previous, "getBounds", "()Landroid/graphics/Rect;");
+    // Seed non-default values so a missing field's zero fallback cannot pass.
+    for (auto name : {"colorMode", "mcc", "mnc", "fontWeightAdjustment"})
+        env->SetIntField(config, env->GetFieldID(env->GetObjectClass(config), name, "I"), 1);
     stain_java_resize(500, 900);
     check(500, 900, 3);
+    // WindowMetrics captures a snapshot. Old and current sizes must remain comparable.
+    auto retained = call(previous, "getBounds", "()Landroid/graphics/Rect;");
+    for (auto rect : {previous_bounds, retained})
+        assert(dimension(rect, "width") == 1200 && dimension(rect, "height") == 800);
+    env->DeleteLocalRef(retained);
     stain_java_resize(0, 0); // Minimized. Keep the last usable framebuffer.
     check(500, 900, 3);
     stain_java_resize(600, 400);
     check(600, 400, 2);
+    stain_java_resize(600, 800); // Only height changed.
+    check(600, 800, 3);
+    stain_java_resize(1200, 800); // Only width changed, back to the original tile.
+    check(1200, 800, 4);
+    // A caller's adjustment to its own bounds must not crop the live frame or the next query.
+    auto left = env->GetFieldID(env->GetObjectClass(previous_bounds), "left", "I");
+    env->SetIntField(previous_bounds, left, 42);
+    check(1200, 800, 4);
+    assert(number(previous_bounds, "left") == 42);
+    env->DeleteLocalRef(previous_bounds);
+    env->DeleteLocalRef(previous);
+    // These render targets fill the same window. Keep layout in dp while
+    // pixel APIs describe the real buffer.
+    auto scalar = [](jobject obj, const char* name) {
+        auto id = env->GetFieldID(env->GetObjectClass(obj), name, "F");
+        return env->GetFloatField(obj, id);
+    };
+    for (int percent : {50, 75, 89, 100}) {
+        test_percent = percent;
+        const int w = 11 * percent, h = (716 * percent + 50) / 100;
+        const float density = percent / 100.f;
+        stain_java_resize(w, h);
+        env->CallVoidMethod(display, method(display, "getRealMetrics", "(Landroid/util/DisplayMetrics;)V"), real);
+        for (auto output : {metrics, real}) {
+            assert(number(output, "widthPixels") == w && number(output, "heightPixels") == h);
+            assert(number(output, "densityDpi") == (160 * percent + 50) / 100);
+            assert(scalar(output, "density") == density && scalar(output, "scaledDensity") == density);
+            assert(scalar(output, "xdpi") == 160 * density && scalar(output, "ydpi") == 160 * density);
+        }
+        assert(number(config, "screenWidthDp") == 1100 && number(config, "screenHeightDp") == 716);
+        assert(number(config, "smallestScreenWidthDp") == 716);
+        assert((number(config, "screenLayout") & 0xcf) == (0x40 | 3));
+        assert(number(config, "densityDpi") == number(metrics, "densityDpi"));
+        auto current = call(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+        assert(env->CallFloatMethod(current, method(current, "getDensity", "()F")) == density);
+        auto bounds = call(current, "getBounds", "()Landroid/graphics/Rect;");
+        assert(dimension(bounds, "width") == w && dimension(bounds, "height") == h);
+        env->DeleteLocalRef(bounds);
+        env->DeleteLocalRef(current);
+        assert(scalar(platform, "dpiScale") == density);
+        assert(number(platform, "viewportWidthMm") == 174 && number(platform, "viewportHeightMm") == 113);
+    }
     stain_java_resize(1920, 1080);
     check(1920, 1080, 4);
+}
+
+void check_snapshot_lifetime(jobject activity) {
+    auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
+    auto query = method(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+    auto current = env->CallObjectMethod(manager, query);
+    auto get_bounds = method(current, "getBounds", "()Landroid/graphics/Rect;");
+    auto held = env->NewGlobalRef(current);
+    env->DeleteLocalRef(current);
+    assert(env->GetObjectRefType(held) == JNIGlobalRefType);
+    assert(env->PushLocalFrame(2) == JNI_OK);
+    auto before = env->CallObjectMethod(held, get_bounds);
+    assert(env->PushLocalFrame(2) == JNI_OK);
+    auto nested = env->NewLocalRef(before);
+    auto child = env->CallObjectMethod(held, get_bounds);
+    assert(env->PopLocalFrame(child) == child);
+    assert(number(child, "right") == 1920 && nested == before);
+    std::latch ready(1), resized(1);
+    std::thread reader([&] {
+        auto e = stain_env();
+        auto bounds = e->CallObjectMethod(held, get_bounds);
+        auto id = e->GetFieldID(e->GetObjectClass(bounds), "right", "I");
+        assert(e->GetIntField(bounds, id) == 1920);
+        assert(e->PushLocalFrame(1) == JNI_OK);
+        auto second = e->NewLocalRef(bounds);
+        ready.count_down();
+        resized.wait();
+        assert(e->GetIntField(second, id) == 1920);
+        assert(stain_vm()->DetachCurrentThread() == JNI_OK);
+        assert(stain_env()->GetObjectRefType(second) == JNIInvalidRefType);
+        assert(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    ready.wait();
+    auto marker = env->GetFieldID(env->GetObjectClass(before), "marker", "I");
+    for (int i = 1; i <= 2048; ++i) {
+        stain_java_resize(i, i + 1);
+        auto metrics = env->CallObjectMethod(manager, query);
+        auto rect = env->CallObjectMethod(metrics, get_bounds);
+        env->DeleteLocalRef(metrics);
+        assert(env->GetObjectRefType(metrics) == JNIInvalidRefType);
+        assert(number(rect, "right") == i && number(rect, "bottom") == i + 1);
+        assert(env->GetIntField(rect, marker) == 0); // A recycled address must not inherit fields.
+        env->SetIntField(rect, marker, i);
+        env->DeleteLocalRef(rect);
+        assert(env->GetObjectRefType(rect) == JNIInvalidRefType);
+    }
+    resized.count_down();
+    reader.join();
+    env->DeleteGlobalRef(held);
+    assert(env->GetObjectRefType(held) == JNIInvalidRefType);
+    assert(number(before, "right") == 1920 && number(before, "bottom") == 1080);
+    env->PopLocalFrame(nullptr);
+    assert(env->GetObjectRefType(before) == JNIInvalidRefType);
+    assert(env->GetObjectRefType(child) == JNIInvalidRefType);
 }
 
 void check_java() {
@@ -256,6 +446,28 @@ void check_bytes() {
     env->DeleteGlobalRef(held);
     assert(env->GetObjectRefType(held) == JNIInvalidRefType);
     stain_release_string(empty);
+}
+
+void check_fixed_strings(jobject activity) {
+    auto check = [](auto query, const char* expected) {
+        auto held = env->NewGlobalRef(query());
+        assert(held && text(held) == expected);
+        assert(env->PushLocalFrame(1) == JNI_OK);
+        auto local = query();
+        assert(env->IsSameObject(held, local));
+        env->DeleteLocalRef(local);
+        env->PopLocalFrame(nullptr);
+        assert(text(held) == expected);
+        env->DeleteGlobalRef(held);
+        assert(text(query()) == expected);
+    };
+    check([&] { return call(activity, "getPackageName", "()Ljava/lang/String;"); }, "com.roblox.client");
+    auto locale = env->FindClass("com/roblox/engine/jni/locale/NativeLocaleJavaInterface");
+    auto get = env->GetStaticMethodID(locale, "getLocale", "()Ljava/lang/String;");
+    check([&] { return env->CallStaticObjectMethod(locale, get); }, "en_US");
+    auto build = env->FindClass("android/os/Build");
+    auto model = env->GetStaticFieldID(build, "MODEL", "Ljava/lang/String;");
+    check([&] { return env->GetStaticObjectField(build, model); }, "Linux x86_64");
 }
 
 void check_android_version() {
@@ -311,6 +523,23 @@ void check_keyboard(jobject helper) {
     assert(!type());
 }
 
+void check_join_clock() {
+    using Phase = StainFrameState::Phase;
+    using namespace std::chrono_literals;
+    stain::join::Timing clock;
+    auto t = stain::join::Timing::Clock::time_point{};
+    clock.update(Phase::Menu, Phase::Joining, t);
+    clock.update(Phase::Joining, Phase::Left, t + 90ms);
+    clock.update(Phase::Left, Phase::Failed, t + 2s);
+    assert(clock.duration_ms == 90 && clock.outcome == Phase::Left);
+    clock.update(Phase::Failed, Phase::Joining, t + 3s);
+    assert(!clock.duration_ms && clock.outcome == Phase::Startup);
+    clock.update(Phase::Joining, Phase::Joining, t + 4s);
+    clock.update(Phase::Joining, Phase::Game, t + 4050ms);
+    clock.update(Phase::Game, Phase::Left, t + 2h);
+    assert(clock.duration_ms == 50 && clock.outcome == Phase::Game);
+}
+
 void check_callbacks(jobject activity) {
     auto helper = call(activity, "getNativeHelper", "()Lcom/roblox/client/startup/NativeHelper;");
     check_keyboard(helper);
@@ -334,6 +563,12 @@ void check_callbacks(jobject activity) {
     auto leave = [&] { env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameDidLeave", "()V")); };
     loaded(); // Menu startup can send the same callback as a completed join.
     assert(stain_frame_state().phase == Phase::Menu);
+    auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
+    auto window = [&] { call(manager, "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;"); };
+    start();
+    window();
+    stop();
+    assert(!stain_frame_state().flags && !stain::join::snapshot().duration_ms);
     stain::join::enabled = true;
     auto cm = stain_object("android/net/ConnectivityManager");
     auto caps = stain_object("android/net/NetworkCapabilities");
@@ -353,8 +588,10 @@ void check_callbacks(jobject activity) {
     loaded();
     assert(stain_frame_state().phase == Phase::Failed && !stain_in_game());
     assert(stain_frame_state().flags == unsupported);
+    assert(stain::join::snapshot().duration_ms.has_value());
+    assert(stain::join::snapshot().outcome == Phase::Failed);
     start();
-    assert(!stain_frame_state().flags);
+    assert(!stain_frame_state().flags && !stain::join::snapshot().duration_ms);
     env->CallBooleanMethod(cm, method(cm, "isActiveNetworkMetered", "()Z"));
     stop();
     loaded();
@@ -368,13 +605,56 @@ void check_callbacks(jobject activity) {
     assert(stain_app_ready() && stain_in_game());
     assert(stain_frame_state().flags == stain::join::Network);
     auto previous = stain_frame_state();
+    auto duration = stain::join::snapshot().duration_ms;
+    assert(duration);
+    window();
+    assert(stain_frame_state() == previous);
     leave();
     assert(stain_frame_state().phase == Phase::Left);
+    assert(stain::join::snapshot().duration_ms == duration);
+    assert(stain::join::snapshot().outcome == Phase::Game);
     start();
     env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameLoadedCallback", "(J)V"), jlong(1));
     assert(stain_in_game() && previous.attempt != stain_frame_state().attempt);
     stop();
     assert(stain_app_ready() && !stain_in_game());
+
+    start();
+    // Neither an implemented method nor a lookalike on another class or
+    // with a different signature may count as an unsupported SDK call.
+    call(manager, "getCurrentWindowMetrics", "()Landroid/view/WindowMetrics;");
+    call(activity, "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;");
+    call(manager, "getMaximumWindowMetrics", "()Ljava/lang/Object;");
+    auto configuration = stain_java_configuration();
+    auto direction = method(configuration, "getLayoutDirection", "()I");
+    assert(env->CallIntMethod(configuration, direction) == 0);
+    // Only explicit RTL changes the result. Size and other layout bits are independent.
+    auto copy = stain_object("android/content/res/Configuration");
+    auto layout = env->GetFieldID(env->GetObjectClass(copy), "screenLayout", "I");
+    for (jint bits : {0, 0x40, 0x80, 0xc0}) {
+        env->SetIntField(copy, layout, bits | 0x23);
+        assert(env->CallIntMethod(copy, direction) == (bits == 0x80));
+    }
+    assert(!stain_frame_state().flags);
+    window();
+    window();
+    assert(stain_frame_state().flags == stain::join::Window);
+    auto resources = call(activity, "getResources", "()Landroid/content/res/Resources;");
+    auto identifier = method(resources, "getIdentifier", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I");
+    env->CallIntMethod(resources, identifier, jobject{}, jobject{}, jobject{});
+    assert(stain_frame_state().flags == (stain::join::Window | stain::join::Resources));
+    auto attempt = stain_frame_state().attempt;
+    start();
+    assert(!stain::join::note(stain::join::Resources, attempt));
+    assert(!stain_frame_state().flags && !stain::join::snapshot().duration_ms);
+    assert(stain::join::snapshot().outcome == Phase::Startup);
+    stop();
+    auto stopped = stain::join::snapshot();
+    assert(stopped.status.phase == Phase::Left && stopped.duration_ms);
+    env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "exitGameWithError", "(I)V"), 524);
+    auto failed = stain::join::snapshot();
+    assert(failed.status.phase == Phase::Failed && failed.outcome == Phase::Left);
+    assert(failed.duration_ms == stopped.duration_ms);
 }
 } // namespace
 
@@ -382,16 +662,21 @@ int main() {
     char directory[] = "/tmp/stain-java-XXXXXX";
     if (!mkdtemp(directory)) return 1;
     std::string files = std::string(directory) + "/files";
+    std::string apk = std::string(directory) + "/base.apk";
     setenv("STAIN_VERSION_CODE", "42", 1);
-    stain_java_config("base.apk", files.c_str(), directory, 1200, 800);
+    setenv("STAIN_VERSION_NAME", "2.3.4", 1);
+    stain_java_config(apk.c_str(), files.c_str(), directory, 1200, 800);
     env = stain_env();
     auto activity = stain_object("com/roblox/client/startup/MainGameActivity");
-    check_context(activity, files);
+    check_context(activity, directory);
     check_network(activity);
     check_display(activity);
+    check_snapshot_lifetime(activity);
     check_java();
     check_bytes();
+    check_fixed_strings(activity);
     check_android_version();
+    check_join_clock();
     check_callbacks(activity);
     assert(!env->ExceptionCheck());
     std::filesystem::remove(files);

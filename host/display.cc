@@ -1,6 +1,8 @@
 #include "display.h"
 #include "extent.h"
 #include "platform.h"
+#include "runtime.h"
+#include "viewport.h"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -16,6 +18,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -83,17 +86,24 @@ struct Display {
     bool focused = false;
     bool mouse_inside = false;
     bool cursor_hidden = false;
+    stain::Viewport viewport;
+    std::atomic<int> render_percent{100};
+    stain::Extent logical{};
+    StainWindowSize input{0, 0, 1.f, 1.f};
     // The render thread must not observe half of a resize.
     std::atomic<stain::Extent> pixels{};
+    std::atomic<stain::Extent> output{};
     std::atomic<uint64_t> swapchain{};
     std::atomic<stain::Extent> swap_pixels{};
     std::atomic<stain::Extent> notified_pixels{};
+    std::atomic<stain::Extent> retry_pixels{};
     Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
     const char* wsi = nullptr;
     const char* create_wsi = nullptr;
     EGLenum platform{};
+    stain::EglWindow egl_window;
     void* connection = nullptr;
     int connection_fd = -1;
     int posted = -1;
@@ -138,7 +148,11 @@ bool hyprland_session() {
 // SDL cursor visibility belongs to this video subsystem. Never capture the
 // mouse, and restore only the cursor that this window hid.
 void update_cursor() {
-    bool hide = screen.ready && screen.focused && screen.mouse_inside;
+    // A pointer-only Wayland seat never grants keyboard focus. Require
+    // actual pointer focus on our window before hiding its system cursor.
+    const bool pointer_only = screen.platform == EGL_PLATFORM_WAYLAND_KHR &&
+                              !SDL_HasKeyboard() && SDL_GetMouseFocus() == screen.window;
+    bool hide = screen.ready && screen.mouse_inside && (screen.focused || pointer_only);
     if (hide && !screen.cursor_hidden && SDL_CursorVisible()) {
         screen.cursor_hidden = SDL_HideCursor();
     } else if (!hide && screen.cursor_hidden && SDL_ShowCursor()) {
@@ -152,11 +166,15 @@ void cursor_event(Uint32 type) {
         case SDL_EVENT_WINDOW_FOCUS_LOST: screen.focused = false; break;
         case SDL_EVENT_WINDOW_MOUSE_ENTER: screen.mouse_inside = true; break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE: screen.mouse_inside = false; break;
+        case SDL_EVENT_KEYBOARD_ADDED:
+        case SDL_EVENT_KEYBOARD_REMOVED:
+            break; // Re-evaluate whether this is a pointer-only seat.
         case SDL_EVENT_WINDOW_HIDDEN:
         case SDL_EVENT_WINDOW_MINIMIZED:
             screen.focused = screen.mouse_inside = false;
             break;
         case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_MAXIMIZED:
         case SDL_EVENT_WINDOW_RESTORED:
             screen.focused = SDL_GetKeyboardFocus() == screen.window;
             screen.mouse_inside = SDL_GetMouseFocus() == screen.window;
@@ -166,34 +184,81 @@ void cursor_event(Uint32 type) {
     update_cursor();
 }
 
+// The SDL thread is the only writer. An odd revision marks a batch of
+// display changes in progress, so the meter never needs to wait for SDL.
+std::atomic<unsigned> revision{};
+void begin_change() {
+    if (!(revision.load() & 1)) ++revision;
+}
+void publish_change() {
+    if (revision.load() & 1) ++revision;
+}
+
 void update_refresh_rate() {
     auto display = SDL_GetDisplayForWindow(screen.window);
     auto mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
-    screen.refresh_rate = mode ? mode->refresh_rate : 0;
+    const float hz = mode ? mode->refresh_rate : 0;
+    if (hz != screen.refresh_rate.load()) {
+        begin_change();
+        screen.refresh_rate = hz;
+    }
 }
 
 // Configure events can arrive in batches, and a monitor change may update
 // pixel density without changing the logical window size. Read SDL's final
 // drawable size instead of replaying potentially stale event dimensions.
-void sync_pixels(SDL_WindowID id) {
+// The initial call (no window ID) creates the drawable without sending events.
+bool sync_pixels(SDL_WindowID id) {
     screen.next_size_check = SDL_GetTicks() + 100;
-    int w, h;
-    if (!SDL_GetWindowSizeInPixels(screen.window, &w, &h) || w <= 0 || h <= 0) return;
-    stain::Extent pixels{uint32_t(w), uint32_t(h)};
-    if (pixels == screen.pixels.load()) return;
+    int x, y, w, h;
+    if (!SDL_GetWindowSize(screen.window, &x, &y) || x <= 0 || y <= 0 ||
+        !SDL_GetWindowSizeInPixels(screen.window, &w, &h) || w <= 0 || h <= 0) return false;
+    stain::Extent logical{uint32_t(x), uint32_t(y)};
+    stain::Extent output{uint32_t(w), uint32_t(h)};
+    if (logical == screen.logical && output == screen.output.load()) return true;
+    auto layout = stain_surface_layout(x, y, w, h, screen.viewport.percent);
+    if (layout.width <= 0 || layout.height <= 0) return false;
+    if (!id && !screen.viewport.create(layout.width, layout.height)) {
+        layout = stain_surface_layout(x, y, w, h, 100);
+        if (layout.width <= 0 || layout.height <= 0) return false;
+    }
+    // Publish only the effective percentage after EGL fallback is settled.
+    if (!id) {
+        auto m = stain_surface_metrics(layout.width, layout.height, screen.viewport.percent);
+        if (!m.dp_per_pixel) return false;
+        screen.input.dp_per_pixel = m.dp_per_pixel;
+        screen.render_percent = screen.viewport.percent;
+    }
+    // Rounded targets can stay unchanged after a one-unit resize. Pointer
+    // ratios still need updating before any events reach the activity.
+    if (id && logical != screen.logical && screen.viewport.destination())
+        screen.viewport.pending.resized(SDL_GetTicks());
+    screen.logical = logical;
+    if (screen.output.load() != output) {
+        begin_change();
+        screen.output = output;
+    }
+    screen.input = {layout.width, layout.height, layout.scale_x, layout.scale_y,
+                    screen.input.dp_per_pixel};
+    stain::Extent pixels{uint32_t(layout.width), uint32_t(layout.height)};
+    auto previous = screen.pixels.load();
+    if (pixels == previous) return true;
+    if (id) screen.viewport.resize(layout.width, layout.height);
+    screen.retry_pixels = previous;
     screen.pixels = pixels;
     // A tiled window can return to the same floating size while retaining
     // its original swapchain. Each actual transition needs a fresh hint.
     screen.notified_pixels.store({});
-    if (on_event) {
+    if (id && on_event) {
         SDL_Event resized{};
         resized.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
         resized.window.timestamp = SDL_GetTicksNS();
         resized.window.windowID = id;
-        resized.window.data1 = w;
-        resized.window.data2 = h;
+        resized.window.data1 = layout.width;
+        resized.window.data2 = layout.height;
         on_event(resized);
     }
+    return true;
 }
 
 // The activity owns the only window, which outlives guest references.
@@ -263,6 +328,10 @@ int capabilities2(VkPhysicalDevice device, const void* info, Capabilities2* caps
     return result;
 }
 
+// Only the meter needs the handle and image extent as a coherent pair.
+// Never hold this lock across a driver call or frame sampling.
+std::mutex measured_chain;
+
 int create_swapchain(void* device, const void* info, const VkAllocationCallbacks* alloc, uint64_t* out) {
     int result = vkCreateSwapchainKHR(device, info, alloc, out);
     if (result == 0) {
@@ -271,18 +340,39 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
         stain::Extent requested;
         auto bytes = static_cast<const std::byte*>(info);
         std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
+        std::unique_lock lock(measured_chain, std::defer_lock);
+        if (stain_meter_present) lock.lock();
         screen.swap_pixels = requested;
-        if (requested == screen.pixels.load()) screen.notified_pixels.store({});
+        // A replacement queued before the resize may arrive after its hint.
+        // Allow one more hint only if the first replacement still uses the
+        // previous target. Repeated or deliberately smaller chains must settle.
+        if (screen.notified_pixels.load() == screen.pixels.load() &&
+            screen.retry_pixels.exchange({}) == requested)
+            screen.notified_pixels.store({});
         screen.swapchain = *out;
     }
     return result;
 }
 
+constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
+
+[[gnu::noinline]] void measure_present(const PresentInfo* p) {
+    auto version = revision.load();
+    stain::Extent size{};
+    if (p && p->count == 1 && p->swaps &&
+        (!p->results || !*p->results || *p->results == suboptimal)) {
+        std::lock_guard guard(measured_chain);
+        if (*p->swaps && *p->swaps == screen.swapchain.load())
+            size = screen.swap_pixels.load();
+    }
+    stain_meter_present(version, size.width, size.height);
+}
+
 int present(void* queue, const void* info) {
-    int result = vkQueuePresentKHR(queue, info);
-    constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
+    int result = screen.viewport.pending.present([&] { return vkQueuePresentKHR(queue, info); });
     if (result != 0 && result != suboptimal) return result;
-    stain_present();
+    if (stain_meter_present) measure_present(static_cast<const PresentInfo*>(info));
+    else stain_present();
     // Wayland permits a successful present of the previous-size buffer.
     // Notify the client once, after the driver consumed the image and waits.
     auto pixels = screen.pixels.load();
@@ -348,22 +438,63 @@ EGLDisplay get_platform(EGLenum platform, void*, const Attr*) {
     return platform == EGL_PLATFORM_ANDROID_KHR ? get_display(nullptr) : EGL_NO_DISPLAY;
 }
 
+EGLSurface track_window_surface(EGLSurface surface) {
+    if (screen.platform == EGL_PLATFORM_WAYLAND_KHR) screen.egl_window.created(surface);
+    return surface;
+}
+
 EGLSurface create_platform_window(EGLDisplay d, EGLConfig config, void* window, const EGLAttrib* attrs) {
     if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
+    screen.viewport.pending.using_egl();
     // Unlike eglCreateWindowSurface, the platform API takes a pointer to the XID.
     void* native = screen.platform == EGL_PLATFORM_X11_KHR
         ? &screen.drawable : reinterpret_cast<void*>(screen.drawable);
-    return eglCreatePlatformWindowSurface(d, config, native, attrs);
+    return track_window_surface(eglCreatePlatformWindowSurface(d, config, native, attrs));
 }
 
 EGLSurface create_window(EGLDisplay d, EGLConfig config, void* window, const EGLint* attrs) {
     if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
-    return eglCreateWindowSurface(d, config, screen.drawable, attrs);
+    screen.viewport.pending.using_egl();
+    return track_window_surface(eglCreateWindowSurface(d, config, screen.drawable, attrs));
+}
+
+EGLBoolean destroy_surface(EGLDisplay d, EGLSurface surface) {
+    auto success = eglDestroySurface(d, surface);
+    if (success) screen.egl_window.destroyed(surface);
+    return success;
+}
+
+EGLBoolean terminate_display(EGLDisplay d) {
+    // Our single EGL display can be reinitialized. Mesa may reuse an
+    // implicitly destroyed window handle for an unrelated pbuffer.
+    auto success = eglTerminate(d);
+    if (success) screen.egl_window.clear();
+    return success;
+}
+
+EGLBoolean query_surface(EGLDisplay d, EGLSurface surface, EGLint attribute, EGLint* value) {
+    auto success = eglQuerySurface(d, surface, attribute, value);
+    return screen.egl_window.resolve(success, surface, attribute, value, screen.pixels.load());
+}
+
+[[gnu::noinline]] void measure_swap(EGLSurface surface) {
+    auto version = revision.load();
+    int w = 0, h = 0;
+    // Only Wayland window surfaces are tracked. The guest's eglQuerySurface
+    // may already return the requested size before this buffer catches up.
+    if (screen.drawable && screen.egl_window.current(surface))
+        wl_egl_window_get_attached_size(reinterpret_cast<wl_egl_window*>(screen.drawable), &w, &h);
+    stain_meter_present(version, w > 0 ? w : 0, h > 0 ? h : 0);
+}
+
+void swapped(EGLSurface surface) {
+    if (stain_meter_present) measure_swap(surface);
+    else stain_present();
 }
 
 EGLBoolean swap(EGLDisplay d, EGLSurface surface) {
     auto success = eglSwapBuffers(d, surface);
-    if (success) stain_present();
+    if (success) swapped(surface);
     return success;
 }
 
@@ -372,7 +503,7 @@ EGLBoolean swap_damage(EGLDisplay d, EGLSurface s, const EGLint* rects, EGLint n
     static auto native = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(
         eglGetProcAddress(khr ? "eglSwapBuffersWithDamageKHR" : "eglSwapBuffersWithDamageEXT"));
     auto success = native ? native(d, s, rects, n) : eglSwapBuffers(d, s);
-    if (success) stain_present();
+    if (success) swapped(s);
     return success;
 }
 
@@ -384,6 +515,9 @@ Proc egl_proc(const char* symbol) {
     SYMBOL(eglCreateWindowSurface, create_window);
     SYMBOL(eglCreatePlatformWindowSurface, create_platform_window);
     SYMBOL(eglCreatePlatformWindowSurfaceEXT, create_window);
+    SYMBOL(eglDestroySurface, destroy_surface);
+    SYMBOL(eglTerminate, terminate_display);
+    SYMBOL(eglQuerySurface, query_surface);
     SYMBOL(eglGetProcAddress, egl_proc);
     SYMBOL(eglSwapBuffers, swap);
     auto native = eglGetProcAddress(symbol);
@@ -456,15 +590,16 @@ void* stain_display(int* width, int* height) {
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
             return nullptr;
         }
-        int x, y;
-        if (!SDL_GetWindowSizeInPixels(screen.window, &x, &y)) {
+        auto native = SDL_GetWindowProperties(screen.window);
+        screen.viewport.open(native);
+        if (!sync_pixels(0)) {
             std::fprintf(stderr, "Stain: SDL window size: %s\n", SDL_GetError());
             stain_display_close();
             return nullptr;
         }
-        screen.pixels = {uint32_t(x), uint32_t(y)};
         cursor_event(SDL_EVENT_WINDOW_SHOWN);
         update_refresh_rate();
+        publish_change();
         if (SDL_GetWindowFlags(screen.window) & SDL_WINDOW_VULKAN) {
             Uint32 count;
             auto list = SDL_Vulkan_GetInstanceExtensions(&count);
@@ -478,12 +613,10 @@ void* stain_display(int* width, int* height) {
                 break;
             }
         }
-        auto native = SDL_GetWindowProperties(screen.window);
         if (auto wl = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, nullptr)) {
             screen.platform = EGL_PLATFORM_WAYLAND_KHR;
             screen.connection = wl;
-            screen.drawable = reinterpret_cast<uintptr_t>(
-                SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_EGL_WINDOW_POINTER, nullptr));
+            screen.drawable = screen.viewport.drawable();
         } else {
             screen.platform = EGL_PLATFORM_X11_KHR;
             screen.connection = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
@@ -505,7 +638,22 @@ void stain_display_pixels(int* width, int* height) {
     if (height) *height = int(size.height);
 }
 
+void stain_display_output_pixels(int* width, int* height) {
+    auto size = screen.output.load();
+    if (width) *width = int(size.width);
+    if (height) *height = int(size.height);
+}
+
+int stain_render_percent() { return screen.render_percent.load(); }
+
+StainWindowSize stain_window_size() { return screen.input; }
+
+bool stain_display_focused() {
+    return screen.window && SDL_GetKeyboardFocus() == screen.window;
+}
+
 float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
+unsigned stain_display_revision() { return revision.load(); }
 
 void stain_display_client_ready(bool ready) {
     if (!screen.window) return;
@@ -519,35 +667,54 @@ bool stain_pump() {
     if (!screen.window) return false;
     const auto main_id = SDL_GetWindowID(screen.window);
     bool checked_size = false;
+    bool checked_pointer = false;
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
         // Popups have their own size, focus and lifetime.
-        if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST &&
-            event.window.windowID && event.window.windowID != main_id)
-            continue;
+        bool window = event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST;
+        bool mouse = event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_WHEEL;
+        bool touch = event.type >= SDL_EVENT_FINGER_DOWN && event.type <= SDL_EVENT_FINGER_CANCELED;
+        if (window || mouse || touch) {
+            // Mouse events share windowID's offset, finger events do not.
+            auto id = touch ? event.tfinger.windowID : event.window.windowID;
+            if (id && id != main_id) continue;
+            // A focus callback can dispatch a newer configure while SDL is
+            // draining the batch. Recheck before the first pointer and on
+            // each size notification, including when the first event was stale.
+            if (!checked_size || (!window && !checked_pointer) ||
+                event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                event.type == SDL_EVENT_WINDOW_RESIZED)
+                checked_size = sync_pixels(main_id);
+            if (!window) checked_pointer = true;
+        }
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             stain_display_client_ready(false);
+            publish_change();
             return false;
         }
+        if (event.type == SDL_EVENT_WINDOW_HIDDEN && screen.viewport.destination())
+            screen.viewport.pending.hidden();
         cursor_event(event.type);
         if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
             event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
             event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
             update_refresh_rate();
         }
-        if (!checked_size && event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) {
-            sync_pixels(main_id);
-            checked_size = true;
-        }
         if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) continue;
         if (on_event) on_event(event);
     }
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
+    auto& pending = screen.viewport.pending;
+    if (pending.deadline) pending.poll(SDL_GetTicks(), [] {
+        wl_surface_commit(screen.viewport.destination());
+        wl_display_flush(static_cast<wl_display*>(screen.connection));
+    }, SDL_GetWindowFlags(screen.window));
+    publish_change();
     return true;
 }
 
-bool stain_display_wait(int looper_fd) {
+bool stain_display_wait(int looper_fd, int frame_fd) {
     const auto now = SDL_GetTicksNS();
     auto& fds = screen.sources;
     if (!screen.tick_deadline) {
@@ -563,9 +730,13 @@ bool stain_display_wait(int looper_fd) {
                 eventfd_t count;
                 eventfd_read(screen.posted, &count);
             }
-            // At most one early wake per source per tick. A guest fd left
-            // readable or a backend hangup cannot spin or defer messages.
+            // After a looper wake, watch only its frame timer for the rest
+            // of this tick. Bound each source to one wake even if a guest
+            // leaves an fd readable. The looper owns both descriptors.
+            bool watch_frame = (fds[2].revents & POLLIN) && fds[2].fd == looper_fd &&
+                               frame_fd != looper_fd;
             for (auto& fd : fds) if (fd.revents) fd.fd = -1;
+            if (watch_frame) fds[2].fd = frame_fd;
             return false;
         }
     }
@@ -583,13 +754,20 @@ void stain_display_close() {
         screen.posted = -1;
     }
     stain_display_client_ready(false);
+    screen.viewport.close();
+    screen.egl_window.clear();
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;
     screen.window = nullptr;
     screen.swapchain = 0;
     screen.swap_pixels.store({});
     screen.notified_pixels.store({});
+    screen.retry_pixels.store({});
     screen.pixels.store({});
+    screen.logical = {};
+    screen.output.store({});
+    screen.render_percent = 100;
+    screen.input = {0, 0, 1.f, 1.f};
     screen.next_size_check = 0;
     screen.refresh_rate = 0;
     screen.wsi = nullptr;

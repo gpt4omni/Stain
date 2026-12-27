@@ -1,0 +1,46 @@
+namespace depot
+
+// One empty stored file. Odd name lengths put the directory on an unaligned
+// address. Both headers must agree on the entire name, including its tail.
+priv fn archive(name: str) -> std.bytes.Bytes {
+    let file = std.bytes.Bytes.zeroed(30)
+    file.put_u32_le(0, 0x04034b50)
+    file.put_u16_le(26, name.len().to_u16())
+    file.push_str(name)
+    let start = file.len()
+    file.resize(start + 46, 0)
+    file.put_u32_le(start, 0x02014b50)
+    file.put_u16_le(start + 28, name.len().to_u16())
+    file.push_str(name)
+    let end = file.len()
+    file.resize(end + 22, 0)
+    file.put_u32_le(end, 0x06054b50)
+    file.put_u16_le(end + 8, 1)
+    file.put_u16_le(end + 10, 1)
+    file.put_u32_le(end + 12, (end - start).to_u32())
+    file.put_u32_le(end + 16, start.to_u32())
+    file
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_index(b: [u8], name: str) {
+    let start = directory(b)
+    assert start == 30 + name.len()
+    let z = entry(b, start)
+    assert z.data == start && z.size == 0
+    assert z.next == directory_end(b)
+    assert z.name_len == name.len() && z.name == start + 46
+}
+
+test "directory indexing compares short and long local names without allocating" {
+    for name in [
+        "x", "assets/ab", "assets/long/texture.png"
+        "assets/a/very/long/directory/for/testing/comparisons/over/sixty/four/bytes"
+    ] {
+        let file = archive(name).into_vec()
+        check_index(file, name)
+        let start = directory(file)
+        file[start - 1] = 0
+        assert entry(file, start).next == 0
+    }
+}

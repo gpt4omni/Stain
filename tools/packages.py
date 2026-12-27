@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 PACKAGE = "com.roblox.client"
 BASE, SPLIT = "base.apk", "split_config.x86_64.apk"
@@ -180,7 +181,7 @@ def receipt(directory):
     return "".join(rows).encode("ascii")
 
 
-def certify_existing(directory, tmp, *, staged=None):
+def certify_existing(directory, tmp, version, *, staged=None):
     """Migrate an old build in place only after checking the actual installed bytes."""
     if directory.is_symlink() or not directory.is_dir():
         raise Error(f"Expected a local build directory at {directory}.")
@@ -190,20 +191,24 @@ def certify_existing(directory, tmp, *, staged=None):
     before = receipt(directory)
     dest = directory / RECEIPT
     if staged is None:
-        if not dest.is_symlink() and dest.is_file() and dest.stat().st_size == len(before):
-            if dest.read_bytes() == before:
-                return
+        certified = (not dest.is_symlink() and dest.is_file() and dest.stat().st_size == len(before)
+                     and dest.read_bytes() == before)
+        # A mirror label can trigger a recheck, but only write the signed name.
+        if certified and assets_ready(directory, version):
+            return
         print(f"Rechecking installed build {directory.name} against its signed APKs…", flush=True)
-        code, _ = verify_build(directory)
+        code, version = verify_build(directory)
         if str(code) != directory.name:
             raise Error(f"Signed APK version {code} does not match {directory}.")
-        engine(directory, check_only=True)
+        if not certified:
+            engine(directory, check_only=True)
     else:
         # The staged files have just passed SDK verification. Compare the
         # original files, then use their own inodes and timestamps in the record.
         names = (BASE, ENGINE) if split.is_symlink() and (staged / SPLIT).is_symlink() else (BASE, SPLIT, ENGINE)
         if any(digest(staged / name) != digest(directory / name) for name in names):
             raise Error(f"Different files already exist in {directory}. Keeping current.")
+    prepare_assets(directory, tmp, version)
     if receipt(directory) != before:
         raise Error(f"Files in {directory} changed during verification. Try again.")
     pending = tmp / RECEIPT
@@ -211,52 +216,80 @@ def certify_existing(directory, tmp, *, staged=None):
     pending.replace(dest)
 
 
-def download(stage, active):
+def latest_release():
     print("Checking APKPure for an x86_64 Roblox build…", flush=True)
     # Target ABI and Android API level only. No per-device or account identifiers.
     with fetch(INDEX, {"x-abis": "x86_64", "x-sv": "36"}) as response:
         data = response.read(4 * 1024**2 + 1)
     if len(data) > 4 * 1024**2:
         raise Error("Oversized APKPure version listing. Use import.")
-    offered, label, url = latest(data)
-    if active == offered:
-        return None
-    if offered < active:
-        raise Error(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
-    print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
-    with fetch(url) as response:
-        transfer(response, stage / BASE)
-    return offered, label
+    return latest(data)
+
+
+def asset_layout(archive):
+    """Directory parents first, compressed entries in the APK's central-directory order."""
+    folders = {Path(), Path("content"), Path("android"), Path("ExtraContent")}
+    compressed = []
+    total = 0
+    for info in archive.infolist():
+        if not info.filename.startswith("assets/") or info.is_dir():
+            continue
+        parts = info.filename.split("/")[1:]
+        if not parts or any(part in {"", ".", ".."} for part in parts):
+            raise Error("Invalid asset path.")
+        folders.update(Path(*parts).parents)
+        if info.compress_type == zipfile.ZIP_STORED:
+            continue
+        total += info.file_size
+        if info.compress_type != zipfile.ZIP_DEFLATED or total > MAX_APK:
+            raise Error("Unsupported compressed asset layout.")
+        compressed.append(info)
+    return sorted(folders), compressed
+
+
+def assets_ready(directory, version):
+    meta = directory / "version.txt"
+    expected = (version + "\n").encode("utf-8")
+    if (meta.is_symlink() or not meta.is_file() or meta.stat().st_size != len(expected)
+            or meta.read_bytes() != expected):
+        return False
+    with zipfile.ZipFile(directory / BASE) as archive:
+        folders, compressed = asset_layout(archive)
+    for folder in folders:
+        path = directory / "resources" / folder
+        if path.is_symlink() or not path.is_dir():
+            return False
+    cache = directory / "deflated.bin"
+    if (cache.is_symlink() or not cache.is_file()
+            or cache.stat().st_size != sum(info.file_size for info in compressed)):
+        return False
+    with cache.open("rb") as src:
+        for info in compressed:
+            remaining, crc = info.file_size, 0
+            while remaining:
+                data = src.read(min(remaining, 1 << 20))
+                if not data:
+                    return False
+                crc = zlib.crc32(data, crc)
+                remaining -= len(data)
+            if crc != info.CRC:
+                return False
+    return True
 
 
 def prepare_assets(directory, tmp, version):
     """Build the small DEFLATE sidecar. Stored assets stay inside the original APK."""
-    scratch = tmp / "resources"
-    scratch.mkdir()
-    for name in ("content", "android", "ExtraContent"):
-        (scratch / name).mkdir()
-    total = 0
     cache = tmp / "deflated.bin"
     with zipfile.ZipFile(directory / BASE) as archive, cache.open("xb") as out:
-        for info in archive.infolist():
-            if not info.filename.startswith("assets/") or info.is_dir():
-                continue
-            parts = info.filename.split("/")[1:]
-            if not parts or any(part in {"", ".", ".."} for part in parts):
-                raise Error("Invalid asset path.")
-            scratch.joinpath(*parts[:-1]).mkdir(parents=True, exist_ok=True)
-            if info.compress_type == zipfile.ZIP_STORED:
-                continue
-            total += info.file_size
-            if info.compress_type != zipfile.ZIP_DEFLATED or total > MAX_APK:
-                raise Error("Unsupported compressed asset layout.")
+        folders, compressed = asset_layout(archive)
+        for info in compressed:
             with archive.open(info) as src:
                 shutil.copyfileobj(src, out, 1 << 20)
-    target = directory / "resources"
-    if target.is_symlink() or (target.exists() and not target.is_dir()):
-        raise Error("Invalid asset directory.")
-    if not target.exists():
-        scratch.rename(target)
+    for folder in folders:
+        target = directory / "resources" / folder
+        if target.is_symlink() or (target.exists() and not target.is_dir()):
+            raise Error("Invalid asset directory.")
+        target.mkdir(exist_ok=True)
     cache.replace(directory / "deflated.bin")
     meta = tmp / "version.txt"
     meta.write_text(version + "\n", encoding="utf-8")
@@ -290,15 +323,20 @@ def install(root, files):
                 with src.open("rb") as stream:
                     transfer(stream, stage / dst)
         else:
-            expected = download(stage, active)
-            if expected is None:
-                certify_existing(root / "builds" / str(active), Path(tmp))
-                live = root / "builds" / str(active)
-                if not all((live / f).exists() for f in ("version.txt", "resources", "deflated.bin")):
-                    _, name = verify_build(live)
-                    prepare_assets(live, Path(tmp), name)
+            offered, label, url = latest_release()
+            if offered < active:
+                raise Error(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
+            # A dangling current link still sets the version floor. Re-fetch only
+            # if its target is missing, never overwrite a conflicting build.
+            live = root / "builds" / str(active)
+            if offered == active and os.path.lexists(live):
+                certify_existing(live, Path(tmp), label)
                 print(f"Already using the newest listed x86_64 build ({active}).")
                 return
+            print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
+            with fetch(url) as response:
+                transfer(response, stage / BASE)
+            expected = offered, label
 
         if len(files) != 2 or digest(stage / BASE) == digest(stage / SPLIT):
             # A universal APK serves both roles. Keep its signed bytes intact.
@@ -313,8 +351,7 @@ def install(root, files):
         dest = root / "builds" / str(code)
         dest.parent.mkdir(exist_ok=True)
         if dest.exists() or dest.is_symlink():
-            certify_existing(dest, Path(tmp), staged=stage)
-            prepare_assets(dest, Path(tmp), name)
+            certify_existing(dest, Path(tmp), name, staged=stage)
         else:
             prepare_assets(stage, Path(tmp), name)
             (stage / RECEIPT).write_bytes(receipt(stage))

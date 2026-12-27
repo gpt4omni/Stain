@@ -1,5 +1,5 @@
 #include "assets.h"
-#include "depot.h"
+#include "runtime.h"
 
 #include <libdeflate.h>
 #include <zip.h>

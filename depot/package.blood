@@ -1,6 +1,4 @@
 Package {
     name: "depot"
     version: "0.2.0"
-    toolchain: "0.0.22"
-    ffi: Ffi { symbols: ["stain_directory", "stain_directory_end", "stain_entry"] }
 }

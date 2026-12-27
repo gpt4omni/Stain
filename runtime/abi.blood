@@ -1,0 +1,67 @@
+namespace runtime
+
+// Keep all native exports in one archive so the host links a single Blood runtime.
+priv extern service Native {
+    fn pump() -> bool = "stain_loop_pump"
+    fn refresh() -> f32 = "stain_loop_refresh"
+    fn set_refresh(hz: f32) = "stain_loop_set_refresh"
+    fn tick() = "stain_loop_tick"
+    fn poll() = "stain_loop_poll"
+    fn checkpoint(finish: bool) = "stain_loop_checkpoint"
+    fn wait() -> bool = "stain_loop_wait"
+    fn now_ns() -> u64 = "stain_loop_now_ns"
+    fn ready() -> bool = "stain_loop_ready"
+    fn announce(elapsed_ns: u64) = "stain_loop_announce"
+    fn frames() -> u64 = "stain_loop_frames"
+    fn report(ready: bool, frames: u64) = "stain_loop_report"
+}
+
+priv layer Host.Live: Host needs { Native } {
+    fn pump() -> bool { Native.pump() }
+    fn refresh() -> f32 { Native.refresh() }
+    fn set_refresh(hz: f32) { Native.set_refresh(hz) }
+    fn tick() { Native.tick() }
+    fn poll() { Native.poll() }
+    fn checkpoint(finish: bool) { Native.checkpoint(finish) }
+    fn wait() -> bool { Native.wait() }
+    fn now_ns() -> u64 { Native.now_ns() }
+    fn ready() -> bool { Native.ready() }
+    fn announce(elapsed_ns: u64) { Native.announce(elapsed_ns) }
+    fn frames() -> u64 { Native.frames() }
+    fn report(ready: bool, frames: u64) { Native.report(ready, frames) }
+}
+
+@export("stain_runtime_run")
+pub fn drive(initial_hz: f32, smoke: bool, launch_ns: u64) -> i32 {
+    provide { Native, Host.Live } { run(initial_hz, smoke, launch_ns) }
+}
+
+@export("stain_directory")
+pub fn directory(data: [u8]) -> u64 {
+    depot.directory(data)
+}
+
+@export("stain_directory_end")
+pub fn directory_end(data: [u8]) -> u64 {
+    depot.directory_end(data)
+}
+
+@export("stain_entry")
+pub fn entry(data: [u8], pos: u64) -> depot.Entry {
+    depot.entry(data, pos)
+}
+
+@export("stain_meter_summary")
+pub fn summarize(intervals: [u32], refresh_hz: f64) -> meter.Summary {
+    meter.summary(intervals, refresh_hz)
+}
+
+@export("stain_surface_layout")
+pub fn layout(logical_w: i32, logical_h: i32, pixel_w: i32, pixel_h: i32, percent: i32) -> surface.Layout {
+    surface.compute(logical_w, logical_h, pixel_w, pixel_h, percent)
+}
+
+@export("stain_surface_metrics")
+pub fn metrics(width: i32, height: i32, percent: i32) -> surface.Metrics {
+    surface.metrics(width, height, percent)
+}

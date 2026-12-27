@@ -9,6 +9,14 @@ using Config = stain::android::Configuration;
 void stain_present() {}
 
 int main() {
+    for (int percent = 50; percent <= 100; ++percent) {
+        for (int pixels : {1, 470, 496, 637, 716, 1100, 1920}) {
+            int render = (pixels * percent + 50) / 100;
+            auto m = stain_surface_metrics(render, render, percent);
+            assert(std::abs(m.width_dp - pixels) <= 1 && m.width_dp == m.height_dp);
+            assert(m.density == percent / 100.f && m.dp_per_pixel == 100.f / percent);
+        }
+    }
     setenv("SDL_VIDEO_DRIVER", "dummy", 1);
     int w = 640, h = 360;
     assert(stain_display(&w, &h) && stain_pump());
@@ -18,7 +26,7 @@ int main() {
 
     static Config* current = Config::create();
     assert(Config::width(current) == w && Config::height(current) == h);
-    assert(Config::size_class(current) == 2);
+    assert(Config::size_class(current) == 2 && Config::density(current) == 160);
     stain_on_event([](const SDL_Event& e) {
         if (e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) return;
         // A native configuration refresh can run inside the resize callback.
@@ -45,7 +53,10 @@ int main() {
     resize(320, 469, 1);
     resize(470, 320, 2);
     stain_on_event(nullptr);
-    Config::destroy(current);
     SDL_free(windows);
     stain_display_close();
+    assert(Config::density(current) == 160);
+    Config::refresh(current, nullptr);
+    assert(!Config::width(current) && !Config::height(current) && !Config::density(current));
+    Config::destroy(current);
 }

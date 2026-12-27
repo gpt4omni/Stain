@@ -7,6 +7,9 @@
 void* stain_looper(const char* name);
 // Borrowed readiness descriptor for the calling thread, or -1 without a looper.
 int stain_looper_fd();
+// Borrowed until the thread's looper is destroyed. Poll only, never read.
+// Returns -1 until this thread has requested a choreographer.
+int stain_looper_frame_fd();
 
 // SDL reports zero for unknown modes. Share the normalized rate with Java.
 namespace stain {

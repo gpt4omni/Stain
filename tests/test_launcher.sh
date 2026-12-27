@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 # Exercise the launcher without using the network, native engine, or user's data.
 set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
-export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong
-cp "${1:-build/stain}" "$tmp/stain"
+export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
+unset EXPECTED_SCALE EXIT_BEFORE_SAMPLE
+mkdir -p "$tmp"/{bin,build,packaging}
+cp "$repo/bin/install" "$tmp/bin/"
+cp "$repo"/packaging/stain.{desktop,svg} "$tmp/packaging/"
+cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
-printf 'raise SystemExit(13)\n' > packages.py
-cat >stain-runtime <<'TEST'
+printf 'raise SystemExit(13)\n' > build/packages.py
+cat >build/stain-runtime <<'TEST'
 #!/bin/bash
 set -eu
 root="$HOME/data with spaces/stain"
 [[ ! -v STAIN_JNI_TRACE && ! -v STAIN_BOOT_TRACE ]]
+[[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
 [[ $1 == "--package" && $2 == "$root/packages/builds/123" && $3 == "--profile" ]]
 if [[ ${5:-} == "--smoke" ]]; then
     [[ $# == 5 && $4 == "$root/smoke" && -d $4 ]]
@@ -22,14 +28,27 @@ else
     [[ $# == 4 && $4 == "$root/player" ]]
     if [[ -v STAIN_METER ]]; then
         [[ $STAIN_METER == "$root/frames.json" && ! -e $STAIN_METER ]]
+        if [[ -v EXIT_BEFORE_SAMPLE ]]; then exit 7; fi
         echo '{"phase":"menu"}' > "$STAIN_METER"
     fi
 fi
 echo started
 TEST
-chmod +x stain-runtime
+# Exercise the installed symlink. The runtime and updater live next to its target.
+bin/install --no-build >/dev/null
+cd "$HOME/.local/bin"
+[[ -L stain ]]
 root="$XDG_DATA_HOME/stain"
 [[ $(./stain --help) == *"stain report game"* ]]
+[[ $(./stain --help) == *"reports persist after exit"* ]]
+[[ $(./stain --help) == *"--scale N"* ]]
+for bad in 49 101 75.5 "75 --other" 18446744073709551691; do
+    if ./stain meter --scale "$bad" >output 2>message; then exit 1; else [[ $? == 2 ]]; fi
+    [[ ! -s output ]]
+    grep -q 'whole number from 50 to 100' message
+done
+if ./stain smoke --scale 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q 'stain play --scale 75' message
 if ./stain report game 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No gameplay sample' message
 if ./stain report unknown 2>message; then exit 1; else [[ $? == 2 ]]; fi
@@ -51,12 +70,15 @@ with open("verified.txt", "w") as receipt:
         print(f, st.st_size, st.st_mtime_ns, st.st_ino, file=receipt)
 PY
 ./stain doctor >/dev/null
+[[ $(./stain) == started ]]
 [[ $(./stain play) == started ]]
+[[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
+[[ $(./stain play --scale 100) == started ]]
 [[ ! -e "$root/frames.json" ]]
 if ./stain play '1818&something' 2>/dev/null; then exit 1; fi
 
 # A smoke run cannot create or replace player reports.
-./stain smoke >/dev/null
+EXPECTED_SCALE=50 ./stain smoke --scale 50 >/dev/null
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
@@ -64,17 +86,82 @@ grep -q 'No frame sample' message
 # A failed join could leave an older game.json. Keep it but never display it.
 old='{"phase":"game","frames":300}'
 echo "$old" >"$root/game.json"
+echo '{"phase":"joining","game_loaded":false,"join_status":"failed"}' >"$root/frames.json"
 if ./stain report game >output 2>message; then exit 1; else [[ $? == 1 ]]; fi
 [[ ! -s output && $(cat "$root/game.json") == "$old" ]]
-grep -q 'wait for a game to load' message
+grep -q 'join_status=failed' message
+grep -q 'No gameplay sample' message
 echo '{"phase":"joining","game_loaded":false}' >"$root/game.json"
 if ./stain report game >output 2>message; then exit 1; else [[ $? == 1 ]]; fi
 [[ ! -s output ]]
 
+# A load callback can precede the first complete interval in the game.
+rm "$root/game.json"
+echo '{"phase":"joining","game_loaded":false,"join_status":"loaded","sample_current":false}' >"$root/frames.json"
+if ./stain report game >output 2>message; then exit 1; else [[ $? == 1 ]]; fi
+[[ ! -s output ]]
+grep -q 'recorded a game load' message
+grep -q 'wait for two frames' message
+
 game='{"phase":"game","game_loaded":true,"frames":100,"fps":59.8}'
 echo "$game" >"$root/game.json"
+echo '{"phase":"joining","game_loaded":false,"join_status":"failed"}' >"$root/frames.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+grep -q 'join_status=failed' message
+grep -q 'last confirmed gameplay sample' message
+echo '{"phase":"joining","game_loaded":false,"join_status":"left"}' >"$root/frames.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+grep -q 'join_status=left' message
+echo '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":false}' >"$root/frames.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+grep -q 'sample_current=false' message
+echo '{"phase":"menu","game_loaded":false,"join_status":"failed","join_outcome":"loaded"}' >"$root/frames.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+grep -q 'loaded, then exited' message
+
+# Interrupt a new run before any interval completes. The old live report
+# disappears, and the archived sample is identified on stderr only.
+echo '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":true}' >"$root/frames.json"
+if EXIT_BEFORE_SAMPLE=1 ./stain meter >/dev/null; then exit 1; else [[ $? == 7 ]]; fi
+[[ ! -e "$root/frames.json" ]]
+if ./stain report >output 2>message; then exit 1; else [[ $? == 1 && ! -s output ]]; fi
+./stain report game >output 2>message
+cmp output "$root/game.json"
+grep -q 'last confirmed gameplay sample' message
+for latest in '' '{"phase":"menu","game_loaded":false,"join_status":"unknown","sample_current":true}' \
+              '{"phase":"game","game_loaded":true,"join_status":"joining","sample_current":false}' \
+              '{"phase":"joining","game_loaded":false,"join_status":"joining","sample_current":true}'; do
+    printf '%s' "$latest" >"$root/frames.json"
+    ./stain report game >output 2>message
+    cmp output "$root/game.json"
+    grep -q 'last confirmed gameplay sample' message
+done
+
+# Current samples, an ordinary leave, legacy reports and malformed data stay quiet.
+for latest in '{"phase":"menu","game_loaded":false,"join_status":"left"}' \
+              '{"phase":"joining","game_loaded":false,"join_status":"joining"}' \
+              '{"phase":"joining","game_loaded":false,"join_status":"left","join_outcome":"loaded"}' \
+              '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":true}' \
+              '{"phase":"game","game_loaded":true,"join_status":"loaded"}' \
+              '{"phase":"joining","game_loaded":false}' 'invalid'; do
+    echo "$latest" >"$root/frames.json"
+    ./stain report game >output 2>message
+    cmp output "$root/game.json"
+    [[ ! -s message ]]
+done
 echo stale >"$root/frames.json"
-./stain meter >/dev/null
+if ./stain meter --scale 75 --scale 80 2>message; then exit 1; else [[ $? == 2 ]]; fi
+[[ $(cat "$root/frames.json") == stale ]]
+EXPECTED_SCALE=99 ./stain meter --scale 99 >/dev/null
+[[ $(./stain report) == '{"phase":"menu"}' ]]
+./stain meter >output
+grep -q 'Android build 123' output
+grep -q 'No FPS overlay' output
+grep -q 'stain report in another terminal' output
 [[ $(./stain report) == '{"phase":"menu"}' ]]
 [[ $(./stain report game) == "$game" ]]
 ./stain smoke >/dev/null
@@ -85,7 +172,30 @@ ln -s . "$root/smoke"
 if ./stain smoke >/dev/null 2>&1; then exit 1; fi
 [[ $(./stain report) == '{"phase":"menu"}' ]]
 
+# A package change or runtime update can leave older reports behind.
+echo '{"phase":"game","game_loaded":true,"build_code":123}' >"$root/frames.json"
+echo '{"phase":"game","game_loaded":true,"build_code":122}' >"$root/game.json"
+./stain report >output 2>message
+cmp output "$root/frames.json"
+[[ ! -s message ]]
+touch -d '@1' "$root/game.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+[[ $(wc -l <message) == 1 && $(cat message) == *"build 122"*"123"* ]]
+echo '{"phase":"menu"}' >"$root/frames.json"
+touch -d '@1' "$root/frames.json"
+./stain report >output 2>message
+cmp output "$root/frames.json"
+grep -q 'predates the installed Stain runtime' message
+echo '{"build_code":122}' >"$root/frames.json"
+./stain report >output 2>message
+cmp output "$root/frames.json"
+[[ $(cat message) == *"build 122"*"123"* ]]
+
 echo changed >>"$dir/libroblox.so"
 if ./stain doctor >/dev/null; then exit 1; fi
+./stain report >output 2>message
+cmp output "$root/frames.json"
+[[ ! -s message ]]
 if ./stain play; then exit 1; fi
 echo "Launcher checks passed"

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <limits>
 #include <malloc.h>
 #include <netdb.h>
 #include <new>
@@ -90,33 +92,34 @@ struct Sync {
         return rc;
     }
 
-    static int get(void* obj, T*& native) {
-        auto ref = slot<T>(obj);
-        native = ref.load(std::memory_order_acquire);
-        if (native) return 0;
+    struct Result { T* native; int error; };
+    static Result get(void* obj) {
+        if (T* native = slot<T>(obj).load(std::memory_order_acquire)) return {native, 0};
+        return first_use(obj);
+    }
+
+    // Keep allocation and initializer setup out of ordinary lock and signal calls.
+    [[gnu::cold]] static Result first_use(void* obj) {
         uint32_t flags;
         std::memcpy(&flags, obj, sizeof(flags));
         auto* fresh = new (std::nothrow) T;
-        if (!fresh) return ENOMEM;
+        if (!fresh) return {nullptr, ENOMEM};
         int rc = init_static(fresh, flags);
         if (rc) {
             delete fresh;
-            return rc;
+            return {nullptr, rc};
         }
-        if (ref.compare_exchange_strong(native, fresh)) {
-            native = fresh;
-        } else {
-            Destroy(fresh);
-            delete fresh;
-        }
-        return 0;
+        T* native = nullptr;
+        if (slot<T>(obj).compare_exchange_strong(native, fresh)) return {fresh, 0};
+        Destroy(fresh);
+        delete fresh;
+        return {native, 0};
     }
 
-    template<auto Op>
-    static int apply(void* obj) {
-        T* native;
-        int rc = get(obj, native);
-        return rc ? rc : Op(native);
+    template<auto Op, class... Args>
+    static int apply(void* obj, Args... args) {
+        auto [native, rc] = get(obj);
+        return rc ? rc : Op(native, args...);
     }
 };
 
@@ -124,12 +127,45 @@ using Mutex = Sync<pthread_mutex_t, pthread_mutexattr_t, pthread_mutex_init, pth
 using Cond = Sync<pthread_cond_t, pthread_condattr_t, pthread_cond_init, pthread_cond_destroy>;
 using Rw = Sync<pthread_rwlock_t, pthread_rwlockattr_t, pthread_rwlock_init, pthread_rwlock_destroy>;
 
+// Bionic allows null pthread deadlines. Route those to the untimed operation,
+// and always use the same native object as the ordinary lock/unlock pair.
+template<class SyncType, auto Lock, auto ClockLock>
+struct TimedLock {
+    static int clocklock(void* obj, clockid_t clock, const timespec* deadline) {
+        if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) return EINVAL;
+        if (!deadline) return SyncType::template apply<Lock>(obj);
+        return SyncType::template apply<ClockLock>(obj, clock, deadline);
+    }
+    template<clockid_t Clock>
+    static int timedlock(void* obj, const timespec* deadline) {
+        return clocklock(obj, Clock, deadline);
+    }
+};
+using MutexLock = TimedLock<Mutex, pthread_mutex_lock, pthread_mutex_clocklock>;
+using ReadLock = TimedLock<Rw, pthread_rwlock_rdlock, pthread_rwlock_clockrdlock>;
+using WriteLock = TimedLock<Rw, pthread_rwlock_wrlock, pthread_rwlock_clockwrlock>;
+
+int wait_impl(void* cond, void* mutex, const timespec* deadline, const clockid_t* clock) {
+    auto [c, cond_error] = Cond::get(cond);
+    if (cond_error) return cond_error;
+    auto [m, mutex_error] = Mutex::get(mutex);
+    if (mutex_error) return mutex_error;
+    if (!deadline) return pthread_cond_wait(c, m);
+    return clock ? pthread_cond_clockwait(c, m, *clock, deadline)
+                 : pthread_cond_timedwait(c, m, deadline);
+}
+
+int cond_clockwait(void* cond, void* mutex, clockid_t clock, const timespec* deadline) {
+    if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) return EINVAL;
+    return wait_impl(cond, mutex, deadline, &clock);
+}
+
+int cond_monotonic(void* cond, void* mutex, const timespec* deadline) {
+    return cond_clockwait(cond, mutex, CLOCK_MONOTONIC, deadline);
+}
+
 int cond_timedwait(void* cond, void* mutex, const timespec* deadline) {
-    pthread_cond_t* c;
-    pthread_mutex_t* m;
-    if (int err = Cond::get(cond, c)) return err;
-    if (int err = Mutex::get(mutex, m)) return err;
-    return deadline ? pthread_cond_timedwait(c, m, deadline) : pthread_cond_wait(c, m);
+    return wait_impl(cond, mutex, deadline, nullptr);
 }
 
 int cond_wait(void* cond, void* mutex) {
@@ -162,8 +198,14 @@ int semaphore_destroy(void* obj) {
     return 0;
 }
 
-int semaphore_wait(void* obj) { return sem_wait(slot<sem_t>(obj).load()); }
-int semaphore_post(void* obj) { return sem_post(slot<sem_t>(obj).load()); }
+template<auto Op, class... Args>
+int semaphore_op(void* obj, Args... args) {
+    return Op(slot<sem_t>(obj).load(), args...);
+}
+
+int semaphore_monotonic(void* obj, const timespec* deadline) {
+    return semaphore_op<sem_clockwait>(obj, CLOCK_MONOTONIC, deadline);
+}
 
 // Older NDK code addresses streams as &__sF[i]. sizeof(__sFILE) is 152
 // on Android x86-64. Regular fopen/fdopen handles are already native.
@@ -256,7 +298,7 @@ int fd_isset_checked(int fd, const fd_set* set, size_t n) {
 // netdb.h uses BSD EAI values and places ai_canonname before ai_addr.
 constexpr int gai_errors[] = {0, EAI_ADDRFAMILY, EAI_AGAIN, EAI_BADFLAGS, EAI_FAIL,
     EAI_FAMILY, EAI_MEMORY, EAI_NODATA, EAI_NONAME, EAI_SERVICE, EAI_SOCKTYPE, EAI_SYSTEM,
-    EAI_BADFLAGS, EAI_SERVICE, EAI_OVERFLOW};
+    0, 0, EAI_OVERFLOW}; // No glibc equivalents for EAI_BADHINTS or EAI_PROTOCOL.
 
 int android_error(int error) {
     for (int i = 0; i < static_cast<int>(std::size(gai_errors)); ++i)
@@ -265,8 +307,10 @@ int android_error(int error) {
 }
 
 const char* gai_message(int error) {
-    return gai_strerror(static_cast<unsigned>(error) < std::size(gai_errors)
-                        ? gai_errors[error] : error);
+    if (error == 12) return "Invalid value for hints";
+    if (error == 13) return "Resolved protocol is unknown";
+    if (static_cast<unsigned>(error) >= std::size(gai_errors)) return "Unknown error";
+    return gai_strerror(gai_errors[error]);
 }
 
 using stain::bionic::Address;
@@ -290,6 +334,11 @@ int resolve_address_impl(const char* host, const char* service, const Address* h
     addrinfo hints{};
     if (hint) {
         if (hint->flags & ~0xf0f) return 3;
+        if (hint->family != AF_UNSPEC && hint->family != AF_INET && hint->family != AF_INET6)
+            return 5;  // EAI_FAMILY
+        if (hint->protocol && ((hint->type == SOCK_DGRAM && hint->protocol != IPPROTO_UDP) ||
+                               (hint->type == SOCK_STREAM && hint->protocol != IPPROTO_TCP)))
+            return 12; // EAI_BADHINTS
         hints.ai_flags = (hint->flags & 7) |
             (hint->flags & 8 ? AI_NUMERICSERV : 0) |
             (hint->flags & 0x100 ? AI_ALL : 0) |
@@ -298,6 +347,16 @@ int resolve_address_impl(const char* host, const char* service, const Address* h
         hints.ai_family = hint->family;
         hints.ai_socktype = hint->type;
         hints.ai_protocol = hint->protocol;
+    }
+    // Android's get_port rejects out-of-range ports before resolving the host.
+    if (service && *service) {
+        const char* end = service + std::strlen(service);
+        unsigned port;
+        auto [p, ec] = std::from_chars(service + (*service == '+'), end, port);
+        if (p == end) {
+            if (ec == std::errc::result_out_of_range) return (hints.ai_flags & AI_NUMERICSERV) ? 8 : 9;
+            if (ec == std::errc{} && port > UINT16_MAX) return 9; // EAI_SERVICE
+        }
     }
     addrinfo* head;
     int rc = getaddrinfo(host, service, &hints, &head);
@@ -326,13 +385,17 @@ int resolve_address(const char* host, const char* service, const Address* hint, 
     return rc;
 }
 
-int resolve_name(const sockaddr* addr, socklen_t len, char* host, socklen_t hosts,
-                 char* service, socklen_t services, int flags) {
+int resolve_name(const sockaddr* addr, socklen_t len, char* host, size_t hosts,
+                 char* service, size_t services, int flags) {
     if (flags & ~31) return 3;
+    // Bionic's output lengths are size_t. Do not wrap them in glibc's socklen_t.
+    constexpr auto limit = std::numeric_limits<socklen_t>::max();
+    if (hosts > limit || services > limit) return 14; // EAI_OVERFLOW
     int native = (flags & 1 ? NI_NOFQDN : 0) | (flags & 2 ? NI_NUMERICHOST : 0) |
                  (flags & 4 ? NI_NAMEREQD : 0) | (flags & 8 ? NI_NUMERICSERV : 0) |
                  (flags & 16 ? NI_DGRAM : 0);
-    return android_error(getnameinfo(addr, len, host, hosts, service, services, native));
+    return android_error(getnameinfo(addr, len, host, static_cast<socklen_t>(hosts),
+                                     service, static_cast<socklen_t>(services), native));
 }
 
 // Bionic exposes the 64-bit Linux signal mask. glibc reserves 128 bytes.
@@ -488,21 +551,39 @@ void* stain_bionic(const char* name) {
     MAP(pthread_mutex_destroy, Mutex::destroy);
     MAP(pthread_mutex_lock, Mutex::apply<pthread_mutex_lock>);
     MAP(pthread_mutex_trylock, Mutex::apply<pthread_mutex_trylock>);
+    MAP(pthread_mutex_clocklock, MutexLock::clocklock);
+    MAP(pthread_mutex_timedlock, MutexLock::timedlock<CLOCK_REALTIME>);
+    MAP(pthread_mutex_timedlock_monotonic_np, MutexLock::timedlock<CLOCK_MONOTONIC>);
     MAP(pthread_mutex_unlock, Mutex::apply<pthread_mutex_unlock>);
     MAP(pthread_cond_init, Cond::init);
     MAP(pthread_cond_destroy, Cond::destroy);
     MAP(pthread_cond_wait, cond_wait);
     MAP(pthread_cond_timedwait, cond_timedwait);
+    MAP(pthread_cond_clockwait, cond_clockwait);
+    MAP(pthread_cond_timedwait_monotonic_np, cond_monotonic);
     MAP(pthread_cond_signal, Cond::apply<pthread_cond_signal>);
     MAP(pthread_cond_broadcast, Cond::apply<pthread_cond_broadcast>);
     MAP(pthread_rwlock_init, Rw::init);
     MAP(pthread_rwlock_destroy, Rw::destroy);
     MAP(pthread_rwlock_rdlock, Rw::apply<pthread_rwlock_rdlock>);
     MAP(pthread_rwlock_wrlock, Rw::apply<pthread_rwlock_wrlock>);
+    MAP(pthread_rwlock_tryrdlock, Rw::apply<pthread_rwlock_tryrdlock>);
+    MAP(pthread_rwlock_trywrlock, Rw::apply<pthread_rwlock_trywrlock>);
+    MAP(pthread_rwlock_clockrdlock, ReadLock::clocklock);
+    MAP(pthread_rwlock_clockwrlock, WriteLock::clocklock);
+    MAP(pthread_rwlock_timedrdlock, ReadLock::timedlock<CLOCK_REALTIME>);
+    MAP(pthread_rwlock_timedwrlock, WriteLock::timedlock<CLOCK_REALTIME>);
+    MAP(pthread_rwlock_timedrdlock_monotonic_np, ReadLock::timedlock<CLOCK_MONOTONIC>);
+    MAP(pthread_rwlock_timedwrlock_monotonic_np, WriteLock::timedlock<CLOCK_MONOTONIC>);
     MAP(pthread_rwlock_unlock, Rw::apply<pthread_rwlock_unlock>);
     MAP(sem_init, semaphore_init);
-    MAP(sem_wait, semaphore_wait);
-    MAP(sem_post, semaphore_post);
+    MAP(sem_wait, semaphore_op<sem_wait>);
+    MAP(sem_trywait, semaphore_op<sem_trywait>);
+    MAP(sem_timedwait, semaphore_op<sem_timedwait, const timespec*>);
+    MAP(sem_clockwait, semaphore_op<sem_clockwait, clockid_t, const timespec*>);
+    MAP(sem_timedwait_monotonic_np, semaphore_monotonic);
+    MAP(sem_post, semaphore_op<sem_post>);
+    MAP(sem_getvalue, semaphore_op<sem_getvalue, int*>);
     MAP(sem_destroy, semaphore_destroy);
 
     MAP(__sF, streams);

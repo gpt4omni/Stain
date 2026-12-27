@@ -110,6 +110,47 @@ void check_callbacks(ALooper* l) {
     close(counter);
 }
 
+void check_input_crosses_tick(ALooper* looper) {
+    int counter = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(counter >= 0);
+    int calls = 0;
+    auto input = [](int fd, int, void* data) {
+        eventfd_t value;
+        CHECK(eventfd_read(fd, &value) == 0);
+        AChoreographer_postFrameCallback64(AChoreographer_getInstance(),
+            [](int64_t, void* ptr) { ++*static_cast<int*>(ptr); }, data);
+        // Keep this handler active across the deadline, without assuming
+        // anything about the starting phase of the display clock.
+        pollfd timer{stain_looper_fd(), POLLIN, 0};
+        CHECK(poll(&timer, 1, 500) == 1 && (timer.revents & POLLIN));
+        CHECK(!*static_cast<int*>(data));
+        return 0;
+    };
+    CHECK(ALooper_addFd(looper, counter, 0, ALOOPER_EVENT_INPUT, input, &calls) == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && calls == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    close(counter);
+}
+
+void check_batch() {
+    auto* c = AChoreographer_getInstance();
+    struct Item {
+        int index;
+        int* next;
+    };
+    int next = 0;
+    Item batch[12];
+    for (int i = 0; i < 12; ++i) {
+        batch[i] = {i, &next};
+        AChoreographer_postFrameCallback64(c, [](int64_t, void* ptr) {
+            const auto& item = *static_cast<Item*>(ptr);
+            CHECK(item.index == (*item.next)++);
+        }, &batch[i]);
+    }
+    while (next < 12) CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+}
+
 void check_frames(int64_t expected) {
     auto* c = AChoreographer_getInstance();
     CHECK(c && c == AChoreographer_getInstance());
@@ -164,14 +205,18 @@ void check_mode_change() {
     int64_t period = 0, delayed = 0;
     AChoreographer_registerRefreshRateCallback(c, save, &period);
     pollfd timer{stain_looper_fd(), POLLIN, 0};
+    pollfd frame{stain_looper_frame_fd(), POLLIN, 0};
+    CHECK(frame.fd >= 0 && frame.fd != timer.fd);
     CHECK(poll(&timer, 1, 500) == 1 && (timer.revents & POLLIN));
+    CHECK(poll(&frame, 1, 0) == 1 && (frame.revents & POLLIN));
     CHECK(!period && poll_once(0) == ALOOPER_POLL_CALLBACK && period == 16'666'667);
-    CHECK(poll(&timer, 1, 0) == 0);
+    CHECK(poll(&timer, 1, 0) == 0 && poll(&frame, 1, 0) == 0);
     timespec start;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
     AChoreographer_postFrameCallbackDelayed64(c, save, &delayed, 30);
     stain_looper_set_refresh_rate(100.0f);
     CHECK(stain_refresh_rate() == 100.0f);
+    CHECK(frame.fd == stain_looper_frame_fd());
     CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && period == 10'000'000);
     if (!delayed) CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
     CHECK(delayed >= start.tv_sec * 1'000'000'000 + start.tv_nsec + 30'000'000);
@@ -188,9 +233,11 @@ int main() {
     CHECK(stain_looper("AChoreographer_postFrameCallback64"));
     CHECK(!stain_looper("ALooper_unknown"));
     CHECK(!ALooper_forThread() && !AChoreographer_getInstance() && stain_looper_fd() == -1);
+    CHECK(stain_looper_frame_fd() == -1);
     CHECK(poll_once(0) == ALOOPER_POLL_ERROR);
     auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     CHECK(l && ALooper_prepare(0) == l && ALooper_forThread() == l);
+    CHECK(stain_looper_frame_fd() == -1);
     check_wake(l);
     check_ids(l);
     check_callbacks(l);
@@ -203,6 +250,12 @@ int main() {
         check_frames(10'000'000);
     });
     new_owner.join();
+    for (float hz : {60.0f, 100.0f, 144.0f, 240.0f}) {
+        stain_looper_set_refresh_rate(hz);
+        check_input_crosses_tick(l);
+        check_batch();
+    }
+    check_frames(4'166'667);
     for (float invalid : {0.0f, -1.0f, std::numeric_limits<float>::infinity(),
                           std::numeric_limits<float>::quiet_NaN()}) {
         stain_looper_set_refresh_rate(59.94f);

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 #include <thread>
 #include <time.h>
 #include <vector>
@@ -17,7 +18,7 @@ void stain_present() {} // No rendering in this benchmark.
 
 namespace {
 using namespace std::chrono_literals;
-constexpr int events = 200, callbacks = 100, pairs = 4;
+constexpr int events = 200, pairs = 4;
 
 [[noreturn]] void fail(const char* message) {
     std::fprintf(stderr, "stain-latency: %s\n", message);
@@ -31,11 +32,17 @@ int64_t ns(clockid_t clock = CLOCK_MONOTONIC) {
 }
 
 struct Results {
+    int hz;
     std::vector<int64_t> input, timer;
-    int64_t cpu{}, wall{};
+    int64_t cpu{}, wall{}, skipped{};
+
+    explicit Results(int rate) : hz(rate) {
+        input.reserve(events * pairs);
+        timer.reserve(hz * pairs);
+    }
 
     void print(const char* strategy) {
-        std::printf("%-9s main CPU %.2f ms/s", strategy, 1000.0 * cpu / wall);
+        std::printf("%3d Hz %-9s main CPU %.2f ms/s", hz, strategy, 1000.0 * cpu / wall);
         auto report = [](const char* name, auto& samples, int expected) {
             std::sort(samples.begin(), samples.end());
             auto us = [&](int p) { return samples[(p * samples.size() + 99) / 100 - 1] / 1000.; };
@@ -43,8 +50,8 @@ struct Results {
                         expected, us(50), us(95), us(99));
         };
         report("SDL", input, events * pairs);
-        report("callback", timer, callbacks * pairs);
-        std::puts("");
+        report("callback", timer, hz * pairs);
+        std::printf("  skipped ticks %lld\n", static_cast<long long>(skipped));
     }
 };
 
@@ -52,6 +59,7 @@ struct Trial {
     Results& results;
     std::array<std::atomic<int64_t>, events> sent{};
     int received{}, ticks{};
+    int64_t previous{};
 };
 
 void receive(const SDL_Event& event) {
@@ -66,14 +74,23 @@ void receive(const SDL_Event& event) {
 void tick(int64_t frame_time, void* data) {
     auto& trial = *static_cast<Trial*>(data);
     trial.results.timer.push_back(ns() - frame_time);
-    if (++trial.ticks < callbacks)
+    // Dispatch uses the latest tick. Latency alone can hide a missed period.
+    if (trial.previous) {
+        auto hz = trial.results.hz;
+        auto period = (1'000'000'000LL + hz / 2) / hz;
+        auto elapsed = frame_time - trial.previous;
+        if (elapsed <= 0 || elapsed % period) fail("invalid frame interval");
+        trial.results.skipped += elapsed / period - 1;
+    }
+    trial.previous = frame_time;
+    if (++trial.ticks < trial.results.hz)
         AChoreographer_postFrameCallback64(AChoreographer_getInstance(), tick, data);
 }
 
 void run(Results& results, bool wake) {
     Trial trial{results};
     // Start at a tick boundary, draining worker notifications left by sleep.
-    while (!stain_display_wait(stain_looper_fd())) {}
+    while (!stain_display_wait(stain_looper_fd(), stain_looper_frame_fd())) {}
     auto start = std::chrono::steady_clock::now();
     std::thread producer([&] {
         for (int i = 0; i < events; ++i) {
@@ -93,30 +110,40 @@ void run(Results& results, bool wake) {
     while (true) {
         if (!stain_pump() || ALooper_pollOnce(0, nullptr, nullptr, nullptr) == ALOOPER_POLL_ERROR)
             fail("event loop failed");
-        if (trial.received == events && trial.ticks == callbacks) break;
+        if (trial.received == events && trial.ticks == results.hz) break;
         if (std::chrono::steady_clock::now() - start > 10s) fail("incomplete trial");
-        if (wake) stain_display_wait(stain_looper_fd());
+        if (wake) stain_display_wait(stain_looper_fd(), stain_looper_frame_fd());
         else std::this_thread::sleep_for(1ms);
     }
     results.cpu += ns(CLOCK_THREAD_CPUTIME_ID) - cpu;
     results.wall += ns() - wall;
     producer.join();
 }
-} // namespace
 
-int main() {
-    if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE) ||
-        !stain_display(nullptr, nullptr) || !ALooper_prepare(0) || !AChoreographer_getInstance())
-        fail("cannot initialize dummy display or Android timer");
-    stain_looper_set_refresh_rate(100);
-    stain_on_event(receive);
-    Results sleep, wake;
+void compare(int hz) {
+    stain_looper_set_refresh_rate(hz);
+    Results sleep(hz), wake(hz);
     for (int pair = 0; pair < pairs; ++pair) {
         const bool wake_first = pair % 2;
         for (bool ready : {wake_first, !wake_first})
             run(ready ? wake : sleep, ready);
     }
-    stain_display_close();
     sleep.print("sleep 1ms");
     wake.print("on ready");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--rates"))
+        fail("usage: stain-latency [--rates]");
+    if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE) ||
+        !stain_display(nullptr, nullptr) || !ALooper_prepare(0) || !AChoreographer_getInstance())
+        fail("cannot initialize dummy display or Android timer");
+    stain_on_event(receive);
+    if (argc == 2) {
+        for (int hz : {60, 100, 144, 240}) compare(hz);
+    } else {
+        compare(100);
+    }
+    stain_display_close();
 }

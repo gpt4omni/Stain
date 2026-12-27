@@ -1,0 +1,72 @@
+namespace surface
+
+test "native layout uses both physical axes at fractional density" {
+    let target = compute(1281, 719, 1601, 899, 100)
+    assert target.width == 1601 && target.height == 899
+    assert target.scale_x == 1601.0 / 1281.0
+    assert target.scale_y == 899.0 / 719.0
+}
+
+test "pointer ratios follow the rounded target" {
+    let target = compute(1281, 719, 1601, 899, 75)
+    assert target.width == 1201 && target.height == 674
+    assert target.scale_x == 1201.0 / 1281.0
+    assert target.scale_y == 674.0 / 719.0
+}
+
+test "invalid or minimized windows have no usable target" {
+    assert compute(0, 720, 1280, 720, 75).width == 0
+    assert compute(1280, -1, 1280, 720, 75).height == 0
+    assert compute(1280, 720, -1, 720, 75).width == 0
+    let target = compute(1280, 720, 1280, 0, 75)
+    assert target.width == 0 && target.height == 0
+    assert target.scale_x == 1.0 && target.scale_y == 1.0
+}
+
+test "unsupported percentages fall back to native size" {
+    assert compute(640, 480, 1280, 960, 49).width == 1280
+    assert compute(640, 480, 1280, 960, 101).height == 960
+    assert compute(640, 480, 1280, 960, std.i32.MIN).scale_x == 2.0
+    let native = metrics(1280, 960, 101)
+    assert native.width_dp == 1280 && native.height_dp == 960
+    assert native.density == 1.0 && native.dp_per_pixel == 1.0 && native.density_dpi == 160
+}
+
+test "Android dp and direct input retain fractional density at 89 percent" {
+    let target = compute(1100, 716, 1100, 716, 89)
+    assert target.width == 979 && target.height == 637
+    let m = metrics(target.width, target.height, 89)
+    assert m.width_dp == 1100 && m.height_dp == 716
+    assert m.density_dpi == 142 && m.density == 0.89
+    assert 716.0 * (target.scale_y * m.dp_per_pixel) * m.density == 637.0
+}
+
+test "dp rounds ties up and saturates each extent independently" {
+    let m = metrics(2, 0, 80)
+    assert m.width_dp == 3 && m.height_dp == 0
+    let edge = metrics(-1, std.i32.MAX, 50)
+    assert edge.width_dp == 0 && edge.height_dp == std.i32.MAX
+    assert edge.density_dpi == 80 && edge.dp_per_pixel == 2.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_range(percent: i32) {
+    let target = compute(2160, 3840, 2160, 3840, percent)
+    assert target.width == (2160 * percent + 50) / 100
+    assert target.height == (3840 * percent + 50) / 100
+    let edge = compute(1, 1, 1, std.i32.MAX, percent)
+    assert edge.width == 1 && edge.height > 0
+    let odd = compute(1281, 719, 1601, 899, percent)
+    let m = metrics(odd.width, odd.height, percent)
+    assert scaled(m.width_dp, percent) == odd.width && scaled(m.height_dp, percent) == odd.height
+    assert m.density_dpi == (160 * percent + 50) / 100
+    assert scaled(metrics(1, edge.height, percent).height_dp, percent) == edge.height
+}
+
+test "all supported scales preserve at least one pixel without overflow or allocation" {
+    for i in 50..=100 {
+        check_range(i.to_i32())
+    }
+    assert compute(1, 1, 1, std.i32.MAX, 50).height == 1073741824
+    assert compute(1, 1, 1, std.i32.MAX, 100).height == std.i32.MAX
+}

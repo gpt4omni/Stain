@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <pthread.h>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -149,6 +150,68 @@ static void check_temporary_bytes(JNIEnv* e) {
     CHECK(e->GetStringLength(persistent) == 7);
 }
 
+static void check_local_cleanup(JNIEnv* e) {
+    auto text = e->NewStringUTF("x");
+    auto ordinary = e->NewByteArray(1);
+    auto release_ordinary = [&] {
+        e->DeleteLocalRef(nullptr);
+        e->DeleteLocalRef(e->NewLocalRef(ordinary));
+        e->DeleteLocalRef(e->NewLocalRef(text));
+        CHECK(e->GetArrayLength(ordinary) == 1 && e->GetStringLength(text) == 1);
+    };
+    release_ordinary();
+    CHECK(e->PushLocalFrame(1) == JNI_OK);
+    CHECK(e->PopLocalFrame(ordinary) == ordinary);
+    auto first = stain_temporary_byte_array(1, text);
+    auto second = stain_temporary_byte_array(1, text);
+    auto snapshot = stain_local_object(fixture);
+    release_ordinary();
+    e->DeleteLocalRef(first);
+    CHECK(e->GetObjectRefType(first) == JNIInvalidRefType);
+    e->DeleteLocalRef(snapshot);
+    CHECK(e->GetObjectRefType(snapshot) == JNIInvalidRefType);
+    // Last temporary array remains reclaimable after the last snapshot.
+    e->DeleteLocalRef(second);
+    CHECK(e->GetObjectRefType(second) == JNIInvalidRefType);
+
+    snapshot = stain_local_object(fixture);
+    CHECK(e->PushLocalFrame(2) == JNI_OK);
+    // Even an empty child frame can promote a live snapshot into its parent.
+    CHECK(e->PushLocalFrame(1) == JNI_OK);
+    CHECK(e->PopLocalFrame(snapshot) == snapshot);
+    e->DeleteLocalRef(snapshot);
+    auto nested = e->NewLocalRef(snapshot);
+    e->DeleteLocalRef(stain_temporary_byte_array(1, text));
+    e->DeleteLocalRef(nested);
+    e->PopLocalFrame(nullptr);
+    CHECK(e->GetObjectRefType(snapshot) == JNILocalRefType);
+    e->DeleteLocalRef(snapshot);
+    CHECK(e->GetObjectRefType(snapshot) == JNIInvalidRefType);
+    release_ordinary();
+    stain_release_string(text);
+}
+
+// A thread may detach through a pthread destructor after C++ TLS teardown.
+static void check_late_detach(JNIEnv* e, jclass c) {
+    pthread_key_t key;
+    CHECK(!pthread_key_create(&key, [](void* vm) {
+        CHECK(static_cast<JavaVM*>(vm)->DetachCurrentThread() == JNI_OK);
+    }));
+    jobject snapshot{};
+    std::thread worker([&] {
+        auto env = stain_env();
+        CHECK(!pthread_setspecific(key, stain_vm()));
+        CHECK(env->MonitorEnter(c) == JNI_OK);
+        CHECK(env->PushLocalFrame(1) == JNI_OK);
+        snapshot = stain_local_object(fixture);
+    });
+    worker.join();
+    CHECK(!pthread_key_delete(key));
+    CHECK(e->GetObjectRefType(snapshot) == JNIInvalidRefType);
+    CHECK(e->MonitorEnter(c) == JNI_OK);
+    CHECK(e->MonitorExit(c) == JNI_OK);
+}
+
 static void check_data(JNIEnv* e) {
     const jchar chars[] = {'a', 0, 0x07ff, 0x20ac, 0xd83d, 0xde00};
     auto s = e->NewString(chars, 6);
@@ -249,6 +312,8 @@ int main() {
     check_temporary_bytes(e);
     check_interning(e);
     check_threads(e, c);
+    check_local_cleanup(e);
+    check_late_detach(e, c);
     CHECK(!e->DefineClass(fixture, nullptr, nullptr, 0));
     CHECK(e->ExceptionCheck());
     e->ExceptionClear();

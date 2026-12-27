@@ -37,11 +37,36 @@ struct Platform {
     fs::path apk, files, lib, data;
     string version_name;
     std::atomic<Pixels> pixels{};
+    std::atomic<jobject> focused{};
     jint version;
     bool trace;
 } app{};
 
+// Count exact, unimplemented Android SDK calls. Only a category bit
+// reaches the meter. Arguments and return values never enter this path.
+void note_missing_sdk_call(string_view type, string_view name, string_view sig) {
+    using namespace stain::join;
+    const auto current = state.load();
+    if (current.phase != StainFrameState::Phase::Joining) return;
+    static constexpr struct { string_view type, name, sig; Flag flag; } calls[] = {
+        {"android/content/res/AssetManager", "open", "(Ljava/lang/String;)Ljava/io/InputStream;", Resources},
+        {"android/content/res/AssetManager", "open", "(Ljava/lang/String;I)Ljava/io/InputStream;", Resources},
+        {"android/content/res/AssetManager", "list", "(Ljava/lang/String;)[Ljava/lang/String;", Resources},
+        {"android/content/res/Resources", "getIdentifier",
+         "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I", Resources},
+        {"android/view/WindowManager", "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;", Window},
+        {"android/view/WindowMetrics", "getWindowInsets", "()Landroid/view/WindowInsets;", Window}
+    };
+    for (const auto& call : calls) {
+        if (call.type == type && call.name == name && call.sig == sig) {
+            note(call.flag, current.attempt);
+            return;
+        }
+    }
+}
+
 void unsupported(string_view type, string_view name, string_view sig) {
+    if (stain::join::enabled) note_missing_sdk_call(type, name, sig);
     if (!app.trace || type.size() + name.size() + sig.size() > 512) return;
     static std::mutex mutex;
     static std::unordered_set<string> seen;
@@ -130,10 +155,11 @@ jbyteArray string_bytes(JNIEnv* env, jstring source) {
 // The VM owns all framework handles for the host's lifetime.
 jobject singleton(const char* type) {
     static std::mutex mutex;
-    static std::unordered_map<string, jobject> objects;
+    static std::unordered_map<string_view, jobject> objects;
     std::lock_guard lock(mutex);
-    auto& obj = objects[type];
-    if (!obj) obj = stain_object(type);
+    if (auto it = objects.find(type); it != objects.end()) return it->second;
+    auto obj = stain_object(type);
+    objects.emplace(stain_class(obj), obj);
     return obj;
 }
 
@@ -179,16 +205,18 @@ void set_int(JNIEnv* env, jobject obj, const char* name, jint value) {
     env->SetIntField(obj, field(env, obj, name, "I"), value);
 }
 
-// One density-independent pixel per host window pixel.
-void metrics(JNIEnv* env, jobject obj, Pixels pixels) {
+using stain::android::surface_metrics;
+int millimeters(int pixels) { return int(pixels * 25.4 / (160 * surface_metrics().density)); }
+
+void metrics(JNIEnv* env, jobject obj, Pixels pixels, const surface_Metrics& m) {
     if (!obj) return;
     set_int(env, obj, "widthPixels", pixels.width);
     set_int(env, obj, "heightPixels", pixels.height);
-    set_int(env, obj, "densityDpi", 160);
+    set_int(env, obj, "densityDpi", m.density_dpi);
     for (auto name : {"density", "scaledDensity"})
-        env->SetFloatField(obj, field(env, obj, name, "F"), 1.f);
+        env->SetFloatField(obj, field(env, obj, name, "F"), m.density);
     for (auto name : {"xdpi", "ydpi"})
-        env->SetFloatField(obj, field(env, obj, name, "F"), 160.f);
+        env->SetFloatField(obj, field(env, obj, name, "F"), 160.f * m.density);
 }
 
 void frame(JNIEnv* env, jobject rect, Pixels pixels) {
@@ -198,9 +226,32 @@ void frame(JNIEnv* env, jobject rect, Pixels pixels) {
     set_int(env, rect, "bottom", pixels.height);
 }
 
+jint get_int(JNIEnv* env, jobject obj, const char* name) {
+    return env->GetIntField(obj, field(env, obj, name, "I"));
+}
+
+// The host has one resource locale. Reuse its immutable strings across
+// configuration callbacks instead of allocating new VM handles on resize.
+struct ResourceLocale {
+    jstring language, country, name, tag, empty;
+};
+const ResourceLocale& resource_locale(JNIEnv* env) {
+    static const ResourceLocale locale{env->NewStringUTF("en"), env->NewStringUTF("US"),
+                                       env->NewStringUTF("en_US"), env->NewStringUTF("en-US"),
+                                       env->NewStringUTF("")};
+    return locale;
+}
+
+// Only compile-time constants may back permanent string_view keys.
+struct Literal {
+    const char* value;
+    consteval Literal(const char* text) : value(text) {}
+};
+
 struct Service {
     string_view constant;
-    const char *key, *type;
+    Literal key;
+    const char* type;
 };
 constexpr Service services[] = {
     {"CONNECTIVITY_SERVICE", "connectivity", "android/net/ConnectivityManager"},
@@ -332,6 +383,7 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     app.files = files;
     app.lib = libdir;
     app.data = app.files.parent_path();
+    app.focused.store(nullptr);
     stain::join::state.store({});
     stain_java_resize(width, height);
     auto trace = std::getenv("STAIN_JNI_TRACE");
@@ -353,26 +405,35 @@ jobject stain_java_configuration() {
     return singleton("android/content/res/Configuration");
 }
 
+void stain_java_focus(jobject activity) { app.focused.store(activity); }
+
 void stain_java_resize(int width, int height) {
     if (width <= 0 || height <= 0) return;
     Pixels pixels{width, height};
     auto env = stain_env();
     auto obj = stain_java_configuration();
-    set_int(env, obj, "screenWidthDp", width);
-    set_int(env, obj, "screenHeightDp", height);
-    set_int(env, obj, "smallestScreenWidthDp", std::min(width, height));
+    auto m = surface_metrics(width, height);
+    set_int(env, obj, "screenWidthDp", m.width_dp);
+    set_int(env, obj, "screenHeightDp", m.height_dp);
+    set_int(env, obj, "smallestScreenWidthDp", std::min(m.width_dp, m.height_dp));
     set_int(env, obj, "orientation", width > height ? 2 : 1);
-    set_int(env, obj, "densityDpi", 160);
+    set_int(env, obj, "densityDpi", m.density_dpi);
     set_int(env, obj, "touchscreen", 3);
     set_int(env, obj, "keyboard", 2);
     set_int(env, obj, "keyboardHidden", 1);
     set_int(env, obj, "hardKeyboardHidden", 1);
     set_int(env, obj, "navigation", 1);
     set_int(env, obj, "navigationHidden", 2);
-    set_int(env, obj, "screenLayout", stain::android::screen_size_class(width, height));
+    constexpr jint layout_ltr = 0x40; // SCREENLAYOUT_LAYOUTDIR_LTR for the en-US resource locale.
+    set_int(env, obj, "screenLayout", layout_ltr | stain::android::screen_size_class(m.width_dp, m.height_dp));
     set_int(env, obj, "uiMode", 1);
+    // Configuration.setToDefaults() uses these values for unspecified qualifiers.
+    set_int(env, obj, "colorMode", 0);
+    set_int(env, obj, "mcc", 0);
+    set_int(env, obj, "mnc", 0);
+    set_int(env, obj, "fontWeightAdjustment", std::numeric_limits<jint>::max());
     env->SetFloatField(obj, field(env, obj, "fontScale", "F"), 1.f);
-    metrics(env, singleton("android/util/DisplayMetrics"), pixels);
+    metrics(env, singleton("android/util/DisplayMetrics"), pixels, m);
     frame(env, singleton("android/graphics/Rect"), pixels);
     app.pixels.store(pixels);
 }
@@ -380,6 +441,15 @@ void stain_java_resize(int width, int height) {
 jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char* method,
                   const char* signature, const jvalue* args) {
     const string_view type(slash_class), name(method), sig(signature);
+    // Reuse immutable VM handles. Runtime values and paths stay separate.
+    auto fixed = [env](Literal key) {
+        static std::mutex mutex;
+        static std::unordered_map<string_view, jstring> strings;
+        std::lock_guard lock(mutex);
+        auto& handle = strings[key.value];
+        if (!handle) handle = env->NewStringUTF(key.value);
+        return ref(handle);
+    };
     auto text = [env](const string& str) { return ref(env->NewStringUTF(str.c_str())); };
     auto one = [](const char* cls) { return ref(singleton(cls)); };
     auto arg = [args](size_t index = 0) { return args ? args[index].l : nullptr; };
@@ -436,11 +506,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "nanoTime") return {.j = nanos(CLOCK_MONOTONIC)};
         if (name == "getProperty") {
             auto key = utf(env, arg());
-            if (key == "os.arch") return text("x86_64");
-            if (key == "os.name") return text("Linux");
-            if (key == "file.separator") return text("/");
-            if (key == "path.separator") return text(":");
-            if (key == "line.separator") return text("\n");
+            if (key == "os.arch") return fixed("x86_64");
+            if (key == "os.name") return fixed("Linux");
+            if (key == "file.separator") return fixed("/");
+            if (key == "path.separator") return fixed(":");
+            if (key == "line.separator") return fixed("\n");
             if (key == "java.io.tmpdir") return text(app.data / "cache");
             if (sig.starts_with("(Ljava/lang/String;Ljava/lang/String;)")) return ref(arg(1));
             return none;
@@ -502,18 +572,20 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         type == "android/net/NetworkInfo") return network_query(env, obj, type, name, sig, args);
     if (type == "android/content/Context" || type == "android/content/ContextWrapper" ||
         type == "android/app/Application" || type.ends_with("Activity")) {
+        if (name == "hasWindowFocus" && sig == "()Z" && type.ends_with("Activity"))
+            return boolean(obj && obj == app.focused.load());
         for (const auto& service : services)
-            if (name == service.constant) return text(service.key);
+            if (name == service.constant) return fixed(service.key);
         if (name == "getSystemService") {
             if (!arg()) return none;
             bool by_class = sig.starts_with("(Ljava/lang/Class;)");
             string key = by_class ? stain_class(arg()) : utf(env, arg());
             for (const auto& s : services)
-                if (key == (by_class ? s.type : s.key)) return one(s.type);
+                if (key == (by_class ? s.type : s.key.value)) return one(s.type);
             return none;
         }
         if (name == "getApplicationContext" || name == "getApplication") return one("android/app/Application");
-        if (name == "getPackageName") return text(package);
+        if (name == "getPackageName") return fixed(package);
         if (name == "getPackageCodePath" || name == "getPackageResourcePath") return text(app.apk);
         if (name == "getAssets") return ref(stain_java_assets());
         if (name == "getResources") return one("android/content/res/Resources");
@@ -545,20 +617,32 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "checkSelfPermission" || name == "checkCallingOrSelfPermission") return integer(-1);
     }
     if (name == "getClassLoader" && sig == "()Ljava/lang/ClassLoader;") return one("java/lang/ClassLoader");
+    if (type == "android/content/pm/PackageManager" && name == "getResourcesForApplication") {
+        if (sig == "(Ljava/lang/String;)Landroid/content/res/Resources;") {
+            if (utf(env, arg()) == package) return one("android/content/res/Resources");
+        } else if (sig == "(Landroid/content/pm/ApplicationInfo;)Landroid/content/res/Resources;") {
+            if (arg() == singleton("android/content/pm/ApplicationInfo")) return one("android/content/res/Resources");
+        } else {
+            unsupported(type, name, sig);
+            return none;
+        }
+        env->ThrowNew(env->FindClass("android/content/pm/PackageManager$NameNotFoundException"), nullptr);
+        return none;
+    }
     if (type == "android/content/pm/PackageManager" && sig.starts_with("(Ljava/lang/String;")) {
         if (utf(env, arg()) != package) return none;
         if (name == "getPackageInfo") return one("android/content/pm/PackageInfo");
         if (name == "getApplicationInfo") return one("android/content/pm/ApplicationInfo");
     }
     if (type == "android/content/pm/PackageInfo") {
-        if (name == "packageName") return text(package);
+        if (name == "packageName") return fixed(package);
         if (name == "versionName") return app.version_name.empty() ? none : text(app.version_name);
         if (name == "versionCode") return integer(app.version);
         if (name == "getLongVersionCode") return {.j = app.version};
         if (name == "applicationInfo") return one("android/content/pm/ApplicationInfo");
     }
     if (type == "android/content/pm/ApplicationInfo") {
-        if (name == "packageName") return text(package);
+        if (name == "packageName") return fixed(package);
         if (name == "dataDir") return text(app.data);
         if (name == "sourceDir" || name == "publicSourceDir") return text(app.apk);
         if (name == "nativeLibraryDir") return text(app.lib);
@@ -570,13 +654,54 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "getConfiguration") return ref(stain_java_configuration());
         if (name == "getDisplayMetrics") return one("android/util/DisplayMetrics");
     }
+    if (type == "android/content/res/Configuration" && name == "getLayoutDirection" && sig == "()I") {
+        constexpr jint direction_mask = 0xc0, layout_rtl = 0x80;
+        return integer((get_int(env, obj, "screenLayout") & direction_mask) == layout_rtl ? 1 : 0);
+    }
+    // Match the single en_US resource locale exposed by AConfiguration.
+    if (type == "android/content/res/Configuration" && obj == stain_java_configuration()) {
+        if (name == "getLocales" && sig == "()Landroid/os/LocaleList;") return one("android/os/LocaleList");
+        if (name == "locale" && sig == "Ljava/util/Locale;") return one("java/util/Locale");
+    }
+    if (type == "android/os/LocaleList") {
+        if ((name == "getDefault" || name == "getAdjustedDefault") && sig == "()Landroid/os/LocaleList;")
+            return one("android/os/LocaleList");
+        if (obj == singleton("android/os/LocaleList")) {
+            if (name == "size" && sig == "()I") return integer(1);
+            if (name == "isEmpty" && sig == "()Z") return boolean(false);
+            if (name == "get" && sig == "(I)Ljava/util/Locale;" && args)
+                return args[0].i == 0 ? one("java/util/Locale") : none;
+            if (name == "toLanguageTags" && sig == "()Ljava/lang/String;") return ref(resource_locale(env).tag);
+        }
+    }
+    if (type == "java/util/Locale") {
+        if (name == "getDefault" && sig == "()Ljava/util/Locale;") return one("java/util/Locale");
+        if (obj == singleton("java/util/Locale") && sig == "()Ljava/lang/String;") {
+            const auto& locale = resource_locale(env);
+            if (name == "getLanguage") return ref(locale.language);
+            if (name == "getCountry") return ref(locale.country);
+            if (name == "getScript" || name == "getVariant") return ref(locale.empty);
+            if (name == "toString") return ref(locale.name);
+            if (name == "toLanguageTag") return ref(locale.tag);
+        }
+    }
     if (type == "android/view/WindowManager" && name == "getDefaultDisplay")
         return one("android/view/Display");
-    if (type == "android/view/WindowManager" && name == "getCurrentWindowMetrics")
-        return one("android/view/WindowMetrics");
+    if (type == "android/view/WindowManager" && name == "getCurrentWindowMetrics") {
+        // Capture the pair together, independently of the live SurfaceHolder frame.
+        auto pixels = app.pixels.load();
+        auto snapshot = stain_local_object("android/view/WindowMetrics");
+        set_int(env, snapshot, "width", pixels.width);
+        set_int(env, snapshot, "height", pixels.height);
+        return ref(snapshot);
+    }
     if (type == "android/view/WindowMetrics") {
-        if (name == "getBounds") return one("android/graphics/Rect");
-        if (name == "getDensity") return {.f = 1.f};
+        if (name == "getBounds") {
+            auto rect = stain_local_object("android/graphics/Rect");
+            frame(env, rect, {get_int(env, obj, "width"), get_int(env, obj, "height")});
+            return ref(rect);
+        }
+        if (name == "getDensity") return {.f = surface_metrics().density};
     }
     if (type == "android/view/SurfaceView" && name == "getHolder")
         return one("android/view/SurfaceHolder");
@@ -585,14 +710,14 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "getSurfaceFrame") return one("android/graphics/Rect");
     }
     if (type == "android/graphics/Rect" && (name == "width" || name == "height")) {
-        auto edge = [&](const char* label) {
-            return env->GetIntField(obj, field(env, obj, label, "I"));
-        };
-        return integer(name == "width" ? edge("right") - edge("left") : edge("bottom") - edge("top"));
+        return integer(name == "width" ? get_int(env, obj, "right") - get_int(env, obj, "left")
+                                       : get_int(env, obj, "bottom") - get_int(env, obj, "top"));
     }
     if (type == "android/hardware/display/DisplayManager" && name == "getDisplay" && args)
         return args[0].i == 0 ? one("android/view/Display") : none;
     if (type == "android/view/Window" && name == "getDecorView") return one("android/view/View");
+    if (type == "android/view/View" && name == "hasWindowFocus" && sig == "()Z")
+        return boolean(obj == singleton("android/view/View") && app.focused.load());
     if (type == "android/view/Display" && name == "getRefreshRate" && sig == "()F")
         return {.f = stain_refresh_rate()};
     if (type == "android/view/Display" || type == "android/view/View" ||
@@ -603,10 +728,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "getDisplayId" || name == "getRotation") return integer(0);
         if (name == "getDisplay") return one("android/view/Display");
         if (name == "getMetrics" || name == "getRealMetrics") {
-            metrics(env, arg(), pixels);
+            metrics(env, arg(), pixels, surface_metrics(pixels.width, pixels.height));
             return none;
         }
-        if (name == "getWindowVisibleDisplayFrame" && arg()) {
+        if (sig == "(Landroid/graphics/Rect;)V" && arg() &&
+            (name == "getWindowVisibleDisplayFrame" || (type == "android/view/Display" && name == "getRectSize"))) {
             frame(env, arg(), pixels);
             return none;
         }
@@ -618,25 +744,26 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     if (type == "android/os/Build$VERSION") {
         if (name == "SDK_INT") return integer(stain::android::sdk);
-        if (name == "SDK") return text(stain::android::sdk_text);
-        if (name == "RELEASE") return text(stain::android::release);
+        if (name == "SDK") return fixed(stain::android::sdk_text);
+        if (name == "RELEASE") return fixed(stain::android::release);
     }
     if (type == "android/os/Build") {
-        if (name == "CPU_ABI") return text("x86_64");
-        if (name == "MODEL" || name == "DEVICE") return text("Linux x86_64");
-        if (name == "BRAND" || name == "MANUFACTURER" || name == "PRODUCT") return text("Stain");
+        if (name == "CPU_ABI") return fixed("x86_64");
+        if (name == "MODEL" || name == "DEVICE") return fixed("Linux x86_64");
+        if (name == "BRAND" || name == "MANUFACTURER" || name == "PRODUCT") return fixed("Stain");
         if (name == "SUPPORTED_ABIS" || name == "SUPPORTED_64_BIT_ABIS")
-            return ref(env->NewObjectArray(1, env->FindClass("java/lang/String"), text("x86_64").l));
+            return ref(env->NewObjectArray(1, env->FindClass("java/lang/String"), fixed("x86_64").l));
         if (name == "SUPPORTED_32_BIT_ABIS")
             return ref(env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr));
     }
     // No Android account has been selected on startup.
     if (type == "com/roblox/engine/jni/user/NativeUserJavaInterface") {
-        if(sig=="()Ljava/lang/String;") return text("");
+        if(sig=="()Ljava/lang/String;") return ref(resource_locale(env).empty);
         if(name=="getUserId") return {.j=0};
         if(name=="getIsUnder13") return boolean(true);
     }
-    if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && name=="getLocale") return text("en_US");
+    if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && name == "getLocale")
+        return ref(resource_locale(env).name);
     if (type == "com/roblox/universalapp/logging/LoggingProtocol" && name=="getProcessTimestamp") {
         timespec ts{};
         clock_gettime(CLOCK_MONOTONIC,&ts);
@@ -666,40 +793,39 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
     }
     using Phase = StainFrameState::Phase;
-    auto& timing = stain::join::state;
     // Only callback order is relevant to timing. The menu sends a load
     // notification too, so only a pending attempt may become gameplay.
     if (sig == "(J)V" && ((helper && name == "gameActivity_onGameLoaded") ||
                          (gl && name == "gameLoadedCallback"))) {
-        auto state = timing.load();
+        auto state = stain::join::state.load();
         const auto attempt = state.attempt;
         while (state.phase == Phase::Joining && state.attempt == attempt) {
-            if (timing.compare_exchange_weak(state, {Phase::Game, state.flags, attempt})) break;
+            if (stain::join::transition(state, {Phase::Game, state.flags, attempt})) break;
         }
         return none;
     }
     const bool failed = gl && name == "exitGameWithError" && sig == "(I)V";
     if (failed || (helper && name == "gameActivity_onExperienceStop" && sig == "(D)V") ||
         (gl && name == "gameDidLeave" && sig == "()V")) {
-        auto state = timing.load();
+        auto state = stain::join::state.load();
         const auto attempt = state.attempt;
         const auto result = failed ? Phase::Failed : Phase::Left;
         while (state.phase == Phase::Joining || state.phase == Phase::Game ||
                (failed && state.phase == Phase::Left)) {
-            if (timing.compare_exchange_weak(state, {result, state.flags, attempt}) || state.attempt != attempt) break;
+            if (stain::join::transition(state, {result, state.flags, attempt}) || state.attempt != attempt) break;
         }
         return none;
     }
     if (helper) {
         if (name == "gameActivity_onAppReady" && sig == "(Ljava/lang/String;)V") {
             StainFrameState startup{};
-            timing.compare_exchange_strong(startup, {Phase::Menu});
+            stain::join::state.compare_exchange_strong(startup, {Phase::Menu});
             return none;
         }
         if (name == "gameActivity_onExperienceStart" && sig == "()V") {
-            auto state = timing.load();
+            auto state = stain::join::state.load();
             while (state.phase != Phase::Startup) {
-                if (timing.compare_exchange_weak(state, {Phase::Joining, 0, state.attempt + 1})) break;
+                if (stain::join::transition(state, {Phase::Joining, 0, state.attempt + 1})) break;
             }
             return none;
         }
@@ -720,36 +846,36 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "deviceParams") return one("com/roblox/engine/jni/model/DeviceParams");
         if (name == "platformParams") return one("com/roblox/engine/jni/model/PlatformParams");
         if (name == "surface") return ref(stain_java_surface());
-        if (name == "baseURL") return text("https://www.roblox.com/");
-        if (name == "userAgent") return text("Stain (Linux x86_64)");
+        if (name == "baseURL") return fixed("https://www.roblox.com/");
+        if (name == "userAgent") return fixed("Stain (Linux x86_64)");
         if (name == "buildVariant" || name == "appStarterPlace" ||
-            name == "appStarterScript" || name == "selectedTheme") return text("");
+            name == "appStarterScript" || name == "selectedTheme") return ref(resource_locale(env).empty);
         if (name == "isTablet" || name == "isVrDevice" || name == "isPotato" ||
             name == "pioneerPlaceId" || name == "vrContext") return none;
     }
     if (type == "com/roblox/engine/jni/model/PlatformParams") {
         if (name == "assetFolderPath") return text(app.apk.parent_path() / "resources/content/");
-        if (name == "dpiScale") return {.f = 1.f};
+        if (name == "dpiScale") return {.f = surface_metrics().density};
         if (name == "isKeyboardDevice" || name == "isMouseDevice") return boolean(true);
         if (name == "isTouchDevice") return boolean(true);
-        if (name == "viewportWidthMm") return integer(app.pixels.load().width * 25.4 / 160);
-        if (name == "viewportHeightMm") return integer(app.pixels.load().height * 25.4 / 160);
+        if (name == "viewportWidthMm") return integer(millimeters(app.pixels.load().width));
+        if (name == "viewportHeightMm") return integer(millimeters(app.pixels.load().height));
     }
     if (type == "com/roblox/engine/jni/model/DeviceParams" ||
         type == "com/roblox/engine/jni/model/DeviceStaticParams") {
-        if (name == "osVersion") return text(stain::android::sdk_text);
+        if (name == "osVersion") return fixed(stain::android::sdk_text);
         if (name == "appVersion") return text(app.version_name);
-        if (name == "country") return text("US");
-        if (name == "manufacturer") return text("Stain");
-        if (name == "socModel") return text("x86_64");
+        if (name == "country") return ref(resource_locale(env).country);
+        if (name == "manufacturer") return fixed("Stain");
+        if (name == "socModel") return fixed("x86_64");
         if (name == "cpu64Bit") return boolean(true);
         if (name == "networkType") {
             auto transport = stain::default_link().transport;
-            if (transport == stain::Transport::Wifi) return text("wifi");
-            if (transport == stain::Transport::Ethernet) return text("ethernet");
-            return text("");
+            if (transport == stain::Transport::Wifi) return fixed("wifi");
+            if (transport == stain::Transport::Ethernet) return fixed("ethernet");
+            return ref(resource_locale(env).empty);
         }
-        if (name == "appBuildVariant") return text("");
+        if (name == "appBuildVariant") return ref(resource_locale(env).empty);
         auto pixels = app.pixels.load();
         if (name == "displayResolution")
             return text(std::to_string(pixels.width) + "x" + std::to_string(pixels.height));
@@ -757,8 +883,8 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "displayPhysicalHeightPixels") return integer(pixels.height);
         if (name == "memoryClass" || name == "largeMemoryClass") return integer(512);
         if (name.starts_with("lowMemoryKiller")) return none;
-        if (name == "deviceName") return text("Linux x86_64");
-        if (name == "deviceSku" || name == "testDeviceName") return text("");
+        if (name == "deviceName") return fixed("Linux x86_64");
+        if (name == "deviceSku" || name == "testDeviceName") return ref(resource_locale(env).empty);
         if (name == "deviceTotalMemoryMB" || name == "isLowRamDevice") {
             auto pages = sysconf(_SC_PHYS_PAGES);
             auto size = sysconf(_SC_PAGESIZE);
@@ -767,6 +893,6 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
     }
     if (name != "<init>" || sig != "()V") unsupported(type, name, sig);
-    if (type.starts_with("com/roblox/") && (sig=="Ljava/lang/String;" || sig.ends_with(")Ljava/lang/String;"))) return text("");
+    if (type.starts_with("com/roblox/") && (sig=="Ljava/lang/String;" || sig.ends_with(")Ljava/lang/String;"))) return ref(resource_locale(env).empty);
     return none;
 }

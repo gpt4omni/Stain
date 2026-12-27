@@ -8,7 +8,11 @@ Terminal=false
 Categories=Game;
 Keywords=Roblox;
 StartupWMClass=stain
-Actions=meter;sync;
+Actions=scale75;meter;sync;
+
+[Desktop Action scale75]
+Name=Play at 75% render scale
+Exec="@STAIN@" play --scale 75
 
 [Desktop Action meter]
 Name=Play and record frame statistics

@@ -8,6 +8,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -74,6 +75,7 @@ struct AChoreographer {
     int timer = -1;
     int64_t period = 0;  // Read under either lock, updated under both.
     std::mutex mutex;
+    int64_t next_tick = 0;
     std::vector<Frame> frames;
     // Serialize unregistration with delivery, allowing self-unregistration.
     std::recursive_mutex listeners_mutex;
@@ -86,9 +88,9 @@ struct AChoreographer {
     // Keep requests in monotonic time so a mode change can reschedule the
     // next tick without rounding a delayed request to the old display rate.
     void arm() {
-        const auto target = (frames.front().earliest / period + 1) * period;
+        next_tick = (frames.front().earliest / period + 1) * period;
         itimerspec spec{};
-        spec.it_value = {target / second, target % second};
+        spec.it_value = {next_tick / second, next_tick % second};
         timerfd_settime(timer, TFD_TIMER_ABSTIME, &spec, nullptr);
     }
 
@@ -118,14 +120,21 @@ struct AChoreographer {
         }
     }
 
-    bool dispatch() {
-        std::vector<Frame> due;
+    bool dispatch(bool ready) {
         std::unique_lock lock(mutex);
+        if (!ready && (frames.empty() || now_ns() < next_tick)) return false;
         if (!consume(timer)) return false;
         const AChoreographerFrameCallbackData info{now_ns() / period * period, period};
         auto end = std::lower_bound(frames.begin(), frames.end(), info.timestamp,
                                     [](const Frame& f, int64_t t) { return f.earliest < t; });
-        due.assign(frames.begin(), end);
+        // Keep common batches on the stack. Dispatch can reenter the looper
+        // or post more frames, so the snapshot must belong to this call.
+        Frame local[4];
+        auto count = static_cast<size_t>(end - frames.begin());
+        std::unique_ptr<Frame[]> overflow;
+        if (count > std::size(local)) overflow = std::make_unique_for_overwrite<Frame[]>(count);
+        std::span due(overflow ? overflow.get() : local, count);
+        std::copy(frames.begin(), end, due.begin());
         frames.erase(frames.begin(), end);
         if (!frames.empty()) arm();
         lock.unlock();
@@ -221,6 +230,10 @@ int stain_looper_fd() {
     return current ? current->epoll : -1;
 }
 
+int stain_looper_frame_fd() {
+    return current && current->choreographer ? current->choreographer->timer : -1;
+}
+
 ALooper* ALooper_prepare(int opts) {
     if (!current) {
         auto l = std::make_unique<ALooper>();
@@ -313,8 +326,10 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
                 l->remove(number, key);
         }
     }
-    // Handle input callbacks before presenting the next frame.
-    if (frame && l->choreographer->dispatch()) callbacks = true;
+    // An input callback may span a deadline after epoll took its snapshot.
+    // Deliver that tick before the host goes back to sleep.
+    if ((frame || callbacks) && l->choreographer && l->choreographer->dispatch(frame))
+        callbacks = true;
     if (int ident = take_pending(); ident >= 0) return ident;
     return callbacks ? ALOOPER_POLL_CALLBACK : ALOOPER_POLL_WAKE;
 }

@@ -1,4 +1,5 @@
 #include "input.h"
+#include "display.h"
 #include "jni_vm.h"
 
 #include <SDL3/SDL.h>
@@ -121,7 +122,14 @@ struct Pointer {
 struct Motion {
     jlong down;
     jint buttons, count;
+    // Retain window coordinates (mouse) or normalized positions (touch).
+    // Every finger, including stationary ones, shares the event's transform.
     std::array<Pointer, 8> points; // GameActivity's default pointer limit
+    SDL_FPoint scale;
+
+    SDL_FPoint position(int i) const {
+        return {points[i].x * scale.x, points[i].y * scale.y};
+    }
 };
 
 struct Event {
@@ -230,15 +238,23 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
     if (!down) key = {};
 }
 
-float density(SDL_WindowID id) {
-    SDL_Window* window = id ? SDL_GetWindowFromID(id) : nullptr;
-    float scale = window ? SDL_GetWindowPixelDensity(window) : 0;
-    return scale > 0 ? scale : 1.f;
+SDL_FPoint mouse_scale(bool direct) {
+    const auto size = stain_window_size();
+    // Direct engine callbacks use density-independent units. Android
+    // MotionEvent coordinates (including touch) remain surface pixels.
+    const float factor = direct ? size.dp_per_pixel : 1.f;
+    return {size.scale_x * factor, size.scale_y * factor};
 }
 
-void mouse_position(float x, float y, float scale) {
+SDL_FPoint touch_scale() {
+    const auto size = stain_window_size();
+    return {float(size.pixel_width), float(size.pixel_height)};
+}
+
+void mouse_position(float x, float y, bool direct) {
     mouse.count = 1;
-    mouse.points[0] = {0, x * scale, y * scale, mouse.buttons ? 1.f : 0.f, 0, 0};
+    mouse.scale = mouse_scale(direct);
+    mouse.points[0] = {0, x, y, mouse.buttons ? 1.f : 0.f, 0, 0};
 }
 
 void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
@@ -257,9 +273,9 @@ void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     }
     if (down) mouse.buttons |= button;
     else mouse.buttons &= ~button;
-    mouse_position(e.x, e.y, density(e.windowID));
+    mouse_position(e.x, e.y, direct != nullptr);
     if (direct) {
-        const auto& p = mouse.points[0];
+        const auto p = mouse.position(0);
         direct->button(stain_env(), direct->input, p.x, p.y, down,
                        std::countr_zero(static_cast<unsigned>(button)));
         if (!mouse.buttons) mouse.down = 0;
@@ -280,14 +296,12 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
     while (i < touch.count && (points[i].touch != e.touchID || points[i].finger != e.fingerID)) ++i;
     bool down = e.type == SDL_EVENT_FINGER_DOWN;
     if (down != (i == touch.count) || i == int(points.size())) return;
+    touch.scale = touch_scale();
     if (e.type == SDL_EVENT_FINGER_CANCELED) {
         target.motion(touch, Cancel);
         touch = {};
         return;
     }
-    SDL_Window* window = SDL_GetWindowFromID(e.windowID);
-    int w, h;
-    if (!window || !SDL_GetWindowSizeInPixels(window, &w, &h)) return;
     if (down) {
         // Android pointer indices compact after an up, IDs stay fixed.
         jint id = 0;
@@ -298,8 +312,8 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
         ++touch.count;
     }
     auto& p = points[i];
-    p.x = e.x * w;
-    p.y = e.y * h;
+    p.x = e.x;
+    p.y = e.y;
     p.pressure = e.pressure;
     if (down) target.motion(touch, i ? PointerDown | (i << 8) : Down);
     else if (e.type == SDL_EVENT_FINGER_UP) {
@@ -326,23 +340,27 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_MOUSE_MOTION: {
         const auto& m = event.motion;
         if (m.which == SDL_TOUCH_MOUSEID) return;
-        float scale = density(m.windowID);
-        mouse_position(m.x, m.y, scale);
-        if (auto* api = target.pointer()) {
-            const auto& p = mouse.points[0];
-            api->move(stain_env(), api->input, p.x, p.y, m.xrel * scale, m.yrel * scale);
+        const auto* api = target.pointer();
+        mouse_position(m.x, m.y, api != nullptr);
+        // Captured drags may leave the window. Preserve SDL's signed deltas
+        // independently of changes to the absolute position or surface size.
+        const float dx = m.xrel * mouse.scale.x, dy = m.yrel * mouse.scale.y;
+        if (api) {
+            const auto p = mouse.position(0);
+            api->move(stain_env(), api->input, p.x, p.y, dx, dy);
             return;
         }
-        target.motion(mouse, mouse.buttons ? Move : HoverMove, 0, m.xrel * scale, m.yrel * scale);
+        target.motion(mouse, mouse.buttons ? Move : HoverMove, 0, dx, dy);
         break;
     }
     case SDL_EVENT_MOUSE_WHEEL: {
         const auto& w = event.wheel;
         if (w.which == SDL_TOUCH_MOUSEID) return;
         float sign = w.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f;
-        mouse_position(w.mouse_x, w.mouse_y, density(w.windowID));
-        if (auto* api = target.pointer()) {
-            const auto& p = mouse.points[0];
+        const auto* api = target.pointer();
+        mouse_position(w.mouse_x, w.mouse_y, api != nullptr);
+        if (api) {
+            const auto p = mouse.position(0);
             if (w.y) api->wheel(stain_env(), api->input, p.x, p.y, w.y * sign);
             return;
         }
@@ -356,6 +374,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         finger(target, event.tfinger);
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+    case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_DESTROYED:
         modifiers = 0;
@@ -364,14 +383,19 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
             keys[i] = {};
         }
         if (mouse.buttons) {
-            if (auto* api = target.pointer()) {
-                const auto& p = mouse.points[0];
+            const auto* api = target.pointer();
+            mouse.scale = mouse_scale(api != nullptr);
+            if (api) {
+                const auto p = mouse.position(0);
                 for (int button = 0; button < 3; ++button)
                     if (mouse.buttons & (1 << button))
                         api->button(stain_env(), api->input, p.x, p.y, JNI_FALSE, button);
             } else target.motion(mouse, Cancel);
         }
-        if (touch.count) target.motion(touch, Cancel);
+        if (touch.count) {
+            touch.scale = touch_scale();
+            target.motion(touch, Cancel);
+        }
         mouse = touch = {};
         break;
     }
@@ -416,13 +440,13 @@ bool stain_input_call(jobject receiver, const char* name, const char* signature,
             const auto& p = m.points[index];
             if (method == "getPointerId") result.i = p.id;
             else if (method == "getToolType") result.i = e.source == Mouse ? 3 : 1;
-            else if (method == "getX" || method == "getRawX") result.f = p.x;
-            else if (method == "getY" || method == "getRawY") result.f = p.y;
+            else if (method == "getX" || method == "getRawX") result.f = m.position(index).x;
+            else if (method == "getY" || method == "getRawY") result.f = m.position(index).y;
             else if (method == "getPressure") result.f = p.pressure;
             else if (axis && args) {
                 switch (args[0].i) {
-                case 0: result.f = p.x; break;
-                case 1: result.f = p.y; break;
+                case 0: result.f = m.position(index).x; break;
+                case 1: result.f = m.position(index).y; break;
                 case 2: result.f = p.pressure; break;
                 case 9: result.f = e.vscroll; break;
                 case 10: result.f = e.hscroll; break;
