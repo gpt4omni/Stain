@@ -110,6 +110,29 @@ void check_callbacks(ALooper* l) {
     close(counter);
 }
 
+void check_close_callbacks(ALooper* l) {
+    ALooper_wake(l);
+    stain_looper_dispatch_on_close();
+    CHECK(poll_once(0) == ALOOPER_POLL_WAKE);
+
+    int calls = 0, frames = 0;
+    auto keep_ready = [](int, int, void* data) {
+        ++*static_cast<int*>(data);
+        return 1;
+    };
+    int counter = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(counter >= 0 && ALooper_addFd(l, counter, 0, ALOOPER_EVENT_INPUT, keep_ready, &calls) == 1);
+    AChoreographer_postFrameCallback64(AChoreographer_getInstance(),
+        [](int64_t, void* data) { ++*static_cast<int*>(data); }, &frames);
+    pollfd timer{stain_looper_frame_fd(), POLLIN, 0};
+    CHECK(poll(&timer, 1, 500) == 1 && (timer.revents & POLLIN));
+    stain_looper_dispatch_on_close();
+    CHECK(calls == 1 && frames == 0);
+    CHECK(ALooper_removeFd(l, counter) == 1);
+    close(counter);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && frames == 1);
+}
+
 void check_input_crosses_tick(ALooper* looper) {
     int counter = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
     CHECK(counter >= 0);
@@ -235,12 +258,15 @@ int main() {
     CHECK(!ALooper_forThread() && !AChoreographer_getInstance() && stain_looper_fd() == -1);
     CHECK(stain_looper_frame_fd() == -1);
     CHECK(poll_once(0) == ALOOPER_POLL_ERROR);
+    stain_looper_dispatch_on_close();
+    CHECK(!ALooper_forThread());
     auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
     CHECK(l && ALooper_prepare(0) == l && ALooper_forThread() == l);
     CHECK(stain_looper_frame_fd() == -1);
     check_wake(l);
     check_ids(l);
     check_callbacks(l);
+    check_close_callbacks(l);
     CHECK(stain_refresh_rate() == 60.0f);
     check_frames(16'666'667);
     check_mode_change();

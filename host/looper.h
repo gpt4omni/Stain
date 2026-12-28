@@ -10,6 +10,9 @@ int stain_looper_fd();
 // Borrowed until the thread's looper is destroyed. Poll only, never read.
 // Returns -1 until this thread has requested a choreographer.
 int stain_looper_frame_fd();
+// One nonblocking batch of registered fd callbacks before surface teardown.
+// Do not dispatch frames or consume wakeups and non-callback identifiers.
+void stain_looper_dispatch_on_close();
 
 // SDL reports zero for unknown modes. Share the normalized rate with Java.
 namespace stain {

@@ -36,7 +36,7 @@ struct Activity {
     jobject self, surface, observer;
     jstring activity_name;
     jlong code;
-    bool started, resumed, has_surface, focused, ready, retried;
+    bool initialized, started, resumed, has_surface, focused, ready, retried;
     unsigned surface_events;
     int width, height;
 
@@ -356,6 +356,7 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
         stain_activity_stop();
         return 1;
     }
+    app.initialized = true;
     stain_on_event(event);
 
     return 0;
@@ -402,7 +403,13 @@ void stain_activity_stop() {
     }
     stain_ime_blur();
     stain_ime_present(false);
-    if (app.resumed) transition("Paused", app.pause);
+    // Closing the window ends the event loop before its next poll. Give
+    // work already queued by the activity or its pause callback one turn.
+    bool paused = !app.resumed || transition("Paused", app.pause);
+    if (paused && app.initialized && app.has_surface && !app.env->ExceptionCheck()) {
+        stain_looper_dispatch_on_close();
+        succeeded("activity close callback");
+    }
     if (app.has_surface) app.destroy_surface(app.env, app.self, app.code);
     if (app.started) transition("Stopped", app.stop);
     if (app.observer) notify("nativeOnPreDestroyed");

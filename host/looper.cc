@@ -176,6 +176,7 @@ void stain_looper_set_refresh_rate(float hz) {
 }
 
 struct ALooper {
+    using Batch = epoll_event[32];
     struct Registration {
         uint64_t key;
         int ident;
@@ -215,6 +216,19 @@ struct ALooper {
         if (epoll_ctl(epoll, EPOLL_CTL_DEL, fd, nullptr) < 0 && errno != EBADF && errno != ENOENT)
             return -1;
         return 1;
+    }
+
+    bool dispatch_fd(const epoll_event& event, bool queue_ids) {
+        uint64_t key = event.data.u64;
+        Registration r;
+        if (!lookup(key, r)) return false;
+        if (!r.callback) {
+            if (queue_ids) pending.push_back(event);
+            return false;
+        }
+        int number = static_cast<int>(key);
+        if (!r.callback(number, android_events(event.events), r.data)) remove(number, key);
+        return true;
     }
 };
 
@@ -278,6 +292,19 @@ int ALooper_removeFd(ALooper* l, int fd) {
     return l ? l->remove(fd) : -1;
 }
 
+void stain_looper_dispatch_on_close() {
+    auto* l = current.get();
+    if (!l) return;
+    // Take a single snapshot. A callback may leave its fd readable or
+    // enqueue more work, neither of which should prolong shutdown.
+    ALooper::Batch ready;
+    int count = epoll_wait(l->epoll, ready, std::size(ready), 0);
+    for (int i = 0; i < count; ++i) {
+        uint64_t key = ready[i].data.u64;
+        if (key != wake_key && key != frame_key) l->dispatch_fd(ready[i], false);
+    }
+}
+
 int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     if (fd) *fd = 0;
     if (events) *events = 0;
@@ -302,7 +329,7 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     };
     if (int ident = take_pending(); ident >= 0) return ident;
 
-    epoll_event ready[32];
+    ALooper::Batch ready;
     int count = epoll_wait(l->epoll, ready, std::size(ready), timeout_ms);
     if (count < 0) return errno == EINTR ? ALOOPER_POLL_WAKE : ALOOPER_POLL_ERROR;
     if (!count) return ALOOPER_POLL_TIMEOUT;
@@ -313,17 +340,8 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
             consume(l->wake);
         } else if (key == frame_key) {
             frame = true;
-        } else {
-            ALooper::Registration r;
-            if (!l->lookup(key, r)) continue;
-            if (!r.callback) {
-                l->pending.push_back(ready[i]);
-                continue;
-            }
+        } else if (l->dispatch_fd(ready[i], true)) {
             callbacks = true;
-            int number = static_cast<int>(key);
-            if (!r.callback(number, android_events(ready[i].events), r.data))
-                l->remove(number, key);
         }
     }
     // An input callback may span a deadline after epoll took its snapshot.

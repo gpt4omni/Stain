@@ -29,6 +29,7 @@ int input_events = 0;
 void (*dispatch)(const SDL_Event&);
 bool wrong_signature = true;
 bool fail_params = false;
+int save_fd = -1;
 bool display_focus = false;
 jobject focused_activity;
 jobject activity, local_metrics;
@@ -62,6 +63,11 @@ template <size_t... I> void* observer_symbol(std::string_view name, std::index_s
 template <char event, class... Args> void record(JNIEnv* env, jobject self, jlong code, Args...) {
     assert(env == stain_env() && self == activity && code == token);
     trace += event;
+}
+
+void pause_activity(JNIEnv* env, jobject self, jlong code) {
+    record<'P'>(env, self, code);
+    if (save_fd >= 0) assert(eventfd_write(save_fd, 1) == 0);
 }
 
 void focus(JNIEnv* env, jobject self, jlong code, jboolean focused) {
@@ -147,7 +153,7 @@ jlong initialize(JNIEnv* env, jobject self, jstring internal, jstring obb, jstri
     add("terminateNativeCode", "(J)V", record<'T'>);
     add("onStartNative", "(J)V", record<'S'>);
     add("onResumeNative", "(J)V", record<'R'>);
-    add("onPauseNative", "(J)V", record<'P'>);
+    add("onPauseNative", "(J)V", pause_activity);
     add("onStopNative", "(J)V", record<'E'>);
     add("onConfigurationChangedNative", "(JLandroid/content/res/Configuration;)V", record<'G', jobject>);
     add("onWindowFocusChangedNative", "(JZ)V", focus);
@@ -416,7 +422,17 @@ void* stain_symbol(void*, const char* symbol) {
 
 int main() {
     test_editor();
+    // A failed startup must not dispatch work into a partial activity.
+    auto save = [](int, int, void*) {
+        assert(!dispatch && !focused_activity);
+        trace += 'V';
+        return 0;
+    };
+    int queued = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    assert(queued >= 0 && ALooper_addFd(ALooper_prepare(0), queued, 0, ALOOPER_EVENT_INPUT, save, nullptr) == 1);
     assert(start() != 0 && !dispatch && trace == "IT");
+    assert(ALooper_removeFd(ALooper_forThread(), queued) == 1);
+    close(queued);
     assert(observed.empty());
     trace.clear();
     wrong_signature = false;
@@ -501,10 +517,16 @@ int main() {
     e.text.text = "abc";
     dispatch(e);
     assert(trace == "U");
+    // Work made ready by onPause must run once before surface destruction.
+    save_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    assert(save_fd >= 0 && ALooper_addFd(ALooper_forThread(), save_fd, 0, ALOOPER_EVENT_INPUT, save, nullptr) == 1);
     stain_activity_stop();
     stain_activity_stop();
     stain_activity_tick();
-    assert(!dispatch && trace == "U<Q-PXET");
+    assert(!dispatch && trace == "U<Q-PVXET");
+    assert(ALooper_removeFd(ALooper_forThread(), save_fd) == 0);
+    close(save_fd);
+    save_fd = -1;
     assert(observed == "PrePaused Paused PostPaused PreStopped Stopped PostStopped "
                        "PreDestroyed Destroyed PostDestroyed ");
 
