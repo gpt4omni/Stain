@@ -4,6 +4,8 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+# Keep build-machine paths out of the embedded linker's diagnostics.
+add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
 include(CTest)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)

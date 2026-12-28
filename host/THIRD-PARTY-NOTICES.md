@@ -16,4 +16,4 @@ static library. [audio.cmake](audio.cmake) retrieves five headers for the
 OpenSL ES interface. Stain implements PCM playback with SDL3.
 
 System libraries and tools are supplied separately by the build environment.
-See the [build requirements](../README.md#build-and-install).
+See the [build requirements](../docs/build.md#build-and-install).

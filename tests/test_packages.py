@@ -101,6 +101,33 @@ class Packages(unittest.TestCase):
             with patch.object(pkg, "android_tool", side_effect=[sig, info]), self.assertRaises(pkg.Error):
                 pkg.verify(self.base)
 
+    @patch.object(pkg.subprocess, "run")
+    def test_bundled_verifier(self, run):
+        # The output has a final, empty split field for a universal APK.
+        pins = ",".join(sorted(pkg.SIGNERS))
+        def response(certs=pins, name=pkg.PACKAGE, version="2.3", split=""):
+            return f"{certs}\n{name}\n42\n{version}\n{split}\n".encode()
+
+        with patch.object(pkg, "VERIFIER", self.folder), patch.object(pkg, "android_tool") as sdk:
+            run.return_value.returncode = 0
+            run.return_value.stdout = response()
+            self.assertEqual(pkg.verify(self.base), (42, "2.3", pkg.SIGNERS))
+            self.assertEqual(run.call_args.args[0][0], self.folder / "bin/java")
+            self.assertEqual(run.call_args.kwargs["cwd"], self.folder)
+            run.return_value.stdout = response(version="", split="config.x86_64")
+            self.assertEqual(pkg.verify(self.split, True), (42, "", pkg.SIGNERS))
+            for invalid in (response(certs=""), response(certs=pins + "," + "a"*64),
+                            response(name="com.other"), response(version=""), response(split="other"),
+                            response() + b"extra\n", b""):
+                run.return_value.stdout = invalid
+                with self.assertRaises(pkg.Error):
+                    pkg.verify(self.base)
+            run.return_value.stdout = response()
+            run.return_value.returncode = 1
+            with self.assertRaises(pkg.Error):
+                pkg.verify(self.base)
+            sdk.assert_not_called()
+
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_import_split_and_rollback(self, check):
         self.install(self.base, self.split)

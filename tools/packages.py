@@ -22,6 +22,7 @@ import zlib
 PACKAGE = "com.roblox.client"
 BASE, SPLIT = "base.apk", "split_config.x86_64.apk"
 ENGINE, RECEIPT = "libroblox.so", "verified.txt"
+VERIFIER = Path(__file__).resolve().with_name("verify-android")
 # SHA-256 of the Android signing certificates for com.roblox.client, independently
 # published at https://www.roblox.com/.well-known/assetlinks.json (2026-12-24).
 # The current APK uses a signing-key rotation at API 33. Ignore source stamps.
@@ -108,7 +109,7 @@ def android_tool(name, *args):
     return result.stdout
 
 
-def verify(apk, split=False):
+def sdk_identity(apk):
     report = android_tool("apksigner", "verify", "--verbose", "--print-certs", apk)
     # Build Tools print either 'Signer #1' or a per-platform V3.x signer.
     digests = frozenset(re.findall(
@@ -120,6 +121,33 @@ def verify(apk, split=False):
     badging = android_tool("aapt", "dump", "badging", apk)
     line = next((s for s in badging.splitlines() if s.startswith("package: ")), "")
     fields = dict(re.findall(r"(\w+)='([^']*)'", line))
+    return digests, fields
+
+
+def bundled_identity(apk):
+    # The release bundles supply a private Java runtime and Android apksig.
+    # Never resolve a verifier from the game's data directory or PATH.
+    env = os.environ.copy()
+    for key in ("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "CLASSPATH"):
+        env.pop(key, None)
+    result = subprocess.run(
+        [VERIFIER / "bin/java", "-cp", ".:apksig.jar", "VerifyApk", apk.absolute()],
+        cwd=VERIFIER, env=env, capture_output=True, timeout=90,
+    )
+    lines = result.stdout.decode("ascii", errors="replace").splitlines()
+    if result.returncode or len(lines) != 5:
+        raise Error(f"{apk.name} failed Android APK verification. Use an unmodified official build.")
+    pins, package, code, name, split = lines
+    fields = {"name": package, "versionCode": code, "versionName": name}
+    if split:
+        fields["split"] = split
+    return frozenset(pins.split(",")), fields
+
+
+def verify(apk, split=False):
+    digests, fields = bundled_identity(apk) if VERIFIER.is_dir() else sdk_identity(apk)
+    if not digests or not digests <= SIGNERS:
+        raise Error(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
     code, name = fields.get("versionCode", ""), fields.get("versionName", "")
     # Bundle-generated splits can omit the display name. The numeric code is mandatory.
     if fields.get("name") != PACKAGE or not re.fullmatch(r"[1-9]\d{0,9}", code) or not (name or split):
@@ -388,4 +416,12 @@ def main():
 
 
 if __name__ == "__main__":
+    import signal
+
+    # A desktop launcher can inherit an ignored SIGINT. On cancellation,
+    # unwind the temporary download directory before exiting.
+    def cancelled(signum, _frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, cancelled)
     main()

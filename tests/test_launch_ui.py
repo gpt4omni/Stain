@@ -84,6 +84,15 @@ class Launcher(unittest.TestCase):
         self.assertEqual(launcher.load_settings(self.config), original)
         self.assertEqual(list(self.config.parent.iterdir()), [self.config])
 
+    def test_only_first_packaged_open_downloads(self):
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.home)):
+            program = self.home / "stain-bin"
+            self.assertFalse(launcher.needs_download(program))
+            (self.home / "verify-android").mkdir()
+            self.assertTrue(launcher.needs_download(program))
+            (self.home / "stain/packages/current").mkdir(parents=True)
+            self.assertFalse(launcher.needs_download(program))
+
     @unittest.skipUnless(shutil.which("xvfb-run") and shutil.which("xauth"), "needs Xvfb and xauth")
     def test_open_from_private_display(self):
         env = dict(PATH="/usr/bin:/bin", HOME=str(self.home), LANG="C.UTF-8",
@@ -159,7 +168,19 @@ def exercise_window():
             assert "GSK_RENDERER" not in player_env and "GDK_DISABLE" not in player_env
             assert feedback.get_visible() and "open Stain" in feedback.get_text()
             assert not (Path.home() / "arguments").exists()
-            controls["Open"].emit("clicked")
+            (Path.home() / "verify-android").mkdir()
+            with patch.object(subprocess, "Popen") as spawn, patch.object(GLib, "timeout_add") as timer:
+                spawn.return_value.poll.side_effect = [None, 1, 0]
+                controls["Open"].emit("clicked")
+                check_sync = timer.call_args.args[1]
+                assert spawn.call_args.args[0] == [str(program), "sync"]
+                assert check_sync() and not controls["Open"].get_sensitive()
+                assert not check_sync() and controls["Open"].get_sensitive()
+                assert feedback.get_visible() and "retry" in feedback.get_text()
+                controls["Open"].emit("clicked")
+                assert not feedback.get_visible()
+            # The successful retry replaces the launcher with the fake player.
+            timer.call_args.args[1]()
         finally:
             # Only a successful exec reaches the fake player's exit code.
             app.quit()

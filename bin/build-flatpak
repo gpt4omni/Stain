@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Package the output of bin/build and bin/build-verifier on an Arch x86-64 host.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 022
+id=io.github.gpt4omni.Stain
+platform=org.gnome.Platform
+branch=51
+version=$(sed -nE 's/^project\(Stain VERSION ([0-9.]+) .*/\1/p' CMakeLists.txt)
+metainfo=packaging/flatpak/$id.metainfo.xml
+if [[ -z $version ]] || ! grep -Fq "<release version=\"$version\"" "$metainfo"; then
+    echo "Update the Flatpak release metadata to match CMakeLists.txt." >&2
+    exit 1
+fi
+if [[ ! -x build/stain || ! -x build/stain-runtime || ! -x build/verify-android/bin/java ||
+      ! -f build/verify-android/VerifyApk.class || ! -f build/verify-android/apksig.jar ]]; then
+    echo "Run bin/build and bin/build-verifier before packaging Stain." >&2
+    exit 1
+fi
+
+mkdir -p dist
+work=$(mktemp -d "$PWD/dist/.flatpak.XXXXXX")
+trap 'rm -r -- "$work"' EXIT
+build=$work/build
+app=$build/files
+bundle=Stain-$version-x86_64.flatpak
+
+# The native executables are already built. Only the Platform needs to be installed.
+flatpak build-init --arch=x86_64 "$build" "$id" "$platform" "$platform" "$branch"
+install -Dm755 build/{stain,stain-runtime} -t "$app/bin"
+install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} -t "$app/bin"
+cp -a build/verify-android "$app/bin/"
+install -Dm644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} -t "$app/share/licenses/stain"
+
+# Extra SONAMEs required by the Arch build, including libzip's bzip2 dependency.
+install -Dm755 /usr/lib/{libzip.so.5,libbz2.so.1.0,libz-ng.so.2,libdeflate.so.0,libjson-c.so.5} -t "$app/lib"
+cp -a /usr/share/licenses/{libzip,bzip2,zlib-ng,libdeflate,json-c} "$app/share/licenses/"
+
+# Catch incompatible host libraries and missing launcher dependencies before export.
+flatpak build --runtime --readonly "$build" sh -eu -c '
+    stain --help | grep -F "Stain $1 " >/dev/null
+    status=0
+    message=$(LD_BIND_NOW=1 stain-runtime 2>&1) || status=$?
+    if test "$status" != 2; then echo "$message" >&2; exit 1; fi
+    python3 -I -c "import gi, ssl; gi.require_version(\"Gtk\", \"4.0\"); from gi.repository import Gtk"
+    /app/bin/verify-android/bin/java -version
+' sh "$version"
+
+install -Dm644 packaging/stain.svg "$app/share/icons/hicolor/scalable/apps/$id.svg"
+install -Dm644 "$metainfo" -t "$app/share/metainfo"
+mkdir -p "$app/share/applications"
+for suffix in '' -meter; do
+    # Flatpak exports each Exec line through flatpak run. Use the in-app command.
+    sed -e 's/"@STAIN@"/stain/g' -e 's/^Exec=xdg-terminal-exec --hold -- /Exec=/' \
+        -e "s/^Icon=stain$/Icon=$id/" -e "s/^StartupWMClass=stain$/StartupWMClass=$id/" \
+        "packaging/stain$suffix.desktop" \
+        > "$app/share/applications/$id$suffix.desktop"
+done
+desktop-file-validate "$app/share/applications/"*.desktop
+appstreamcli compose --no-net --prefix=/ --origin="$id" --image-format=png \
+    --data-dir="$app/share/app-info/xmls" --icons-dir="$app/share/app-info/icons/flatpak" "$app"
+
+flatpak build-finish --sdk="org.gnome.Sdk/x86_64/$branch" --command=stain \
+    --share=network --share=ipc --device=dri --socket=wayland --socket=fallback-x11 \
+    --socket=pulseaudio --talk-name=org.freedesktop.secrets "$build"
+release=$(sed -nE 's/.*<release version="[^"]+" date="([^"]+)".*/\1/p' "$metainfo" | head -1)
+epoch=${SOURCE_DATE_EPOCH:-$(date -u -d "$release" +%s)}
+flatpak build-export --disable-fsync --timestamp="@$epoch" "$work/repo" "$build" stable
+flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+    "$work/repo" "$work/$bundle" "$id" stable
+mv -f "$work/$bundle" "dist/$bundle"
+stat --format='%s bytes  %n' "dist/$bundle"

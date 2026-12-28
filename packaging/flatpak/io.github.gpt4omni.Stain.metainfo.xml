@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.gpt4omni.Stain</id>
+  <name>Stain</name>
+  <summary>Play Roblox on Linux</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.gpt4omni">
+    <name>Stain contributors</name>
+  </developer>
+  <description>
+    <p>Stain is an experimental, unofficial launcher for the Android x86-64 build of Roblox. Set a frame rate target, adjust the render scale on Wayland and record frame times locally.</p>
+    <p>Game files are downloaded separately from APKPure on first play. You can also import your own official APK. Stain checks the Android package signature before installation.</p>
+  </description>
+  <launchable type="desktop-id">io.github.gpt4omni.Stain.desktop</launchable>
+  <url type="homepage">https://github.com/gpt4omni/Stain</url>
+  <url type="bugtracker">https://github.com/gpt4omni/Stain/issues</url>
+  <releases>
+    <release version="0.3.0" date="2026-12-28"/>
+  </releases>
+</component>

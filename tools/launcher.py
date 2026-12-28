@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 
 MIN_SCALE = 25
+DESKTOP_ID = os.environ.get("FLATPAK_ID") or "stain"
 FPS_TARGETS = (0, 60, 90, 120, 144, 165, 240, 360, 480, 1000, 2000)
 RECORDINGS = {
     "play": ("Off", "Local CPU and frame timing."),
@@ -43,6 +44,13 @@ def settings_path():
     if not base.is_absolute():
         base = Path.home() / ".config"
     return base / "stain" / "launcher.json"
+
+
+def needs_download(stain):
+    # Only the two portable packages include a self-contained verifier.
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return (Path(stain).with_name("verify-android").is_dir()
+            and not (data / "stain/packages/current").exists())
 
 
 def load_settings(path):
@@ -128,11 +136,11 @@ window.stain.solid-csd { border: 1px solid #514948; box-shadow: none; }
 
 def build_window(app, stain, player_env):
     import gi
-    from gi.repository import Gtk
+    from gi.repository import GLib, Gtk
 
     path = settings_path()
     settings = load_settings(path)
-    window = Gtk.ApplicationWindow(application=app, title="Stain", icon_name="stain",
+    window = Gtk.ApplicationWindow(application=app, title="Stain", icon_name=DESKTOP_ID,
                                    resizable=False, default_width=500)
 
     # GTK uses the D-Bus name on Wayland. Match stain.desktop after GTK maps.
@@ -143,7 +151,7 @@ def build_window(app, stain, player_env):
         pass
     else:
         if isinstance(window.get_display(), GdkWayland.WaylandDisplay):
-            window.connect_after("map", lambda w: w.get_surface().set_application_id("stain"))
+            window.connect_after("map", lambda w: w.get_surface().set_application_id(DESKTOP_ID))
     window.add_css_class("stain")
     monitors = window.get_display().get_monitors()
     compact = any(screen.get_geometry().height <= 480 for screen in monitors)
@@ -205,11 +213,15 @@ def build_window(app, stain, player_env):
     if not logo.is_file() and logo.parent.name == "tools":
         logo = logo.parents[1] / "packaging" / "stain.svg"
     stamp = (Gtk.Image.new_from_file(str(logo)) if logo.is_file()
-             else Gtk.Image.new_from_icon_name("stain"))
+             else Gtk.Image.new_from_icon_name(DESKTOP_ID))
     stamp.set_pixel_size(144 if compact else 176)
     hero.append(stamp)
     summary = label("", "summary")
     home.append(summary)
+    installing = Gtk.Box(spacing=10, visible=False)
+    installing.append(Gtk.Spinner(spinning=True))
+    installing.append(label("Downloading and verifying Roblox…", "summary"))
+    home.append(installing)
     launch, edit = actions(home, "Open", "Settings", "media-playback-start-symbolic",
                            "applications-system-symbolic")
 
@@ -297,12 +309,60 @@ def build_window(app, stain, player_env):
         settings = updated
         show_home()
 
-    def start(*_):
+    def play():
         # Replacing this process leaves no launcher event loop running during play.
         try:
             os.execve(stain, settings.command(stain), player_env)
         except OSError:
             error("Could not open Stain. Check the installation.")
+
+    def start(*_):
+        if not needs_download(stain):
+            play()
+            return
+
+        # Let the launcher own the first sync so a long download has visible
+        # progress and a failed install can be retried without reopening it.
+        import subprocess
+        try:
+            process = subprocess.Popen([stain, "sync"], env=player_env, start_new_session=True)
+        except OSError:
+            error("Could not start the installer. Check the Stain installation.")
+            return
+        feedback.set_visible(False)
+        summary.set_visible(False)
+        installing.set_visible(True)
+        launch.set_sensitive(False)
+        edit.set_sensitive(False)
+
+        def closing(*_):
+            # Stop both the launcher command and the updater it started.
+            import signal
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            return False
+
+        def check():
+            status = process.poll()
+            if status is None:
+                return GLib.SOURCE_CONTINUE
+            window.disconnect(close_handler)
+            installing.set_visible(False)
+            summary.set_visible(True)
+            launch.set_sensitive(True)
+            edit.set_sensitive(True)
+            launch.grab_focus()
+            if status == 0:
+                play()
+            else:
+                error("Roblox installation failed. Check your connection and disk space, then press Open to retry.")
+            return GLib.SOURCE_REMOVE
+
+        close_handler = window.connect("close-request", closing)
+        GLib.timeout_add(200, check)
 
     def escape(*_):
         if stack.get_visible_child() == preferences:
@@ -339,7 +399,7 @@ def main(stain):
               file=sys.stderr)
         return 1
 
-    GLib.set_prgname("stain")
+    GLib.set_prgname(DESKTOP_ID)
     GLib.set_application_name("Stain")
     display = Gdk.Display.get_default()
     if not display:
@@ -354,7 +414,7 @@ def main(stain):
     provider.load_from_data(STYLE.encode())
     Gtk.StyleContext.add_provider_for_display(
         display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
-    app = Gtk.Application(application_id="org.stain.Launcher")
+    app = Gtk.Application(application_id=os.environ.get("FLATPAK_ID") or "org.stain.Launcher")
     app.connect("activate", activate)
     return app.run(["stain"])
 

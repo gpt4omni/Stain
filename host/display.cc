@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string_view>
@@ -746,7 +747,8 @@ void* stain_graphics(const char* symbol) {
 
 void* stain_display(int* width, int* height) {
     if (!screen.window) {
-        SDL_SetAppMetadata("Stain", nullptr, "stain");
+        const char* id = std::getenv("FLATPAK_ID");
+        SDL_SetAppMetadata("Stain", nullptr, id && *id ? id : "stain");
         // SDL's libdecor path restores a cached size on the first floating
         // configure. Hyprland can send the final workspace size in that event.
         if (hyprland_session() && !SDL_GetHintBoolean(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, false))

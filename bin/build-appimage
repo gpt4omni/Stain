@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Build a Type 2 AppImage without mounting FUSE or using an installed client.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+umask 022
+case "$*" in
+    '') bin/build; bin/build-verifier ;;
+    --no-build) ;; # Reuse bin/build and bin/build-verifier outputs.
+    *) echo "Usage: bin/build-appimage [--no-build]" >&2; exit 2 ;;
+esac
+version=$(sed -n 's/^project(Stain VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+if [[ -z $version || $(uname -m) != x86_64 ]]; then
+    echo "Expected an x86-64 build host and a version in CMakeLists.txt." >&2
+    exit 1
+fi
+if [[ ! -x build/stain || ! -x build/stain-runtime || ! -x build/verify-android/bin/java ||
+      ! -f build/verify-android/VerifyApk.class || ! -f build/verify-android/apksig.jar ]]; then
+    echo "Run bin/build and bin/build-verifier before using --no-build." >&2
+    exit 1
+fi
+cache=$PWD/build/appimage
+mkdir -p "$cache" dist
+exec 9>"$cache/.lock"
+flock 9
+tmp=$(mktemp -d "$cache/package.XXXXXXXX")
+trap 'rm -r -- "$tmp"' EXIT
+fetch() {
+    local name=${2##*/}
+    if ! echo "$1  $cache/$name" | sha256sum --check --status; then
+        curl -fLsS --retry 3 --proto '=https' "$2" -o "$tmp/$name"
+        echo "$1  $tmp/$name" | sha256sum --check
+        mv "$tmp/$name" "$cache/$name"
+    fi
+}
+fetch ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 \
+    https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+fetch 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+fetch 60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 \
+    https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22.tar.gz
+# Debian's libsecret uses system libgcrypt without requiring TPM libraries.
+fetch 949c5428cd3427486ac6c4dfc6d9400ce786c504c02334acc903c873aa52d14f \
+    https://deb.debian.org/debian/pool/main/libs/libsecret/libsecret-1-0_0.21.7-1_amd64.deb
+ar p "$cache/libsecret-1-0_0.21.7-1_amd64.deb" data.tar.xz | tar -xJf - -C "$tmp"
+
+# Load the desktop's video and audio backends dynamically. Use SDL's double
+# precision fallbacks for float math entry points versioned GLIBC_2.43.
+tar -xzf "$cache/SDL3-3.4.22.tar.gz" -C "$cache"
+cmake -G Ninja -S "$cache/SDL3-3.4.22" -B "$cache/sdl3" \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_C_FLAGS=-fno-math-errno \
+    -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_INSTALL=OFF \
+    -DSDL_DEPS_SHARED=ON -DLIBC_HAS_ACOSF=OFF -DLIBC_HAS_ASINF=OFF \
+    -DLIBC_HAS_ATAN2F=OFF -DLIBC_HAS_LOG10F=OFF -DLIBC_HAS_SQRTF=OFF >"$cache/sdl3.log"
+grep -E 'Video drivers:|Audio drivers:' "$cache/sdl3.log"
+for driver in wayland x11; do
+    grep -q "Video drivers:.*$driver" "$cache/sdl3.log" || {
+        echo "Missing SDL $driver development dependencies. See $cache/sdl3.log" >&2; exit 1
+    }
+done
+if ! grep -Eq 'Audio drivers:.*(pulseaudio|pipewire|alsa)' "$cache/sdl3.log"; then
+    echo "Missing SDL audio development dependencies. See $cache/sdl3.log" >&2
+    exit 1
+fi
+cmake --build "$cache/sdl3" --parallel "${STAIN_JOBS:-8}" --target SDL3-shared
+
+app=$tmp/Stain.AppDir
+lib=$app/usr/lib/stain
+doc=$app/usr/share/doc/stain
+mkdir -p "$lib" "$doc" "$app/usr/bin" "$app/usr/share/applications"
+install -m755 packaging/appimage/AppRun "$app/"
+install -m755 build/stain packaging/appimage/stain-runtime "$app/usr/bin/"
+install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} "$app/usr/bin/"
+cp -a build/verify-android "$app/usr/bin/"
+install -m755 build/stain-runtime "$lib/"
+touch -r build/stain-runtime "$app/usr/bin/stain-runtime"
+install -m755 "$cache/sdl3/libSDL3.so.0" "$tmp/usr/lib/x86_64-linux-gnu/libsecret-1.so.0" "$lib/"
+install -m644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} "$doc/"
+install -m644 "$cache/SDL3-3.4.22/LICENSE.txt" "$doc/SDL3.txt"
+install -m644 "$tmp/usr/share/doc/libsecret-1-0/copyright" "$doc/libsecret.txt"
+
+# Keep the graphics drivers, GLib, system crypto and glibc from the desktop.
+# Copy the actual SONAME even on systems that use a different libzip ABI.
+ldd build/stain-runtime > "$tmp/deps"
+while read -r soname arrow path rest; do
+    case "$soname" in
+        libelf.so.*|libdeflate.so.*|libzip.so.*|libz-ng.so.*|libjson-c.so.*|libgcc_s.so.*|libstdc++.so.*)
+            install -m755 "$path" "$lib/$soname" ;;
+    esac
+done < "$tmp/deps"
+for pkg in libdeflate libzip zlib-ng json-c gcc; do
+    if [[ -d /usr/share/licenses/$pkg ]]; then
+        cp -rL "/usr/share/licenses/$pkg" "$doc/"
+    fi
+done
+for file in /usr/share/licenses/spdx/LGPL-{2.1,3.0}-only.txt /usr/share/common-licenses/LGPL-{2.1,3} \
+            /usr/share/doc/{libdeflate0,libzip[0-9]*,libjson-c5,libstdc++6,libelf1*,libz-ng*}/copyright; do
+    if [[ -f $file ]]; then install -Dm644 "$file" "$doc/${file#/usr/share/}"; fi
+done
+
+sed -e 's/"@STAIN@"/stain/g' -e 's/xdg-terminal-exec --hold -- //' \
+    packaging/stain.desktop > "$app/usr/share/applications/stain.desktop"
+install -Dm644 packaging/stain.svg "$app/usr/share/icons/hicolor/scalable/apps/stain.svg"
+ln -s usr/share/applications/stain.desktop "$app/stain.desktop"
+ln -s usr/share/icons/hicolor/scalable/apps/stain.svg "$app/stain.svg"
+ln -s stain.svg "$app/.DirIcon"
+
+# Resolve the packaged player with eager binding, without any game arguments.
+status=0
+env -i PATH=/usr/bin:/bin HOME="$tmp" LD_BIND_NOW=1 "$app/usr/bin/stain-runtime" \
+    >"$tmp/runtime.log" 2>&1 || status=$?
+if [[ $status != 2 ]]; then cat "$tmp/runtime.log" >&2; exit 1; fi
+env -i PATH=/usr/bin:/bin HOME="$tmp" "$app/usr/bin/verify-android/bin/java" -version
+readelf --version-info "$app/usr/bin/stain" "$lib"/* "$app/usr/bin/verify-android"/{bin/java,lib/*.so,lib/server/*.so} \
+    > "$tmp/versions"
+if grep -E 'Name: GLIBC_2\.(39|[4-9][0-9])\b' "$tmp/versions"; then
+    echo "A bundled library requires newer than glibc 2.38. Rebuild on an older distribution." >&2
+    exit 1
+fi
+image=Stain-$version-x86_64.AppImage
+tool=$cache/appimagetool-x86_64.AppImage
+chmod +x "$tool"
+ARCH=x86_64 VERSION=$version "$tool" --appimage-extract-and-run \
+    --no-appstream --runtime-file "$cache/runtime-x86_64" "$app" "$tmp/$image"
+env -i PATH=/usr/bin:/bin HOME="$tmp" "$tmp/$image" --appimage-extract-and-run --help > "$tmp/help"
+grep -F "Stain $version " "$tmp/help"
+mv "$tmp/$image" "dist/$image"
+sha256sum "dist/$image"

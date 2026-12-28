@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+# Only the player needs these libraries. Keep them out of Python, GTK and Java.
+lib=${0%/*}/../lib/stain
+export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$lib/stain-runtime" "$@"
