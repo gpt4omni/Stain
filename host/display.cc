@@ -97,6 +97,7 @@ struct Display {
     std::atomic<stain::Extent> swap_pixels{};
     std::atomic<stain::Extent> notified_pixels{};
     std::atomic<stain::Extent> retry_pixels{};
+    std::atomic<stain::Extent> retry_origin{};
     Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
@@ -244,6 +245,11 @@ bool sync_pixels(SDL_WindowID id) {
     auto previous = screen.pixels.load();
     if (pixels == previous) return true;
     if (id) screen.viewport.resize(layout.width, layout.height);
+    // Several resizes can precede the next present. Remember the active
+    // chain's original extent only if it matched a render target.
+    auto active = screen.swap_pixels.load();
+    if (active == previous) screen.retry_origin = previous;
+    else if (active != screen.retry_origin.load()) screen.retry_origin.store({});
     screen.retry_pixels = previous;
     screen.pixels = pixels;
     // A tiled window can return to the same floating size while retaining
@@ -342,13 +348,16 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
         std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
         std::unique_lock lock(measured_chain, std::defer_lock);
         if (stain_meter_present) lock.lock();
-        screen.swap_pixels = requested;
+        auto replaced = screen.swap_pixels.exchange(requested);
         // A replacement queued before the resize may arrive after its hint.
-        // Allow one more hint only if the first replacement still uses the
-        // previous target. Repeated or deliberately smaller chains must settle.
-        if (screen.notified_pixels.load() == screen.pixels.load() &&
-            screen.retry_pixels.exchange({}) == requested)
-            screen.notified_pixels.store({});
+        // Share one retry between the last target and the original extent.
+        // An unrelated replacement also consumes the retry.
+        if (screen.notified_pixels.load() == screen.pixels.load()) {
+            auto previous = screen.retry_pixels.exchange({});
+            auto origin = screen.retry_origin.exchange({});
+            if (previous.width && (requested == previous || requested == origin))
+                screen.notified_pixels.store({});
+        } else if (replaced != requested) screen.retry_origin.store({});
         screen.swapchain = *out;
     }
     return result;
@@ -763,6 +772,7 @@ void stain_display_close() {
     screen.swap_pixels.store({});
     screen.notified_pixels.store({});
     screen.retry_pixels.store({});
+    screen.retry_origin.store({});
     screen.pixels.store({});
     screen.logical = {};
     screen.output.store({});

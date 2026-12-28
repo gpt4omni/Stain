@@ -230,6 +230,28 @@ static void test_stale_replacements(SDL_Window* main) {
         active = create_test_chain(w, h);
         test_swapchain(active, false);
     }
+
+    // Two separate pumps can publish different sizes before the next
+    // present. The first replacement can still be based on the original
+    // tile, or the intermediate size. A deliberate smaller chain may stay.
+    constexpr stain::Extent reduced{320, 180};
+    for (auto replacement : {stain::Extent{637, 496}, stain::Extent{744, 417}, reduced}) {
+        resize(637, 496);
+        active = replacement == reduced ? create_test_chain(320, 180) : create_test_chain(637, 496);
+        resize(744, 417);
+        resize(1100, 716);
+        test_swapchain(active, true);
+        test_swapchain(create_test_chain(replacement.width, replacement.height), replacement != reduced);
+        test_swapchain(create_test_chain(637, 496), false);
+        test_swapchain(create_test_chain(744, 417), false);
+        test_swapchain(create_test_chain(1100, 716), false);
+        // A later reduced chain may happen to match the old tile. The
+        // original retry must not carry over to this independent resize.
+        active = create_test_chain(637, 496);
+        resize(1200, 800);
+        test_swapchain(active, true);
+        test_swapchain(create_test_chain(637, 496), false);
+    }
 }
 
 static void test_egl(void* window, SDL_Window* main) {
