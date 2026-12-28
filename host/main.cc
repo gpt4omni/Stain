@@ -7,13 +7,17 @@
 #include "looper.h"
 #include "platform.h"
 #include "runtime.h"
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <unistd.h>
 namespace fs=std::filesystem;
 using namespace std::literals;
 using Clock=std::chrono::steady_clock;
@@ -60,6 +64,26 @@ void stain_loop_report(bool ready, uint64_t frames) noexcept {
 }
 
 namespace {
+// Reuse the launcher's open directory. A second open would conflict with our
+// own lock. Keep it until _Exit, but never pass it through another exec.
+bool claim_profile(const fs::path& profile, bool smoke) {
+    int fd = -1;
+    if (auto text = std::getenv("STAIN_PROFILE_FD")) {
+        auto end = text + std::string_view(text).size();
+        auto parsed = std::from_chars(text, end, fd);
+        struct stat expected{}, held{};
+        if (parsed.ec != std::errc{} || parsed.ptr != end || fd < 0 ||
+            fstat(fd, &held) || !S_ISDIR(held.st_mode) ||
+            fstatat(AT_FDCWD, profile.c_str(), &expected, smoke ? AT_SYMLINK_NOFOLLOW : 0) ||
+            expected.st_dev != held.st_dev || expected.st_ino != held.st_ino ||
+            fcntl(fd, F_SETFD, FD_CLOEXEC) || unsetenv("STAIN_PROFILE_FD")) return false;
+    } else {
+        fs::create_directories(profile);
+        fd = open(profile.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | (smoke ? O_NOFOLLOW : 0));
+    }
+    return fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+}
+
 int run(int argc,char** argv){
     auto launch=stain_loop_now_ns();
     umask(0077);
@@ -79,6 +103,10 @@ int run(int argc,char** argv){
         if(argv[i]=="--smoke"sv)smoke=true;
 
         else return 2;
+    }
+    if (!claim_profile(profile, smoke)) {
+        fputs("stain: cannot lock the selected profile.\n", stderr);
+        return 1;
     }
     for(auto dir:{"files","cache","code_cache","external/files","external/obb"})
         fs::create_directories(profile/dir);

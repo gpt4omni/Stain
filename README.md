@@ -111,6 +111,10 @@ the player profile. Smoke tests use separate XDG directories for data,
 cache, configuration and state. The native client runs with your user
 permissions. Keep profiles and logs private.
 
+Ordinary settings persist across launches. Roblox sign-in currently does
+not survive a full exit. The profile lock prevents simultaneous writes
+and cannot restore sign-in.
+
 ## Try a lower render resolution
 
 On Wayland, run `stain play --scale 75` or choose **Play at 75% render scale**

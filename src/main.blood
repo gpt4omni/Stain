@@ -233,6 +233,7 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         e => fail e,
     }
     // Keep the lock through exec. On failure the deferred close releases it.
+    env = env.set("STAIN_PROFILE_FD", "${fd.borrow().raw_fd()}")?
     provide { std.os.Libc } {
         let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, 0) ?? {
             std.sys.Stdio.eprintln("Cannot keep the profile locked during launch.")
