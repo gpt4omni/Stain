@@ -180,6 +180,12 @@ priv fn runtime_args(binary: str, build: str, profile: str, args: Vec<str>) -> V
     argv
 }
 
+priv fn execute(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.Stdio, std.sys.ProcSys } {
+    std.sys.exec_replace(argv[0], argv, env) ?? {}
+    std.sys.Stdio.eprintln("Cannot execute ${argv[0]}.")
+    1
+}
+
 priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys } fails { std.Malformed, std.sys.IoError } {
     let binary = "$dir/stain-runtime"
@@ -194,19 +200,42 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
             env = env.unset(key)
         }
     }
-    env = env.set("XDG_DATA_HOME", "$root/data")?
-    env = env.set("XDG_CACHE_HOME", "$root/cache")?
-    env = env.set("XDG_CONFIG_HOME", "$root/config")?
-    env = env.set("XDG_STATE_HOME", "$root/state")?
+    let smoke = command == "smoke"
+    let profile = if smoke { "$root/smoke" } else { "$root/player" }
+    let xdg = if smoke { "$profile/xdg" } else { root.clone() }
+    env = env.set("XDG_DATA_HOME", "$xdg/data")?
+    env = env.set("XDG_CACHE_HOME", "$xdg/cache")?
+    env = env.set("XDG_CONFIG_HOME", "$xdg/config")?
+    env = env.set("XDG_STATE_HOME", "$xdg/state")?
     if args.len() == 3 && args[1] == "--scale" && args[2] != "100" {
         env = env.set("STAIN_RENDER_SCALE", args[2])?
     }
-    let profile = if command == "smoke" { "$root/smoke" } else { "$root/player" }
-    if command == "smoke" {
-        std.sys.Fs.make_dir_all(profile)?
-        let info = std.sys.Fs.lstat(profile)?
-        if !(info.kind is .Dir) {
-            std.sys.Stdio.eprintln("Smoke tests require a separate directory at $profile.")
+    let argv = runtime_args(binary, build, profile, args)
+    if command == "assets" { return execute(argv, env) }
+    std.sys.Fs.make_dir_all(profile)?
+    if smoke && !(std.sys.Fs.lstat(profile)?.kind is .Dir) {
+        std.sys.Stdio.eprintln("Smoke tests require a separate directory at $profile.")
+        return 1
+    }
+    // Lock the directory itself so aliases share a lock and no stale file survives a crash.
+    let how: std.sys.OpenHow = if smoke { .ReadNonBlockNoFollow } else { .ReadNonBlock }
+    let fd = std.sys.Fs.open(profile, how)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !(std.sys.Fs.stat_fd(fd)?.kind is .Dir) {
+        std.sys.Stdio.eprintln("Expected a profile directory at $profile.")
+        return 1
+    }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => {
+            std.sys.Stdio.eprintln("Stain is already using this profile. Close it before launching again.")
+            return 1
+        },
+        e => fail e,
+    }
+    // Keep the lock through exec. On failure the deferred close releases it.
+    provide { std.os.Libc } {
+        let _ = std.os.Libc.fcntl(fd.borrow().raw_fd(), std.os.F_SETFD, 0) ?? {
+            std.sys.Stdio.eprintln("Cannot keep the profile locked during launch.")
             return 1
         }
     }
@@ -220,9 +249,7 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         }
         std.sys.Stdio.write_out("Stain frame sample → $frames\n")?
     }
-    std.sys.exec_replace(binary, runtime_args(binary, build, profile, args), env) ?? {}
-    std.sys.Stdio.eprintln("Cannot execute $binary.")
-    1
+    execute(argv, env)
 }
 
 priv fn run(args: Vec<str>) -> u8

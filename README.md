@@ -105,8 +105,11 @@ modification time and inode of the base APK and extracted library against
 the installation receipt. That fast check cannot authenticate local edits.
 
 Stain stores packages, the `player/` and `smoke/` profiles and timing reports
-under `$XDG_DATA_HOME/stain`, defaulting to `~/.local/share/stain`. The
-native client runs with your user permissions. Keep profiles and logs private.
+under `$XDG_DATA_HOME/stain`, defaulting to `~/.local/share/stain`. Only one
+process can run each profile at a time. **Stain** and **Stain Meter** share
+the player profile. Smoke tests use separate XDG directories for data,
+cache, configuration and state. The native client runs with your user
+permissions. Keep profiles and logs private.
 
 ## Try a lower render resolution
 

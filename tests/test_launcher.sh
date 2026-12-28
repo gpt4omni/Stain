@@ -6,7 +6,7 @@ tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
 export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
-unset EXPECTED_SCALE EXIT_BEFORE_SAMPLE
+unset EXPECTED_SCALE EXIT_BEFORE_SAMPLE HOLD_PROFILE
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
 cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
@@ -19,18 +19,30 @@ set -eu
 root="$HOME/data with spaces/stain"
 [[ ! -v STAIN_JNI_TRACE && ! -v STAIN_BOOT_TRACE ]]
 [[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
+if [[ $1 == --assets ]]; then
+    [[ $2 == "$root/packages/builds/123/base.apk" ]]
+    exit 0
+fi
 [[ $1 == "--package" && $2 == "$root/packages/builds/123" && $3 == "--profile" ]]
 if [[ ${5:-} == "--smoke" ]]; then
     [[ $# == 5 && $4 == "$root/smoke" && -d $4 ]]
+    xdg="$4/xdg"
     [[ $STAIN_METER == "$4/frames.json" && ! -e $STAIN_METER ]]
     echo '{"phase":"startup"}' > "$STAIN_METER"
 else
     [[ $# == 4 && $4 == "$root/player" ]]
+    xdg=$root
     if [[ -v STAIN_METER ]]; then
         [[ $STAIN_METER == "$root/frames.json" && ! -e $STAIN_METER ]]
         if [[ -v EXIT_BEFORE_SAMPLE ]]; then exit 7; fi
         echo '{"phase":"menu"}' > "$STAIN_METER"
     fi
+fi
+[[ $XDG_DATA_HOME == "$xdg/data" && $XDG_CACHE_HOME == "$xdg/cache" ]]
+[[ $XDG_CONFIG_HOME == "$xdg/config" && $XDG_STATE_HOME == "$xdg/state" ]]
+if [[ -v HOLD_PROFILE ]]; then
+    echo ready >&2
+    read -r _
 fi
 echo started
 TEST
@@ -82,6 +94,32 @@ EXPECTED_SCALE=50 ./stain smoke --scale 50 >/dev/null
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
+
+# Keep a real launcher process alive after exec. A rejected second launch
+# must leave its reports intact, and the other profile remains available.
+echo '{"phase":"menu"}' >"$root/frames.json"
+for mode in play smoke; do
+    coproc ACTIVE { HOLD_PROFILE=1 ./stain "$mode" 2>&1 >/dev/null; }
+    pid=$ACTIVE_PID
+    read -r -t 5 ready <&"${ACTIVE[0]}"
+    [[ $ready == ready ]]
+    if [[ $mode == play ]]; then
+        blocked=meter
+        ./stain smoke >/dev/null
+        ./stain doctor >/dev/null
+        ./stain assets
+    else
+        blocked=smoke
+        ./stain play >/dev/null
+    fi
+    if timeout 5 ./stain "$blocked" >output 2>message; then exit 1; else [[ $? == 1 && ! -s output ]]; fi
+    grep -q 'already using this profile' message
+    [[ $(./stain report) == '{"phase":"menu"}' ]]
+    [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
+    echo done >&"${ACTIVE[1]}"
+    wait "$pid"
+    ./stain "$blocked" >/dev/null
+done
 
 # A failed join could leave an older game.json. Keep it but never display it.
 old='{"phase":"game","frames":300}'
