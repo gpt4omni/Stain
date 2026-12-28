@@ -34,7 +34,7 @@ struct alignas(8) Pixels {
     jint width, height;
 };
 struct Platform {
-    fs::path apk, files, lib, data;
+    fs::path apk, files, lib, data, data_root, resources;
     string version_name;
     std::atomic<Pixels> pixels{};
     std::atomic<jobject> focused{};
@@ -193,6 +193,10 @@ jvalue directory(JNIEnv* env, const fs::path& path) {
 
 bool leaf_name(const string& name) {
     return !name.empty() && name != "." && name != ".." && name.find('/') == string::npos;
+}
+
+bool within(const fs::path& path, const fs::path& root) {
+    return !root.empty() && std::mismatch(root.begin(), root.end(), path.begin(), path.end()).first == root.end();
 }
 
 jlong nanos(clockid_t clock) {
@@ -383,6 +387,11 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     app.files = files;
     app.lib = libdir;
     app.data = app.files.parent_path();
+    // Keep the configured strings for Context, but compare resolved paths
+    // against the same physical profile even when XDG_DATA_HOME is a link.
+    std::error_code ec;
+    app.data_root = fs::weakly_canonical(app.data, ec);
+    app.resources = app.apk.parent_path() / "resources";
     app.focused.store(nullptr);
     stain::join::state.store({});
     stain_java_resize(width, height);
@@ -522,6 +531,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     if (type == "android/os/SystemClock") {
         if (name == "uptimeMillis") return {.j = nanos(CLOCK_MONOTONIC) / 1000000};
+        if (name == "uptimeNanos" && sig == "()J") return {.j = nanos(CLOCK_MONOTONIC)};
         if (name == "elapsedRealtime") return {.j = nanos(CLOCK_BOOTTIME) / 1000000};
         if (name == "elapsedRealtimeNanos") return {.j = nanos(CLOCK_BOOTTIME)};
         if (name == "currentThreadTimeMillis") return {.j = nanos(CLOCK_THREAD_CPUTIME_ID) / 1000000};
@@ -552,12 +562,16 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (path.is_relative()) path = app.files / path;
         if (name == "getAbsolutePath") return text(path);
         if (name == "getAbsoluteFile") return file(env, path);
+        const bool resource = within(path, app.resources);
         std::error_code ec;
         path = fs::weakly_canonical(path, ec);
         if (ec) return none;
-        auto relative = path.lexically_relative(app.data);
-        if (path != app.apk && path != app.lib &&
-            (relative.empty() || *relative.begin() == "..")) return none;
+        if (resource) {
+            // Only the directory tree is on disk. Assets stay in the APK.
+            if (!within(path, app.resources) || !fs::is_directory(path, ec)) return none;
+            if (name == "exists" || name == "isDirectory") return boolean(true);
+            if (name != "getCanonicalPath" && name != "getCanonicalFile") return none;
+        } else if (path != app.apk && path != app.lib && !within(path, app.data_root)) return none;
         if (name == "getCanonicalPath") return text(path);
         if (name == "getCanonicalFile") return file(env, path);
         if (name == "exists") return boolean(fs::exists(path, ec));
@@ -762,7 +776,9 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if(name=="getUserId") return {.j=0};
         if(name=="getIsUnder13") return boolean(true);
     }
-    if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && name == "getLocale")
+    // Use the resource locale when no app or experience preference is available.
+    if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && sig == "()Ljava/lang/String;" &&
+        (name == "getLocale" || name == "getRobloxLocale" || name == "getGameLocale"))
         return ref(resource_locale(env).name);
     if (type == "com/roblox/universalapp/logging/LoggingProtocol" && name=="getProcessTimestamp") {
         timespec ts{};
@@ -793,10 +809,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
     }
     using Phase = StainFrameState::Phase;
-    // Only callback order is relevant to timing. The menu sends a load
-    // notification too, so only a pending attempt may become gameplay.
+    // The menu loads place zero, sometimes while a join is pending.
+    // Require a positive place ID without retaining it.
     if (sig == "(J)V" && ((helper && name == "gameActivity_onGameLoaded") ||
                          (gl && name == "gameLoadedCallback"))) {
+        if (!args || args[0].j <= 0) return none;
         auto state = stain::join::state.load();
         const auto attempt = state.attempt;
         while (state.phase == Phase::Joining && state.attempt == attempt) {

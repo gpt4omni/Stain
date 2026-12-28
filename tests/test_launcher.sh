@@ -123,6 +123,14 @@ echo '{"phase":"menu","game_loaded":false,"join_status":"failed","join_outcome":
 cmp output "$root/game.json"
 grep -q 'loaded, then exited' message
 
+# The game loaded and ended while the latest timing window still covered joining.
+echo '{"phase":"joining","game_loaded":false,"join_status":"left","join_outcome":"loaded","sample_current":false}' >"$root/frames.json"
+./stain report game >output 2>message
+cmp output "$root/game.json"
+[[ $(cat output) == "$game" ]]
+grep -q 'before a gameplay sample' message
+grep -q 'last confirmed gameplay sample' message
+
 # Interrupt a new run before any interval completes. The old live report
 # disappears, and the archived sample is identified on stderr only.
 echo '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":true}' >"$root/frames.json"
@@ -143,6 +151,8 @@ done
 
 # Current samples, an ordinary leave, legacy reports and malformed data stay quiet.
 for latest in '{"phase":"menu","game_loaded":false,"join_status":"left"}' \
+              '{"phase":"game","game_loaded":true,"join_status":"left","join_outcome":"loaded","sample_current":false}' \
+              '{"phase":"menu","game_loaded":false,"join_status":"left","join_outcome":"loaded","sample_current":true}' \
               '{"phase":"joining","game_loaded":false,"join_status":"joining"}' \
               '{"phase":"joining","game_loaded":false,"join_status":"left","join_outcome":"loaded"}' \
               '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":true}' \

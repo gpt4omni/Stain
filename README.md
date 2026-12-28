@@ -87,7 +87,7 @@ then open **Stain** or run `stain` in a terminal.
 | `stain smoke [--scale N]` | Run a 15-second startup test in a separate profile. |
 | `stain meter [--scale N]` | Launch with [frame timing](meter/README.md) enabled. |
 | `stain report` | Print the latest timing window as JSON, including menus. |
-| `stain report game` | Print the latest frame sample from a loaded game as JSON. |
+| `stain report game` | Print the last archived game sample as JSON. |
 | `stain assets` | Time the mapped asset reader and verify every asset. |
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
@@ -155,11 +155,12 @@ and Stain revisions.
    `within_budget_pct` shows the share of intervals no longer than one
    refresh period (`budget_us`).
 
-`stain report game` preserves the last confirmed gameplay sample across
-sessions and package updates. After a failed join it can show an older
-build. Check `stain report` for the latest attempt. `join_outcome` gives
-the first result and `join_status` tracks later changes. The meter cannot
-identify an error code.
+The meter accepts a load callback only during a pending join with a positive
+place ID. It ignores the menu's zero ID and never saves the ID.
+`stain report game` can return an older session's sample, including menu
+frames recorded before this check. Use `stain report` for the latest attempt.
+`join_outcome` gives the first result and `join_status` tracks later changes.
+The meter cannot identify an error code or verify that the game was playable.
 
 The [meter](meter/README.md) measures intervals between successful presentation
 calls. It cannot measure scanout or the engine's internal rendering resolution.

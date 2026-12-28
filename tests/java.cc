@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <latch>
 #include <limits>
 #include <string>
@@ -49,7 +50,7 @@ std::string text(jobject obj) {
     return copy;
 }
 
-void check_context(jobject activity, const std::string& data) {
+void check_context(jobject activity, const std::string& data, const std::string& package) {
     auto files = data + "/files";
     auto assets = call(activity, "getAssets", "()Landroid/content/res/AssetManager;");
     assert(assets == stain_java_assets());
@@ -73,9 +74,9 @@ void check_context(jobject activity, const std::string& data) {
     auto field = env->GetFieldID(env->GetObjectClass(own), "applicationInfo", "Landroid/content/pm/ApplicationInfo;");
     assert(app_info && env->GetObjectField(own, field) == app_info);
     assert(property(own, "versionName") == "2.3.4");
-    assert(property(app_info, "sourceDir") == data + "/base.apk");
+    assert(property(app_info, "sourceDir") == package + "/base.apk");
     assert(property(app_info, "publicSourceDir") == text(call(app, "getPackageResourcePath", "()Ljava/lang/String;")));
-    assert(property(app_info, "nativeLibraryDir") == data && property(app_info, "dataDir") == data);
+    assert(property(app_info, "nativeLibraryDir") == package && property(app_info, "dataDir") == data);
 
     auto resources = call(activity, "getResources", "()Landroid/content/res/Resources;");
     assert(resources && call(resources, "getAssets", "()Landroid/content/res/AssetManager;") == assets);
@@ -89,6 +90,54 @@ void check_context(jobject activity, const std::string& data) {
     auto exception = env->ExceptionOccurred();
     env->ExceptionClear();
     assert(exception && !std::strcmp(stain_class(exception), "android/content/pm/PackageManager$NameNotFoundException"));
+}
+
+void check_file_paths(jobject activity, const std::filesystem::path& data,
+                      const std::filesystem::path& package) {
+    namespace fs = std::filesystem;
+    auto cls = env->FindClass("java/io/File");
+    auto ctor = env->GetMethodID(cls, "<init>", "(Ljava/lang/String;)V");
+    auto file = [&](const fs::path& path) {
+        return env->NewObject(cls, ctor, env->NewStringUTF(path.c_str()));
+    };
+    auto query = [](jobject obj, const char* name) {
+        return env->CallBooleanMethod(obj, method(obj, name, "()Z")) == JNI_TRUE;
+    };
+    for (auto name : {"getDataDir", "getFilesDir", "getCacheDir", "getCodeCacheDir",
+                      "getNoBackupFilesDir", "getObbDir", "getExternalCacheDir"}) {
+        auto dir = call(activity, name, "()Ljava/io/File;");
+        assert(dir && query(dir, "exists") && query(dir, "isDirectory"));
+    }
+    std::ofstream(data / "files/marker") << "fixture";
+    assert(query(file("marker"), "isFile"));
+    assert(text(call(file("marker"), "getCanonicalPath", "()Ljava/lang/String;")) ==
+           fs::canonical(data / "files/marker").string());
+    assert(query(file(package / "base.apk"), "isFile") && query(file(package), "isDirectory"));
+
+    auto params = stain_object("com/roblox/engine/jni/model/PlatformParams");
+    auto assets = text(call(params, "assetFolderPath", "()Ljava/lang/String;"));
+    auto resources = package / "resources";
+    assert(assets == (resources / "content/").string());
+    fs::create_directories(resources / "content/nested");
+    fs::create_directories(resources / "android");
+    for (const auto& path : {resources, fs::path(assets), resources / "content/nested", resources / "content/../android"}) {
+        auto dir = file(path);
+        assert(query(dir, "exists") && query(dir, "isDirectory") && !query(dir, "isFile"));
+        assert(text(call(dir, "getCanonicalPath", "()Ljava/lang/String;")) == fs::canonical(path).string());
+    }
+    fs::create_directory(package / "resources-other");
+    fs::create_directory_symlink(package / "resources-other", resources / "outside");
+    fs::create_directory_symlink(data, resources / "profile-link");
+    fs::create_directory_symlink(package / "resources-other", data / "files/outside");
+    std::ofstream(resources / "content/unlisted") << "fixture";
+    std::ofstream(package / "version.txt") << "fixture";
+    for (const auto& path : {resources / "outside", resources / "profile-link", resources / "../resources-other",
+                             resources / "content/unlisted", package / "version.txt", package / "resources-other",
+                             package.parent_path(), data / "files/outside"}) {
+        auto hidden = file(path);
+        assert(!query(hidden, "exists") && !query(hidden, "isDirectory") && !query(hidden, "isFile"));
+        assert(!call(hidden, "getCanonicalPath", "()Ljava/lang/String;"));
+    }
 }
 
 void check_network(jobject activity) {
@@ -410,6 +459,16 @@ void check_java() {
     assert(!env->CallLongMethod(box, method(box, "unknown", "()J")));
 }
 
+void check_uptime() {
+    auto clock = env->FindClass("android/os/SystemClock");
+    auto millis = env->GetStaticMethodID(clock, "uptimeMillis", "()J");
+    auto nanos = env->GetStaticMethodID(clock, "uptimeNanos", "()J");
+    auto before = env->CallStaticLongMethod(clock, millis);
+    auto sample = env->CallStaticLongMethod(clock, nanos);
+    auto after = env->CallStaticLongMethod(clock, millis);
+    assert(sample > 0 && before <= sample / 1000000 && sample / 1000000 <= after);
+}
+
 void check_bytes() {
     // A, embedded NUL, two- and three-byte scalars, a supplementary
     // character and unpaired surrogates, as UTF-16 code units.
@@ -463,8 +522,10 @@ void check_fixed_strings(jobject activity) {
     };
     check([&] { return call(activity, "getPackageName", "()Ljava/lang/String;"); }, "com.roblox.client");
     auto locale = env->FindClass("com/roblox/engine/jni/locale/NativeLocaleJavaInterface");
-    auto get = env->GetStaticMethodID(locale, "getLocale", "()Ljava/lang/String;");
-    check([&] { return env->CallStaticObjectMethod(locale, get); }, "en_US");
+    for (auto name : {"getLocale", "getRobloxLocale", "getGameLocale"}) {
+        auto get = env->GetStaticMethodID(locale, name, "()Ljava/lang/String;");
+        check([&] { return env->CallStaticObjectMethod(locale, get); }, "en_US");
+    }
     auto build = env->FindClass("android/os/Build");
     auto model = env->GetStaticFieldID(build, "MODEL", "Ljava/lang/String;");
     check([&] { return env->GetStaticObjectField(build, model); }, "Linux x86_64");
@@ -559,9 +620,11 @@ void check_callbacks(jobject activity) {
     auto gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
     auto start = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStart", "()V")); };
     auto stop = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onExperienceStop", "(D)V"), 0.5); };
-    auto loaded = [&] { env->CallVoidMethod(helper, method(helper, "gameActivity_onGameLoaded", "(J)V"), jlong(1)); };
+    auto helper_load = method(helper, "gameActivity_onGameLoaded", "(J)V");
+    auto gl_load = env->GetStaticMethodID(gl, "gameLoadedCallback", "(J)V");
+    auto loaded = [&] { env->CallVoidMethod(helper, helper_load, jlong(1)); };
     auto leave = [&] { env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameDidLeave", "()V")); };
-    loaded(); // Menu startup can send the same callback as a completed join.
+    loaded(); // No pending attempt.
     assert(stain_frame_state().phase == Phase::Menu);
     auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
     auto window = [&] { call(manager, "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;"); };
@@ -570,6 +633,22 @@ void check_callbacks(jobject activity) {
     stop();
     assert(!stain_frame_state().flags && !stain::join::snapshot().duration_ms);
     stain::join::enabled = true;
+    // A menu load can overlap a join or a return to the app. Neither
+    // callback should finish the attempt until it reports a real place.
+    auto menu_load = [&] {
+        env->CallVoidMethod(helper, helper_load, jlong(0));
+        env->CallStaticVoidMethod(gl, gl_load, jlong(0));
+        auto pending = stain::join::snapshot();
+        assert(pending.status.phase == Phase::Joining && !pending.duration_ms);
+    };
+    start();
+    menu_load();
+    env->CallVoidMethodA(helper, helper_load, nullptr);
+    env->CallStaticVoidMethodA(gl, gl_load, nullptr);
+    env->CallVoidMethod(helper, helper_load, jlong(-1));
+    env->CallStaticVoidMethod(gl, gl_load, jlong(-1));
+    stop();
+    assert(stain::join::snapshot().outcome == Phase::Left);
     auto cm = stain_object("android/net/ConnectivityManager");
     auto caps = stain_object("android/net/NetworkCapabilities");
     auto query = [&] { call(cm, "getActiveNetwork", "()Landroid/net/Network;"); };
@@ -600,6 +679,7 @@ void check_callbacks(jobject activity) {
     start();
     env->CallVoidMethod(helper, method(helper, "gameActivity_onGameLoaded", "()V"));
     assert(stain_frame_state().phase == Phase::Joining);
+    menu_load();
     query();
     loaded();
     assert(stain_app_ready() && stain_in_game());
@@ -607,6 +687,7 @@ void check_callbacks(jobject activity) {
     auto previous = stain_frame_state();
     auto duration = stain::join::snapshot().duration_ms;
     assert(duration);
+    env->CallStaticVoidMethod(gl, gl_load, jlong(1));
     window();
     assert(stain_frame_state() == previous);
     leave();
@@ -614,7 +695,8 @@ void check_callbacks(jobject activity) {
     assert(stain::join::snapshot().duration_ms == duration);
     assert(stain::join::snapshot().outcome == Phase::Game);
     start();
-    env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "gameLoadedCallback", "(J)V"), jlong(1));
+    menu_load();
+    env->CallStaticVoidMethod(gl, gl_load, jlong(1));
     assert(stain_in_game() && previous.attempt != stain_frame_state().attempt);
     stop();
     assert(stain_app_ready() && !stain_in_game());
@@ -661,24 +743,29 @@ void check_callbacks(jobject activity) {
 int main() {
     char directory[] = "/tmp/stain-java-XXXXXX";
     if (!mkdtemp(directory)) return 1;
-    std::string files = std::string(directory) + "/files";
-    std::string apk = std::string(directory) + "/base.apk";
+    namespace fs = std::filesystem;
+    const fs::path root = directory, data = root / "linked", package = root / "package";
+    fs::create_directory(root / "data");
+    fs::create_directory_symlink(root / "data", data);
+    fs::create_directory(package);
+    std::ofstream(package / "base.apk") << "fixture";
     setenv("STAIN_VERSION_CODE", "42", 1);
     setenv("STAIN_VERSION_NAME", "2.3.4", 1);
-    stain_java_config(apk.c_str(), files.c_str(), directory, 1200, 800);
+    stain_java_config((package / "base.apk").c_str(), (data / "files").c_str(), package.c_str(), 1200, 800);
     env = stain_env();
     auto activity = stain_object("com/roblox/client/startup/MainGameActivity");
-    check_context(activity, directory);
+    check_context(activity, data.string(), package.string());
+    check_file_paths(activity, data, package);
     check_network(activity);
     check_display(activity);
     check_snapshot_lifetime(activity);
     check_java();
+    check_uptime();
     check_bytes();
     check_fixed_strings(activity);
     check_android_version();
     check_join_clock();
     check_callbacks(activity);
     assert(!env->ExceptionCheck());
-    std::filesystem::remove(files);
-    std::filesystem::remove(directory);
+    fs::remove_all(root);
 }

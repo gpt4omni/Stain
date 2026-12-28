@@ -103,3 +103,12 @@ test "warn when an archive precedes the latest meter window" {
     assert meter_notice("", true).contains("No current meter")
     assert meter_notice("", false).is_empty()
 }
+
+test "a quick leave can precede the first gameplay interval" {
+    let left = "{\"phase\":\"joining\",\"game_loaded\":false,\"join_status\":\"left\",\"join_outcome\":\"loaded\",\"sample_current\":false}"
+    assert meter_notice(left, true).contains("before a gameplay sample")
+    assert meter_notice(left.replace("joining", "startup"), true).contains("join_status=left")
+    assert meter_notice(left.replace("joining", "menu"), true).is_empty()
+    assert meter_notice(left.replace("current\":false", "current\":true"), true).is_empty()
+    assert meter_notice(left, false).is_empty()
+}

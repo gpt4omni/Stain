@@ -66,6 +66,12 @@ priv fn meter_notice(latest: str, archived: bool) -> str {
         if loaded { return "The game loaded, then exited with an error (join_status=failed)." }
         return "The latest meter report records an exit with an error (join_status=failed)."
     }
+    // A menu window can follow ordinary play. A startup or joining window
+    // still visible after a load and leave predates that game's first interval.
+    if archived && loaded && sample.join_status == "left" && !sample.game_loaded &&
+        (sample.phase == "joining" || sample.phase == "startup") && sample.sample_current is .Some(false) {
+        return "The game loaded, then ended before a gameplay sample was recorded (join_status=left)."
+    }
     if sample.join_status == "left" && !loaded {
         if sample.join_outcome is .Some("left") {
             return "The client left before confirming a game load (join_status=left)."

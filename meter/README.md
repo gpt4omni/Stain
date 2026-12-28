@@ -29,13 +29,16 @@ and before and after normal activity shutdown. An abrupt exit can still
 leave the previous checkpoint on disk. A final `joining` status means
 the report has no later outcome for that attempt.
 `frames.json` shows the latest phase with measurements. Starting a join
-begins a separate `joining` window. A game load notification counts only
-while a join is pending. Leaving, stopping or reporting an error ends the
-attempt. The meter uses only the callback sequence and ignores arguments.
+begins a separate `joining` window. The meter accepts a load callback only
+while a join is pending and the place ID is positive. It ignores the menu's
+zero ID and never stores the ID. Leaving, stopping or reporting an error
+ends the attempt. A load callback alone cannot establish that the game
+was playable.
 
-`game.json` keeps the last confirmed gameplay sample across menus, failed
-joins and sessions until a new one replaces it. `stain report game` ignores
-older reports that lack the `game_loaded` marker.
+`game.json` keeps the last measured game window across menus, failed joins
+and sessions. `stain report game` requires `phase` set to `game` and
+`game_loaded` set to true. Older archives with both markers remain readable
+and may include menu frames from before the positive ID check.
 The startup test writes separately to `smoke/frames.json`.
 Saved reports can outlast a package change. Check `build_code` before
 comparing them. Matching codes alone cannot identify the recording session
@@ -45,7 +48,7 @@ or the Stain launcher revision. Older reports can lack this field.
 | --- | --- |
 | `build_code` | Numeric Android package version code at launch, or `null` if absent or invalid. |
 | `phase` | `startup`, `menu`, `joining` or `game`. |
-| `game_loaded` | True only for a gameplay window after a confirmed load. |
+| `game_loaded` | True for a measured `game` window. That window can belong to a previous attempt. |
 | `sample_current` | In `frames.json` only. True when the measured window matches the phase, join attempt and display settings at the last checkpoint. |
 | `join_status` | `unknown`, `joining`, `loaded`, `failed` or `left`. Only an explicit exit-with-error callback marks a failure. |
 | `first_present_ms` | Milliseconds from meter setup to the first successful presentation in this run. |
@@ -117,13 +120,15 @@ error. Read them with `stain report`.
 | `resources_unsupported` | True if an unsupported `AssetManager.open`, `AssetManager.list` or `Resources.getIdentifier` call was observed. Otherwise `null`. |
 | `window_unsupported` | True if an unsupported `WindowManager.getMaximumWindowMetrics` or `WindowMetrics.getWindowInsets` call was observed. Otherwise `null`. |
 | `asset_lookup_normalized` | True if a package asset lookup missed the literal path and succeeded after path normalization during the join. This includes metadata checks. `null` means no such success was observed. |
-| `join_duration_ms` | Whole milliseconds from the start callback to the first load, leave, stop or error callback. Null before a result. A later exit preserves the initial duration. |
-| `join_outcome` | First result for the attempt. A load gives `loaded`, a leave or stop gives `left`, and an error gives `failed`. It stays `null` until the first result. |
+| `join_duration_ms` | Whole milliseconds from the start callback to the first accepted load, leave, stop or error. Null before a result. A later exit preserves the initial duration. |
+| `join_outcome` | First result for the attempt. An accepted load gives `loaded`, a leave or stop gives `left`, and an error gives `failed`. It stays `null` until the first result. |
 
 For example, a load followed immediately by a leave gives `join_outcome`
 of `loaded` and `join_status` of `left`. These callbacks can occur before
 two successful presentations, in which case the attempt produced no
-gameplay sample.
+gameplay sample. If the latest timing window still shows a stale `startup`
+or `joining` sample, `stain report game` warns before printing an older
+archive.
 
 The observations contain no arguments, names, addresses or error codes.
 Other work in the same process can set them during a join. A null resource
