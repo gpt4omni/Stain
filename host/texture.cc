@@ -1,0 +1,261 @@
+#include "texture.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <emmintrin.h>
+
+namespace stain {
+namespace {
+using Color = std::array<int, 3>;
+
+int distance2(Color a, Color b) {
+    int d = 0;
+    for (int i = 0; i < 3; ++i) d += (a[i] - b[i]) * (a[i] - b[i]);
+    return d;
+}
+
+uint16_t rgb565(Color c) {
+    return ((c[0] * 31 + 127) / 255 << 11) | ((c[1] * 63 + 127) / 255 << 5) |
+           ((c[2] * 31 + 127) / 255);
+}
+
+constexpr int expand5(int n) { return (n << 3) | (n >> 2); }
+
+Color unpack(uint16_t n) {
+    int g = (n >> 5) & 63;
+    return {expand5(n >> 11), (g << 2) | (g >> 4), expand5(n & 31)};
+}
+
+// One bit in the low position of every BC1 selector.
+constexpr uint32_t all_texels = 0x55555555;
+
+// Expand ETC1 column bits into row-major BC1 positions, two columns per lookup.
+uint32_t indices(const uint8_t* p, unsigned width, unsigned height) {
+    static constexpr auto columns = [] {
+        std::array<uint32_t, 256> table{};
+        for (unsigned i = 0; i < 256; ++i)
+            for (unsigned bit = 0; bit < 8; ++bit)
+                table[i] |= ((i >> bit) & 1) << (2 * (bit / 4 + 4 * (bit % 4)));
+        return table;
+    }();
+    auto plane = [](const uint8_t* ptr) { return columns[ptr[1]] | (columns[ptr[0]] << 4); };
+    uint32_t values = (plane(p) << 1) | plane(p + 2);
+    if (width >= 4 && height >= 4) return values;
+
+    // Replicate visible edges to keep padding out of the endpoint search.
+    uint32_t padded = 0;
+    for (unsigned y = 0; y < 4; ++y) {
+        for (unsigned x = 0; x < 4; ++x) {
+            unsigned i = 4 * std::min(y, height - 1) + std::min(x, width - 1);
+            padded |= ((values >> (2 * i)) & 3) << (2 * (4 * y + x));
+        }
+    }
+    return padded;
+}
+
+// For each channel and modifier table, ETC1 has 16 possible individual
+// levels followed here by the 32 differential levels. Precompute the four
+// clamped values for each combination once at compile time (1536 bytes).
+constexpr auto ramps = [] {
+    constexpr int delta[8][4] = {
+        {2,8,-2,-8}, {5,17,-5,-17}, {9,29,-9,-29}, {13,42,-13,-42},
+        {18,60,-18,-60}, {24,80,-24,-80}, {33,106,-33,-106}, {47,183,-47,-183}
+    };
+    std::array<std::array<std::array<uint8_t, 4>, 48>, 8> table{};
+    for (int j = 0; j < 8; ++j) {
+        for (int v = 0; v < 48; ++v) {
+            int base = v < 16 ? v * 17 : expand5(v - 16);
+            for (int i = 0; i < 4; ++i)
+                table[j][v][i] = std::clamp(base + delta[j][i], 0, 255);
+        }
+    }
+    return table;
+}();
+
+// Keep each channel contiguous for vectorized distance calculations.
+struct EtcPalette {
+    uint8_t channels[3][8];
+    Color operator[](int i) const { return {channels[0][i], channels[1][i], channels[2][i]}; }
+};
+
+// Use pairs of signed 16-bit differences. SSE2's multiply-add computes
+// R² + G² and B² + 0² for four source colors at a time.
+std::array<int, 8> distances(const EtcPalette& colors, Color c) {
+    auto load = [&](int i) { return _mm_loadu_si64(colors.channels[i]); };
+    auto zero = _mm_setzero_si128();
+    auto rg = _mm_unpacklo_epi8(load(0), load(1));
+    auto b = _mm_unpacklo_epi8(load(2), zero);
+    std::array<int, 8> out;
+    for (int j = 0; j < 2; ++j) {
+        auto x = j ? _mm_unpackhi_epi8(rg, zero) : _mm_unpacklo_epi8(rg, zero);
+        auto y = j ? _mm_unpackhi_epi16(b, zero) : _mm_unpacklo_epi16(b, zero);
+        x = _mm_sub_epi16(x, _mm_set1_epi32(c[0] | c[1] << 16));
+        y = _mm_sub_epi16(y, _mm_set1_epi32(c[2]));
+        auto d = _mm_add_epi32(_mm_madd_epi16(x, x), _mm_madd_epi16(y, y));
+        std::memcpy(&out[4 * j], &d, sizeof d);
+    }
+    return out;
+}
+
+std::array<int, 2> distances(const Color (&pair)[2], Color c) {
+    return {distance2(pair[0], c), distance2(pair[1], c)};
+}
+
+template<int N>
+bool encode(const auto& colors, const uint32_t (&masks)[N], Color a, Color b, uint8_t* dst) {
+    uint16_t first = rgb565(a), second = rgb565(b);
+    if (second > first) std::swap(first, second);
+    Color palette[4] = {unpack(first), unpack(second)};
+    for (int i = 0; i < 3; ++i) {
+        palette[2][i] = (2 * palette[0][i] + palette[1][i]) / 3;
+        palette[3][i] = (palette[0][i] + 2 * palette[1][i]) / 3;
+    }
+    uint32_t selectors = 0;
+    if (first != second) {
+        // Compare all source colors with one quantized BC1 color at a time.
+        // The low bits ensure that the lower BC1 index wins equal distances.
+        auto best = distances(colors, palette[0]);
+        for (int& d : best) d *= 4;
+        for (int j = 1; j < 4; ++j) {
+            auto d = distances(colors, palette[j]);
+            for (int i = 0; i < N; ++i)
+                best[i] = std::min(best[i], 4 * d[i] + j);
+        }
+        // Multiplying by the mask fills every occurrence of the source color.
+        for (int i = 0; i < N; ++i)
+            selectors |= (best[i] & 3) * masks[i];
+    }
+    std::memcpy(dst, &first, 2);
+    std::memcpy(dst + 2, &second, 2);
+    std::memcpy(dst + 4, &selectors, 4);
+    return true;
+}
+
+// OES_compressed_ETC1_RGB8_texture, section 3.8.3. ETC1 indexes the
+// two bit planes by column. S3TC stores two consecutive bits per row texel.
+bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned height) {
+    int base[2][3];
+    for (int i = 0; i < 3; ++i) {
+        int v = src[i];
+        if (src[3] & 2) {
+            int first = v >> 3;
+            int second = first + (v & 3) - (v & 4);
+            if (second < 0 || second > 31) return false;
+            base[0][i] = 16 + first;
+            base[1][i] = 16 + second;
+        } else {
+            base[0][i] = v >> 4;
+            base[1][i] = v & 15;
+        }
+    }
+    int tables[2] = {src[3] >> 5, (src[3] >> 2) & 7};
+
+    EtcPalette colors;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 8; ++i)
+            colors.channels[c][i] = ramps[tables[i / 4]][base[i / 4][c]][i % 4];
+
+    uint32_t bits = indices(src + 4, width, height);
+    bool flip = src[3] & 1;
+    uint32_t first = flip ? 0x5555 : 0x05050505;
+    if ((flip ? height : width) <= 2) first = all_texels;
+    uint32_t second = first ^ all_texels;
+    unsigned origin = bits & 3, opposite = bits >> 30;
+
+    // Solid halves need only two colors. They are already the farthest pair.
+    if (second && bits == (origin * first | opposite * second)) {
+        Color pair[] = {colors[origin], colors[4 + opposite]};
+        uint32_t masks[] = {first, second};
+        return encode(pair, masks, pair[0], pair[1], dst);
+    }
+
+    // Each half has at most four colors. A texel belongs to a color's mask
+    // when both selector bits match and the texel is in the correct half.
+    uint32_t masks[8];
+    int order[8];
+    for (int i = 0; i < 8; ++i) {
+        uint32_t mismatch = bits ^ ((i % 4) * all_texels);
+        masks[i] = (i < 4 ? first : second) & ~(mismatch | (mismatch >> 1));
+        // Pack the tie breakers below the distance. Missing colors must
+        // stay negative even at the maximum squared distance (3 * 255²).
+        order[i] = masks[i] ? 8 * (31 - std::countr_zero(masks[i])) + i : INT32_MIN;
+    }
+    auto farthest = [&](Color from) {
+        // Rank by squared RGB distance, then by earliest row-major texel.
+        // The low three bits recover the chosen palette index.
+        auto d = distances(colors, from);
+        int best = 0;
+        for (int i = 0; i < 8; ++i)
+            best = std::max(best, 256 * d[i] + order[i]);
+        return colors[best & 7];
+    };
+    auto a = farthest(colors[origin]);
+    return encode(colors, masks, a, farthest(a), dst);
+}
+} // namespace
+
+std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
+    static_assert(std::endian::native == std::endian::little);
+    constexpr uint8_t ktx[] = {0xab, 'K','T','X',' ','1','1',0xbb,13,10,26,10};
+    if (input.size() < 64 || input.size() > 16u << 20 ||
+        std::memcmp(input.data(), ktx, sizeof ktx)) return {};
+    auto word = [&](size_t pos) {
+        uint32_t value;
+        std::memcpy(&value, input.data() + pos, 4);
+        return value;
+    };
+    // Only little-endian, 2D, non-array GL_ETC1_RGB8_OES textures.
+    if (word(12) != 0x04030201 || word(16) || word(20) != 1 || word(24) ||
+        word(28) != 0x8d64 || word(32) != 0x1907 || word(44) || word(48) || word(52) != 1)
+        return {};
+    unsigned w = word(36), h = word(40), levels = word(56);
+    if (!w || !h || w > 16384 || h > 16384 || !levels ||
+        levels > unsigned(std::bit_width(std::max(w, h))) || word(60) % 4) return {};
+    size_t pos = 64ull + word(60);
+    if (pos > input.size()) return {};
+    std::unique_ptr<uint8_t[]> result(new (std::nothrow) uint8_t[input.size()]);
+    if (!result) return {};
+    std::memcpy(result.get(), input.data(), pos);
+    constexpr uint32_t bc1 = 0x83f0; // GL_COMPRESSED_RGB_S3TC_DXT1_EXT
+    std::memcpy(result.get() + 28, &bc1, 4);
+
+    // Large images often repeat exact blocks. Keep offsets into this image
+    // only. A miss, collision or allocation failure falls back to conversion.
+    constexpr unsigned hash_bits = 12, slots = 1u << hash_bits;
+    std::unique_ptr<uint32_t[]> recent;
+    // Bound the temporary table to 16 KiB and a quarter of the payload.
+    if (input.size() - pos >= 4 * slots * sizeof(uint32_t))
+        recent.reset(new (std::nothrow) uint32_t[slots]());
+    for (unsigned level = 0; level < levels; ++level) {
+        auto bytes = ((w + 3) / 4) * ((h + 3) / 4) * 8;
+        if (input.size() - pos < 4 + bytes || word(pos) != bytes) return {};
+        std::memcpy(result.get() + pos, input.data() + pos, 4);
+        pos += 4;
+        for (unsigned y = 0; y < h; y += 4) {
+            for (unsigned x = 0; x < w; x += 4, pos += 8) {
+                auto src = input.data() + pos;
+                auto dst = result.get() + pos;
+                // Edge blocks depend on the visible dimensions as well.
+                if (recent && w - x >= 4 && h - y >= 4) {
+                    uint64_t block;
+                    std::memcpy(&block, src, 8);
+                    auto slot = (block * 0x9e3779b97f4a7c15ull) >> (64 - hash_bits);
+                    auto& last = recent[slot];
+                    if (last && !std::memcmp(input.data() + last, src, 8)) {
+                        std::memcpy(dst, result.get() + last, 8);
+                        continue;
+                    }
+                    last = pos;
+                }
+                if (!convert_block(src, dst, w - x, h - y)) return {};
+            }
+        }
+        w = std::max(w / 2, 1u);
+        h = std::max(h / 2, 1u);
+    }
+    if (pos != input.size()) return {};
+    return result;
+}
+} // namespace stain

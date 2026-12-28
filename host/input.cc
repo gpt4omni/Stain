@@ -1,8 +1,10 @@
 #include "input.h"
+#include "profile.h"
 #include "display.h"
 #include "jni_vm.h"
 
 #include <SDL3/SDL.h>
+#include <linux/input-event-codes.h>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -29,66 +31,83 @@ jlong uptime(Uint64 timestamp) {
     return (origin + jlong(timestamp ? timestamp : SDL_GetTicksNS())) / 1000000;
 }
 
-// Physical positions for game controls. Printable characters are resolved
-// separately through the active SDL keyboard layout.
-jint keycode(SDL_Scancode sc) {
-    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) return 29 + (sc - SDL_SCANCODE_A);
-    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return 8 + (sc - SDL_SCANCODE_1);
-    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return 131 + (sc - SDL_SCANCODE_F1);
-    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9) return 145 + (sc - SDL_SCANCODE_KP_1);
+// GameActivity exposes Android KeyEvent codes and Unicode. The engine's
+// direct keyboard callback takes the Linux scan code first, then the
+// Android code. SDL raw codes differ between X11 and Wayland.
+struct KeyCode {
+    jint scan, android;
+};
+KeyCode keycode(SDL_Scancode sc) {
+    static constexpr jint letters[] = {
+        KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,
+        KEY_N, KEY_O, KEY_P, KEY_Q, KEY_R, KEY_S, KEY_T, KEY_U, KEY_V, KEY_W, KEY_X, KEY_Y, KEY_Z
+    };
+    static constexpr jint keypad[] = {
+        KEY_KP1, KEY_KP2, KEY_KP3, KEY_KP4, KEY_KP5, KEY_KP6, KEY_KP7, KEY_KP8, KEY_KP9
+    };
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z)
+        return {letters[sc - SDL_SCANCODE_A], 29 + (sc - SDL_SCANCODE_A)};
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9)
+        return {KEY_1 + (sc - SDL_SCANCODE_1), 8 + (sc - SDL_SCANCODE_1)};
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F10)
+        return {KEY_F1 + (sc - SDL_SCANCODE_F1), 131 + (sc - SDL_SCANCODE_F1)};
+    if (sc >= SDL_SCANCODE_KP_1 && sc <= SDL_SCANCODE_KP_9)
+        return {keypad[sc - SDL_SCANCODE_KP_1], 145 + (sc - SDL_SCANCODE_KP_1)};
     switch (sc) {
-    case SDL_SCANCODE_AC_BACK: return 4;
-    case SDL_SCANCODE_0: return 7;
-    case SDL_SCANCODE_UP: return 19;
-    case SDL_SCANCODE_DOWN: return 20;
-    case SDL_SCANCODE_LEFT: return 21;
-    case SDL_SCANCODE_RIGHT: return 22;
-    case SDL_SCANCODE_COMMA: return 55;
-    case SDL_SCANCODE_PERIOD: return 56;
-    case SDL_SCANCODE_LALT: return 57;
-    case SDL_SCANCODE_RALT: return 58;
-    case SDL_SCANCODE_LSHIFT: return 59;
-    case SDL_SCANCODE_RSHIFT: return 60;
-    case SDL_SCANCODE_TAB: return 61;
-    case SDL_SCANCODE_SPACE: return 62;
-    case SDL_SCANCODE_RETURN: return 66;
-    case SDL_SCANCODE_BACKSPACE: return 67;
-    case SDL_SCANCODE_GRAVE: return 68;
-    case SDL_SCANCODE_MINUS: return 69;
-    case SDL_SCANCODE_EQUALS: return 70;
-    case SDL_SCANCODE_LEFTBRACKET: return 71;
-    case SDL_SCANCODE_RIGHTBRACKET: return 72;
-    case SDL_SCANCODE_NONUSBACKSLASH:
-    case SDL_SCANCODE_BACKSLASH: return 73;
-    case SDL_SCANCODE_SEMICOLON: return 74;
-    case SDL_SCANCODE_APOSTROPHE: return 75;
-    case SDL_SCANCODE_SLASH: return 76;
-    case SDL_SCANCODE_APPLICATION: return 82;
-    case SDL_SCANCODE_PAGEUP: return 92;
-    case SDL_SCANCODE_PAGEDOWN: return 93;
-    case SDL_SCANCODE_ESCAPE: return 111;
-    case SDL_SCANCODE_DELETE: return 112;
-    case SDL_SCANCODE_LCTRL: return 113;
-    case SDL_SCANCODE_RCTRL: return 114;
-    case SDL_SCANCODE_CAPSLOCK: return 115;
-    case SDL_SCANCODE_SCROLLLOCK: return 116;
-    case SDL_SCANCODE_LGUI: return 117;
-    case SDL_SCANCODE_RGUI: return 118;
-    case SDL_SCANCODE_PRINTSCREEN: return 120;
-    case SDL_SCANCODE_PAUSE: return 121;
-    case SDL_SCANCODE_HOME: return 122;
-    case SDL_SCANCODE_END: return 123;
-    case SDL_SCANCODE_INSERT: return 124;
-    case SDL_SCANCODE_NUMLOCKCLEAR: return 143;
-    case SDL_SCANCODE_KP_0: return 144;
-    case SDL_SCANCODE_KP_DIVIDE: return 154;
-    case SDL_SCANCODE_KP_MULTIPLY: return 155;
-    case SDL_SCANCODE_KP_MINUS: return 156;
-    case SDL_SCANCODE_KP_PLUS: return 157;
-    case SDL_SCANCODE_KP_PERIOD: return 158;
-    case SDL_SCANCODE_KP_ENTER: return 160;
-    case SDL_SCANCODE_KP_EQUALS: return 161;
-    default: return 0;
+    case SDL_SCANCODE_F11: return {KEY_F11, 141};
+    case SDL_SCANCODE_F12: return {KEY_F12, 142};
+    case SDL_SCANCODE_NONUSBACKSLASH: return {KEY_102ND, 73};
+    case SDL_SCANCODE_AC_BACK: return {KEY_BACK, 4};
+    case SDL_SCANCODE_0: return {KEY_0, 7};
+    case SDL_SCANCODE_UP: return {KEY_UP, 19};
+    case SDL_SCANCODE_DOWN: return {KEY_DOWN, 20};
+    case SDL_SCANCODE_LEFT: return {KEY_LEFT, 21};
+    case SDL_SCANCODE_RIGHT: return {KEY_RIGHT, 22};
+    case SDL_SCANCODE_COMMA: return {KEY_COMMA, 55};
+    case SDL_SCANCODE_PERIOD: return {KEY_DOT, 56};
+    case SDL_SCANCODE_LALT: return {KEY_LEFTALT, 57};
+    case SDL_SCANCODE_RALT: return {KEY_RIGHTALT, 58};
+    case SDL_SCANCODE_LSHIFT: return {KEY_LEFTSHIFT, 59};
+    case SDL_SCANCODE_RSHIFT: return {KEY_RIGHTSHIFT, 60};
+    case SDL_SCANCODE_TAB: return {KEY_TAB, 61};
+    case SDL_SCANCODE_SPACE: return {KEY_SPACE, 62};
+    case SDL_SCANCODE_RETURN: return {KEY_ENTER, 66};
+    case SDL_SCANCODE_BACKSPACE: return {KEY_BACKSPACE, 67};
+    case SDL_SCANCODE_GRAVE: return {KEY_GRAVE, 68};
+    case SDL_SCANCODE_MINUS: return {KEY_MINUS, 69};
+    case SDL_SCANCODE_EQUALS: return {KEY_EQUAL, 70};
+    case SDL_SCANCODE_LEFTBRACKET: return {KEY_LEFTBRACE, 71};
+    case SDL_SCANCODE_RIGHTBRACKET: return {KEY_RIGHTBRACE, 72};
+    case SDL_SCANCODE_BACKSLASH: return {KEY_BACKSLASH, 73};
+    case SDL_SCANCODE_SEMICOLON: return {KEY_SEMICOLON, 74};
+    case SDL_SCANCODE_APOSTROPHE: return {KEY_APOSTROPHE, 75};
+    case SDL_SCANCODE_SLASH: return {KEY_SLASH, 76};
+    case SDL_SCANCODE_APPLICATION: return {KEY_COMPOSE, 82};
+    case SDL_SCANCODE_PAGEUP: return {KEY_PAGEUP, 92};
+    case SDL_SCANCODE_PAGEDOWN: return {KEY_PAGEDOWN, 93};
+    case SDL_SCANCODE_ESCAPE: return {KEY_ESC, 111};
+    case SDL_SCANCODE_DELETE: return {KEY_DELETE, 112};
+    case SDL_SCANCODE_LCTRL: return {KEY_LEFTCTRL, 113};
+    case SDL_SCANCODE_RCTRL: return {KEY_RIGHTCTRL, 114};
+    case SDL_SCANCODE_CAPSLOCK: return {KEY_CAPSLOCK, 115};
+    case SDL_SCANCODE_SCROLLLOCK: return {KEY_SCROLLLOCK, 116};
+    case SDL_SCANCODE_LGUI: return {KEY_LEFTMETA, 117};
+    case SDL_SCANCODE_RGUI: return {KEY_RIGHTMETA, 118};
+    case SDL_SCANCODE_PRINTSCREEN: return {KEY_SYSRQ, 120};
+    case SDL_SCANCODE_PAUSE: return {KEY_PAUSE, 121};
+    case SDL_SCANCODE_HOME: return {KEY_HOME, 122};
+    case SDL_SCANCODE_END: return {KEY_END, 123};
+    case SDL_SCANCODE_INSERT: return {KEY_INSERT, 124};
+    case SDL_SCANCODE_NUMLOCKCLEAR: return {KEY_NUMLOCK, 143};
+    case SDL_SCANCODE_KP_0: return {KEY_KP0, 144};
+    case SDL_SCANCODE_KP_DIVIDE: return {KEY_KPSLASH, 154};
+    case SDL_SCANCODE_KP_MULTIPLY: return {KEY_KPASTERISK, 155};
+    case SDL_SCANCODE_KP_MINUS: return {KEY_KPMINUS, 156};
+    case SDL_SCANCODE_KP_PLUS: return {KEY_KPPLUS, 157};
+    case SDL_SCANCODE_KP_PERIOD: return {KEY_KPDOT, 158};
+    case SDL_SCANCODE_KP_ENTER: return {KEY_KPENTER, 160};
+    case SDL_SCANCODE_KP_EQUALS: return {KEY_KPEQUAL, 161};
+    default: return {};
     }
 }
 
@@ -110,7 +129,8 @@ jint meta_state(SDL_Keymod mod) {
 
 struct HeldKey {
     bool held, direct;
-    jint scan, repeats;
+    KeyCode code;
+    jint repeats;
     jlong down;
 };
 struct Pointer {
@@ -148,6 +168,12 @@ thread_local HeldKey keys[SDL_SCANCODE_COUNT];
 thread_local jint modifiers;
 thread_local Motion mouse, touch;
 thread_local bool mouse_direct;
+struct Camera {
+    SDL_WindowID window;
+    SDL_FPoint position;
+    bool centered;
+};
+thread_local Camera camera;
 
 void* native(const char* name, const char* signature) {
     if (auto ptr = stain_native("com/google/androidgamesdk/GameActivity", name, signature))
@@ -177,7 +203,7 @@ struct Target {
     void key(SDL_Scancode sc, bool down, jint unicode, bool canceled = false) const {
         auto& k = keys[sc];
         if (k.direct && direct && direct->key) {
-            direct->key(stain_env(), direct->graphics, down, keycode(sc), unicode,
+            direct->key(stain_env(), direct->graphics, down, k.code.scan, k.code.android,
                         down && k.repeats != 0);
             return;
         }
@@ -189,7 +215,7 @@ struct Target {
         auto callback = down ? press : release;
         if (!callback) return;
         Event e{object, Keyboard, 1, down ? Down : Up, modifiers, time, k.down,
-                keycode(sc), k.scan, down ? k.repeats : 0, unicode, canceled ? 0x20 : 0};
+                k.code.android, k.code.scan, down ? k.repeats : 0, unicode, canceled ? 0x20 : 0};
         current = &e;
         callback(stain_env(), activity, handle, object);
         current = nullptr;
@@ -220,26 +246,29 @@ struct Target {
 
 void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consumed) {
     modifiers = meta_state(e.mod);
-    if (!keycode(e.scancode)) return;
+    auto code = keycode(e.scancode);
+    if (!code.scan) return;
     auto& key = keys[e.scancode];
     bool down = e.type == SDL_EVENT_KEY_DOWN;
     if (!down && !key.held) return;
     if (down) {
         if (ime_consumed || (e.repeat && !key.held)) return;
         if (key.held) ++key.repeats;
-        else key = {true, target.direct && target.direct->key, e.raw, 0, target.time};
+        else key = {true, target.direct && target.direct->key, code, 0, target.time};
     }
 
-    SDL_Keycode ch = SDL_GetKeyFromScancode(e.scancode, e.mod, false);
-    if (ch == SDLK_UNKNOWN) ch = e.key;
-    if (ch == SDLK_RETURN || ch == SDLK_KP_ENTER) ch = '\n';
-    if (ch > 0x10ffff || ch == SDLK_DELETE || (ch < ' ' && ch != '\n' && ch != '\t')) ch = 0;
-    target.key(e.scancode, down, ime_consumed ? 0 : ch);
+    SDL_Keycode ch = 0;
+    if (!key.direct && !ime_consumed) {
+        ch = SDL_GetKeyFromScancode(e.scancode, e.mod, false);
+        if (ch == SDLK_UNKNOWN) ch = e.key;
+        if (ch == SDLK_RETURN || ch == SDLK_KP_ENTER) ch = '\n';
+        if (ch > 0x10ffff || ch == SDLK_DELETE || (ch < ' ' && ch != '\n' && ch != '\t')) ch = 0;
+    }
+    target.key(e.scancode, down, ch);
     if (!down) key = {};
 }
 
-SDL_FPoint mouse_scale(bool direct) {
-    const auto size = stain_window_size();
+SDL_FPoint mouse_scale(const StainWindowSize& size, bool direct) {
     // Direct engine callbacks use density-independent units. Android
     // MotionEvent coordinates (including touch) remain surface pixels.
     const float factor = direct ? size.dp_per_pixel : 1.f;
@@ -251,10 +280,71 @@ SDL_FPoint touch_scale() {
     return {float(size.pixel_width), float(size.pixel_height)};
 }
 
+// The display can publish a resize before its SDL notification. Move a
+// center lock by the change in window center, preserving the accumulated
+// turn. A right drag keeps the original click as its anchor.
+void center_camera(const StainWindowSize& size) {
+    auto& anchor = mouse.points[0];
+    const float x = size.pixel_width / (2 * size.scale_x);
+    const float y = size.pixel_height / (2 * size.scale_y);
+    camera.position.x += x - anchor.x;
+    camera.position.y += y - anchor.y;
+    anchor.x = x;
+    anchor.y = y;
+}
+
 void mouse_position(float x, float y, bool direct) {
+    const auto size = stain_window_size();
     mouse.count = 1;
-    mouse.scale = mouse_scale(direct);
-    mouse.points[0] = {0, x, y, mouse.buttons ? 1.f : 0.f, 0, 0};
+    mouse.scale = mouse_scale(size, direct);
+    // Relative mode can report a centered or clamped absolute position.
+    // Keep the click, wheel and other buttons at the original drag point.
+    auto& p = mouse.points[0];
+    if (camera.centered) center_camera(size);
+    else if (!camera.window) {
+        p.x = x;
+        p.y = y;
+    }
+    p.pressure = mouse.buttons ? 1.f : 0.f;
+}
+
+void capture_camera(SDL_Window* window, bool centered) {
+    if (camera.window || !window || SDL_GetKeyboardFocus() != window) return;
+    if (!SDL_SetWindowRelativeMouseMode(window, true)) return;
+    camera.window = SDL_GetWindowID(window);
+    camera.centered = centered;
+    auto& anchor = mouse.points[0];
+    camera.position = {anchor.x, anchor.y};
+    if (centered) center_camera(stain_window_size());
+}
+
+void resize_camera() {
+    if (!camera.window) return;
+    auto* window = SDL_GetWindowFromID(camera.window);
+    if (!window || SDL_GetKeyboardFocus() != window) return;
+    const auto size = stain_window_size();
+    auto& anchor = mouse.points[0];
+    if (camera.centered) center_camera(size);
+    else {
+        anchor.x = std::clamp(anchor.x, 0.f, std::max(0.f, size.pixel_width / size.scale_x - 1));
+        anchor.y = std::clamp(anchor.y, 0.f, std::max(0.f, size.pixel_height / size.scale_y - 1));
+    }
+    // SDL can discard wheel and button releases when its cached pointer
+    // remains outside a shrunken window. Update it while still captured.
+    SDL_WarpMouseInWindow(window, anchor.x, anchor.y);
+}
+
+void release_camera(bool restore_cursor) {
+    if (!camera.window) return;
+    if (camera.centered) center_camera(stain_window_size());
+    if (auto* window = SDL_GetWindowFromID(camera.window)) {
+        // SDL restores the last warp position when leaving relative mode.
+        // Never move the pointer after focus has passed to another window.
+        if (restore_cursor && SDL_GetKeyboardFocus() == window)
+            SDL_WarpMouseInWindow(window, mouse.points[0].x, mouse.points[0].y);
+        SDL_SetWindowRelativeMouseMode(window, false);
+    }
+    camera = {};
 }
 
 void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
@@ -275,6 +365,10 @@ void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     else mouse.buttons &= ~button;
     mouse_position(e.x, e.y, direct != nullptr);
     if (direct) {
+        if (e.button == SDL_BUTTON_RIGHT && !camera.centered) {
+            if (down) capture_camera(SDL_GetWindowFromID(e.windowID), false);
+            else release_camera(true);
+        }
         const auto p = mouse.position(0);
         direct->button(stain_env(), direct->input, p.x, p.y, down,
                        std::countr_zero(static_cast<unsigned>(button)));
@@ -325,8 +419,17 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
 
 } // namespace
 
+void stain_input_camera(bool locked_center) {
+    // The native also reports some right drags as center locks. Preserve
+    // the drag's anchor until button-up and then follow the next poll.
+    if (mouse.buttons & 2) return;
+    if (locked_center && !camera.window) capture_camera(SDL_GetKeyboardFocus(), true);
+    if (!locked_center) release_camera(true);
+}
+
 void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
                         const StainDirectInput* direct, bool ime_consumed) {
+    stain::profile::Scope input_time(stain::profile::Stage::Input);
     Target target{activity, handle, uptime(event.common.timestamp), direct};
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
@@ -346,7 +449,14 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         // independently of changes to the absolute position or surface size.
         const float dx = m.xrel * mouse.scale.x, dy = m.yrel * mouse.scale.y;
         if (api) {
-            const auto p = mouse.position(0);
+            auto p = mouse.position(0);
+            if (camera.window) {
+                // Android captured pointers have an unbounded position in
+                // addition to their delta. SDL's absolute x/y stop at edges.
+                camera.position.x += m.xrel;
+                camera.position.y += m.yrel;
+                p = {camera.position.x * mouse.scale.x, camera.position.y * mouse.scale.y};
+            }
             api->move(stain_env(), api->input, p.x, p.y, dx, dy);
             return;
         }
@@ -373,10 +483,14 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_FINGER_CANCELED:
         finger(target, event.tfinger);
         break;
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        resize_camera();
+        break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_DESTROYED:
+        release_camera(false);
         modifiers = 0;
         for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) {
             if (keys[i].held) target.key(SDL_Scancode(i), false, 0, true);
@@ -384,7 +498,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         }
         if (mouse.buttons) {
             const auto* api = target.pointer();
-            mouse.scale = mouse_scale(api != nullptr);
+            mouse.scale = mouse_scale(stain_window_size(), api != nullptr);
             if (api) {
                 const auto p = mouse.position(0);
                 for (int button = 0; button < 3; ++button)

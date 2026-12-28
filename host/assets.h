@@ -1,6 +1,16 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
+
+// The selected Vulkan device determines the representation for future
+// guest opens. Standalone display tests don't link the asset manager.
+inline std::atomic<bool> stain_etc1_fallback{};
+inline void stain_assets_set_etc1_fallback(bool enabled) { stain_etc1_fallback = enabled; }
+
+// Opaque handles used by the Android asset API.
+struct AAssetManager;
+struct AAsset;
 
 // Initialize once before starting guest threads. Views borrow immutable bytes
 // for the lifetime of this process. Names are relative to the APK's assets/.

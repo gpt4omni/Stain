@@ -5,16 +5,20 @@
 #include "input.h"
 #include "java.h"
 #include "jni_vm.h"
+#include "join.h"
 #include "loader.h"
 #include "looper.h"
 
 #include <SDL3/SDL_events.h>
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <vector>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -23,6 +27,8 @@ std::string trace;
 std::string observed;
 std::string startup;
 bool have_urls = true, have_base_dirs = true;
+bool have_policy = true, have_platform = true, have_channel = true;
+bool fail_platform = false;
 int pixel_w = 1280, pixel_h = 720, snapshots = 0, updates = 0;
 int java_w = pixel_w, java_h = pixel_h;
 int input_events = 0;
@@ -31,6 +37,17 @@ bool wrong_signature = true;
 bool fail_params = false;
 int save_fd = -1;
 bool display_focus = false;
+bool have_rates = true;
+bool have_preferences = true;
+bool have_leave = true;
+bool fail_message, fail_frame_setting;
+int leave_messages, deferred_leave;
+int frame_settings, camera_queries;
+bool request_camera, camera_centered;
+float current_hz = 144.f;
+std::vector<float> display_rates{59.94f, 60.f, 144.f};
+std::string rate_trace;
+jfloatArray last_rates;
 jobject focused_activity;
 jobject activity, local_metrics;
 constexpr jlong token = 0x123456789LL;
@@ -115,6 +132,63 @@ void set_base_dirs(JNIEnv* env, jclass cls, jstring files, jstring cache) {
     check_string(env, cache, "/profile/cache");
     startup += "base ";
 }
+void set_policy(JNIEnv* env, jclass cls, jstring value) {
+    check_settings(env, cls);
+    check_string(env, value, "content/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json");
+    startup += "policy ";
+}
+void set_preferences(JNIEnv* env, jclass cls, jstring value) {
+    check_settings(env, cls);
+    check_string(env, value, "/profile/files/appData/GlobalBasicSettings_13.xml");
+    startup += "prefs ";
+}
+jint frame_rate_settings(JNIEnv* env, jclass cls, jstring doc, jstring overrides, jstring empty) {
+    assert(cls == env->FindClass("com/roblox/engine/jni/NativeGLInterface"));
+    check_string(env, doc, R"({"applicationSettings":{}})");
+    check_string(env, overrides,
+                 R"({"FFlagGameBasicSettingsFramerateCap5":"True","DFIntTaskSchedulerTargetFps":"0"})");
+    check_string(env, empty, "");
+    ++frame_settings;
+    return std::exchange(fail_frame_setting, false) ? -1 : 0;
+}
+jboolean mouse_lock(JNIEnv* env, jclass cls) {
+    assert(cls == env->FindClass("com/roblox/engine/jni/NativeInputInterface"));
+    assert(focused_activity);
+    ++camera_queries;
+    return request_camera;
+}
+void set_version(JNIEnv* env, jclass cls, jstring value) {
+    check_settings(env, cls);
+    check_string(env, value, "2.749.1427");
+    startup += "version ";
+}
+void set_platform(JNIEnv* env, jclass cls, jstring value) {
+    check_settings(env, cls);
+    check_string(env, value, "GoogleAndroidApp");
+    startup += "platform ";
+    if (fail_platform) env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "platform failed");
+}
+void set_channel(JNIEnv* env, jclass cls, jstring value) {
+    check_settings(env, cls);
+    check_string(env, value, "production");
+    startup += "channel ";
+}
+void supported_rates(JNIEnv* env, jclass cls, jfloatArray rates) {
+    assert(cls == env->FindClass("com/roblox/engine/jni/NativeGLInterface"));
+    assert(env->GetObjectRefType(rates) == JNILocalRefType);
+    assert(env->GetArrayLength(rates) == jsize(display_rates.size()) && !display_rates.empty());
+    auto values = env->GetFloatArrayElements(rates, nullptr);
+    assert(values && std::equal(display_rates.begin(), display_rates.end(), values));
+    env->ReleaseFloatArrayElements(rates, values, JNI_ABORT);
+    last_rates = rates;
+    rate_trace += 'S';
+}
+void current_rate(JNIEnv* env, jclass cls, jfloat hz) {
+    assert(cls == env->FindClass("com/roblox/engine/jni/NativeGLInterface"));
+    assert(hz == current_hz && hz > 0);
+    if (rate_trace.ends_with('S')) assert(env->GetObjectRefType(last_rates) == JNIInvalidRefType);
+    rate_trace += 'C';
+}
 template <char kind> void set_path(JNIEnv* env, jclass cls, jstring path) {
     if constexpr (kind != 'A') check_settings(env, cls);
     if (kind == 'F') {
@@ -141,7 +215,13 @@ jlong initialize(JNIEnv* env, jobject self, jstring internal, jstring obb, jstri
     std::string expected = have_urls ? "urls " : "";
     expected += "files cache external ";
     if (have_base_dirs) expected += "base ";
+    if (have_preferences) expected += "prefs ";
+    if (have_policy) expected += "policy ";
+    if (std::getenv("STAIN_VERSION_NAME")) expected += "version ";
+    if (have_platform) expected += "platform ";
+    if (have_channel) expected += "channel ";
     assert(startup == expected + "assets ");
+    assert(rate_trace == (have_rates && current_hz ? "SC" : ""));
     assert(!saved && config == stain_java_configuration() && assets == stain_java_assets());
     activity = self;
     auto cls = env->FindClass("com/google/androidgamesdk/GameActivity");
@@ -173,8 +253,18 @@ template <class T> void configure(JNIEnv*, jclass cls, T argument) {
 void retry(JNIEnv*, jclass) {
     trace += 'F';
 }
-void messages(JNIEnv*, jclass) {
+void messages(JNIEnv* env, jclass) {
     trace += 'M';
+    if (std::exchange(fail_message, false))
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "message failed");
+    if (leave_messages > 0 && --leave_messages == 0)
+        stain::join::state.store({StainFrameState::Phase::Left});
+}
+void leave_game(JNIEnv* env, jclass cls) {
+    assert(cls == env->FindClass("com/roblox/engine/jni/NativeGLInterface"));
+    trace += 'L';
+    leave_messages = std::exchange(deferred_leave, 0);
+    if (!leave_messages) stain::join::state.store({StainFrameState::Phase::Left});
 }
 void init_params(JNIEnv* env, jclass, jobject params) {
     assert(std::string_view(stain_class(params)) == "com/roblox/engine/jni/autovalue/InitParams");
@@ -229,8 +319,50 @@ void test_editor() {
 
 int start() {
     startup.clear();
+    rate_trace.clear();
+    last_rates = nullptr;
     return stain_activity_start(&trace, "/package/base.apk", "/profile/files", "/package", 1280, 720,
                                 &dispatch);
+}
+
+void test_refresh_rates() {
+    auto send = [](SDL_EventType type) { dispatch(SDL_Event{.type = type}); };
+    rate_trace.clear();
+    current_hz = 60.f;
+    send(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED);
+    send(SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED);
+    assert(rate_trace.empty());
+    stain_activity_tick();
+    assert(rate_trace == "C");
+    current_hz = 0;
+    display_rates.clear();
+    send(SDL_EVENT_DISPLAY_REMOVED);
+    stain_activity_tick();
+    assert(rate_trace == "C");
+    current_hz = 165.f;
+    display_rates = {60.f, 165.f};
+    send(SDL_EVENT_DISPLAY_ADDED);
+    send(SDL_EVENT_WINDOW_DISPLAY_CHANGED);
+    stain_activity_tick();
+    assert(rate_trace == "CSC");
+    send(SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED);
+    stain_activity_tick();
+    assert(rate_trace == "CSC");
+    trace.clear();
+
+    // A native that retains either a global or the underlying storage
+    // across the callback must still see the original float[] contents.
+    auto env = stain_env();
+    auto rates = stain_local_float_array(1);
+    env->SetFloatArrayRegion(rates, 0, 1, &current_hz);
+    auto global = env->NewGlobalRef(rates);
+    auto data = env->GetFloatArrayElements(rates, nullptr);
+    env->DeleteLocalRef(rates);
+    assert(env->GetObjectRefType(global) == JNIGlobalRefType);
+    env->DeleteGlobalRef(global);
+    assert(data && *data == current_hz);
+    env->ReleaseFloatArrayElements(rates, data, JNI_ABORT);
+    assert(env->GetObjectRefType(rates) == JNIInvalidRefType);
 }
 
 void check_resize_before_poll(void (*pump)()) {
@@ -360,6 +492,9 @@ void stain_on_event(void (*handler)(const SDL_Event&)) {
 }
 void stain_java_focus(jobject self) { focused_activity = self; }
 bool stain_display_focused() { return display_focus; }
+float stain_display_refresh_rate() { return current_hz; }
+std::vector<float> stain_display_refresh_rates() { return display_rates; }
+void stain_input_camera(bool center) { camera_centered = center; }
 void stain_display_client_ready(bool ready) {
     assert(dispatch);
     trace += ready ? '>' : '<';
@@ -385,6 +520,14 @@ void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const Stai
 
 void* stain_symbol(void*, const char* symbol) {
     std::string_view s(symbol);
+    if (s == "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2LeaveGame")
+        return have_leave ? reinterpret_cast<void*>(leave_game) : nullptr;
+    if (s.ends_with("_nativeInitClientSettings")) return reinterpret_cast<void*>(frame_rate_settings);
+    if (s.ends_with("_nativeGetMainWindowIsMouseLockedCenter")) return reinterpret_cast<void*>(mouse_lock);
+    if (s.ends_with("_nativePassSupportedRefreshRates"))
+        return have_rates ? reinterpret_cast<void*>(supported_rates) : nullptr;
+    if (s.ends_with("_nativePassCurrentDisplayRefreshRate"))
+        return have_rates ? reinterpret_cast<void*>(current_rate) : nullptr;
     constexpr std::string_view prefix =
         "Java_com_roblox_universalapp_activitylifecyclecallbacks_JNIActivityLifecycleCallbacks_nativeOn";
     if (s.starts_with(prefix))
@@ -409,6 +552,15 @@ void* stain_symbol(void*, const char* symbol) {
         if (method == "nativeSetBaseUrl") return have_urls ? reinterpret_cast<void*>(set_urls) : nullptr;
         if (method == "nativeSetBaseDataDirectories")
             return have_base_dirs ? reinterpret_cast<void*>(set_base_dirs) : nullptr;
+        if (method == "nativeSetDefaultAppPolicyFile")
+            return have_policy ? reinterpret_cast<void*>(set_policy) : nullptr;
+        if (method == "nativeSetPreferencesFile")
+            return have_preferences ? reinterpret_cast<void*>(set_preferences) : nullptr;
+        if (method == "nativeSetRobloxVersion") return reinterpret_cast<void*>(set_version);
+        if (method == "nativeOverrideChannelPlatformName")
+            return have_platform ? reinterpret_cast<void*>(set_platform) : nullptr;
+        if (method == "nativeSetRobloxChannel")
+            return have_channel ? reinterpret_cast<void*>(set_channel) : nullptr;
         if (method == "nativeSetFilesDirectory") return reinterpret_cast<void*>(set_path<'F'>);
         if (method == "nativeSetCacheDirectory") return reinterpret_cast<void*>(set_path<'C'>);
         if (method == "nativeSetExternalDirectory") return reinterpret_cast<void*>(set_path<'E'>);
@@ -416,12 +568,16 @@ void* stain_symbol(void*, const char* symbol) {
     if (s.ends_with("_nativeSetAssetPath")) return reinterpret_cast<void*>(set_path<'A'>);
     if (s.ends_with("_initNative") || s.ends_with("_nativeSetDeviceInfo"))
         return reinterpret_cast<void*>(configure<jobject>);
-    if (s.ends_with("_nativeSetRobloxVersion")) return reinterpret_cast<void*>(configure<jstring>);
     return nullptr;
 }
 
 int main() {
     test_editor();
+    assert(setenv("STAIN_VERSION_NAME", "2.749.1427", 1) == 0);
+    fail_platform = true;
+    assert(start() != 0 && !dispatch && trace.empty() && !stain_env()->ExceptionCheck());
+    assert(startup == "urls files cache external base prefs policy version platform ");
+    fail_platform = false;
     // A failed startup must not dispatch work into a partial activity.
     auto save = [](int, int, void*) {
         assert(!dispatch && !focused_activity);
@@ -466,6 +622,11 @@ int main() {
     observed.clear();
     trace.clear();
 
+    std::thread(stain_activity_bootstrap).join();
+    assert(!frame_settings);
+    stain_activity_tick();
+    assert(frame_settings == 1 && trace == "M" && !camera_queries);
+    trace.clear();
     std::thread(stain_activity_flags_failed).join();
     assert(trace.empty());
     stain_activity_tick();
@@ -476,13 +637,18 @@ int main() {
     assert(trace == "F");
     stain_activity_tick();
     assert(trace == "FAD");
+    assert(frame_settings == 1 && !camera_queries);
+    request_camera = true;
     std::thread(stain_activity_engine_ready).join();
     assert(trace == "FAD");
     stain_activity_tick();
     assert(trace == "FAD>GWBDM");
+    assert(camera_queries == 1 && camera_centered);
+    request_camera = false;
     stain_activity_engine_ready();
     stain_activity_tick();
     assert(trace == "FAD>GWBDMM");
+    assert(camera_queries == 2 && !camera_centered);
     trace.clear();
     // A monitor change can affect the physical drawable without delivering
     // an extra pixel-size event, even after the engine has started.
@@ -511,6 +677,7 @@ int main() {
     assert(trace == "-+GWBDM" && updates == 2);
     trace.clear();
     test_surface_transitions();
+    test_refresh_rates();
     stain_ime_focus(stain_env(), 0, nullptr);
     e = {};
     e.type = SDL_EVENT_TEXT_INPUT;
@@ -520,10 +687,13 @@ int main() {
     // Work made ready by onPause must run once before surface destruction.
     save_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     assert(save_fd >= 0 && ALooper_addFd(ALooper_forThread(), save_fd, 0, ALOOPER_EVENT_INPUT, save, nullptr) == 1);
+    // Window close must save game preferences once, before pausing the app.
+    stain::join::state.store({StainFrameState::Phase::Game});
     stain_activity_stop();
     stain_activity_stop();
     stain_activity_tick();
-    assert(!dispatch && trace == "U<Q-PVXET");
+    assert(!dispatch && trace == "UML<Q-PVXET");
+    stain::join::state.store({StainFrameState::Phase::Left});
     assert(ALooper_removeFd(ALooper_forThread(), save_fd) == 0);
     close(save_fd);
     save_fd = -1;
@@ -544,12 +714,78 @@ int main() {
     stain_activity_engine_ready();
     stain_activity_tick();
     assert(trace == "A>GWBDM" && !stain_env()->ExceptionCheck());
+    assert(frame_settings == 2); // FlagsLoaded also works without a bootstrap notification.
     dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
     dispatch(SDL_Event{.type = SDL_EVENT_MOUSE_BUTTON_DOWN});
     trace.clear();
     stain_activity_stop();
     assert(trace == "<QPXET");
 
+    // Retry a bootstrap refusal after flags load. A failed message must
+    // not disable mouse lock or prevent a later save after losing focus.
+    observer = nullptr;
+    fail_params = false;
+    assert(start() == 0);
+    fail_frame_setting = true;
+    stain_activity_bootstrap();
+    stain_activity_tick();
+    stain_activity_flags_loaded();
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    assert(frame_settings == 4);
+    fail_message = request_camera = true;
+    stain_activity_tick();
+    assert(camera_centered);
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
+    fail_message = true;
+    stain_activity_tick();
+    assert(!stain_env()->ExceptionCheck());
+    // The leave hook can defer completion to another main-thread message.
+    stain::join::state.store({StainFrameState::Phase::Game});
+    deferred_leave = 2;
+    trace.clear();
+    stain_activity_stop();
+    assert(!leave_messages && trace == "MLMM<QPXET");
+    request_camera = false;
+
+    // A manual Leave in the final event batch must not be sent twice.
+    observer = nullptr;
+    assert(start() == 0);
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    stain::join::state.store({StainFrameState::Phase::Game});
+    leave_messages = 1;
+    trace.clear();
+    stain_activity_stop();
+    assert(!leave_messages && trace == "M<Q-PXET");
+
+    // Older builds without the leave hook can still close normally.
+    have_leave = false;
+    fail_params = false;
+    observer = nullptr;
+    trace.clear();
+    assert(start() == 0);
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    stain::join::state.store({StainFrameState::Phase::Game});
+    trace.clear();
+    stain_activity_stop();
+    assert(trace.ends_with("PXET"));
+    stain::join::state.store({});
+    have_leave = true;
+
+    assert(unsetenv("STAIN_VERSION_NAME") == 0);
+    for (auto* setting : {&have_policy, &have_platform, &have_channel, &have_rates, &have_preferences}) {
+        *setting = false;
+        observer = nullptr;
+        trace.clear();
+        assert(start() == 0 && trace == "ISRCWBD+");
+        stain_activity_stop();
+        *setting = true;
+    }
+    have_policy = have_platform = have_channel = false;
+    current_hz = 0;
+    display_rates.clear();
     for (auto [urls, dirs] : {std::pair{true, false}, {false, true}, {false, false}}) {
         have_urls = urls;
         have_base_dirs = dirs;

@@ -73,3 +73,59 @@ test "display budget rounds to microseconds and includes ties" {
     assert summary([16683], 59.94).budget_us == 16683
     assert summary([1], -1.0).budget_us == 0
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_ranks(samples: [u32], sorted: [u32]) {
+    let s = summary(samples, 1200.0)
+    let n = sorted.len()
+    assert s.frames == n
+    assert s.p50_us == sorted[(n - 1) / 2]
+    assert s.p99_us == sorted[n - 1 - n / 100]
+    assert s.max_us == sorted[n - 1]
+    let tail = (n + 99) / 100
+    let slow_us: u64 = 0
+    for i in (n - tail)..n {
+        slow_us += sorted[i].to_u64()
+    }
+    assert s.low_1pct_fps == tail.to_f64() * 1000000.0 / slow_us.to_f64()
+}
+
+test "mixed and ordered windows agree with sorted ranks at tail boundaries" {
+    let high = std.u32.MAX
+    check_ranks([0, high, high - 1, high - 1], [high - 1, high - 1, high])
+    let counts: Vec<u64> = [1, 2, 99, 100, 101, 199, 200, 201, 1024]
+    for count in counts {
+        let samples: Vec<u32> = [0]
+        let sorted: Vec<u32> = []
+        for i in 0..count {
+            // Ties at both ranks, plus an outlier spanning the u32 range.
+            let us = if i == 0 { std.u32.MAX } else { (830 + i * 37 % 8).to_u32() }
+            samples.push(us)
+            sorted.push(us)
+            if i % 17 == 0 { samples.push(0) }
+        }
+        sorted.sort()
+        check_ranks(samples, sorted)
+        check_ranks(sorted, sorted)
+    }
+}
+
+test "a 2000 FPS window and bursts use elapsed time and preserve the slowest eleven" {
+    let steady: Vec<u32> = []
+    for _ in 0..1024 { steady.push(500) }
+    let regular = summary(steady, 2000.0)
+    assert regular.frames == 1024 && regular.elapsed_us == 512000
+    assert regular.fps == 2000.0 && regular.low_1pct_fps == 2000.0
+    assert regular.budget_us == 500 && regular.within_budget_pct == 100.0
+
+    let burst: Vec<u32> = [1000, 1000]
+    for _ in 0..512 { burst.push(250) }
+    for _ in 0..500 { burst.push(500) }
+    for _ in 0..10 { burst.push(2500) }
+    let s = summary(burst, 2000.0)
+    assert s.frames == 1024 && s.elapsed_us == 405000
+    assert s.fps == 1024000000.0 / 405000.0
+    assert s.p50_us == 250 && s.p99_us == 1000 && s.max_us == 2500
+    assert s.low_1pct_fps == 11000000.0 / 26000.0
+    assert s.within_budget_pct == 101200.0 / 1024.0
+}

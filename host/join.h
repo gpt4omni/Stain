@@ -1,4 +1,5 @@
 #pragma once
+#include "profile.h"
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -46,6 +47,7 @@ struct Timing {
         } else if (from == Phase::Joining) {
             duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             outcome = to;
+            profile::record(profile::Stage::Join, std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count());
         }
     }
 };

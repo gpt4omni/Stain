@@ -163,10 +163,10 @@ struct PreserveContext {
     EGLSurface read = eglGetCurrentSurface(EGL_READ);
 
     ~PreserveContext() {
-        if (context != EGL_NO_CONTEXT && context != eglGetCurrentContext()) {
+        if (context != eglGetCurrentContext()) {
             SDL_GL_MakeCurrent(nullptr, nullptr);
             eglBindAPI(api);
-            eglMakeCurrent(display, draw, read, context);
+            if (context != EGL_NO_CONTEXT) eglMakeCurrent(display, draw, read, context);
         } else if (api != eglQueryAPI()) {
             eglBindAPI(api);
         }
@@ -182,8 +182,8 @@ struct Indicator {
     bool operator==(const Indicator&) const = default;
 };
 
-// SDL can replace the window surface. Keep the renderer and its glyph
-// cache on a private software canvas until the popup closes.
+// A tooltip owns its renderer. If GLES is unavailable, keep a private
+// software canvas since SDL may replace its window surface.
 struct Canvas {
     SDL_Surface* surface{};
     SDL_Renderer* renderer{};
@@ -198,20 +198,22 @@ struct Canvas {
 } canvas;
 
 void draw_indicator(SDL_Window* tip, Indicator state) {
-    SDL_Surface* surface = SDL_GetWindowSurface(tip);
-    if (!surface) {
-        canvas.reset();
-        return;
+    SDL_Surface* surface = nullptr;
+    if (!canvas.renderer || canvas.surface) {
+        surface = SDL_GetWindowSurface(tip);
+        if (!surface) {
+            canvas.reset();
+            return;
+        }
+        if (canvas.surface && (canvas.surface->w != surface->w || canvas.surface->h != surface->h ||
+                               canvas.surface->format != surface->format))
+            canvas.reset();
     }
-    // A replacement window surface must be painted even if its size and
-    // the masked indicator are unchanged. Never retain its borrowed pointer.
-    auto destination = SDL_GetSurfaceProperties(surface);
-    if (canvas.surface && (canvas.surface->w != surface->w || canvas.surface->h != surface->h ||
-                           canvas.surface->format != surface->format))
-        canvas.reset();
+    // A replacement needs repainting even if the indicator is unchanged.
+    auto destination = surface ? SDL_GetSurfaceProperties(surface) : SDL_GetRendererProperties(canvas.renderer);
     if (destination && destination == canvas.destination && state == canvas.displayed) return;
     canvas.destination = 0;
-    if (!canvas.surface) {
+    if (!canvas.renderer) {
         canvas.surface = SDL_CreateSurface(surface->w, surface->h, surface->format);
         if (!canvas.surface) return;
         SDL_SetSurfaceBlendMode(canvas.surface, SDL_BLENDMODE_NONE);
@@ -241,11 +243,11 @@ void draw_indicator(SDL_Window* tip, Indicator state) {
     }
     SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
     rectangle(75 + 9 * state.caret, 9, 2, 15);
-    if (SDL_RenderPresent(r) && SDL_BlitSurface(canvas.surface, nullptr, surface, nullptr) &&
-        SDL_UpdateWindowSurface(tip)) {
-        canvas.destination = destination;
-        canvas.displayed = state;
-    }
+    if (!SDL_RenderPresent(r)) return;
+    if (surface && (!SDL_BlitSurface(canvas.surface, nullptr, surface, nullptr) ||
+                    !SDL_UpdateWindowSurface(tip))) return;
+    canvas.destination = destination;
+    canvas.displayed = state;
 }
 } // namespace
 
@@ -288,6 +290,11 @@ void stain_ime_present(bool focused) {
         if (!retained_gl) return;
         tip = SDL_CreatePopupWindow(parent, 12, h - 44, 232, 32,
                                     SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE);
+        // Prefer a dedicated GLES renderer to avoid initializing a desktop
+        // GL framebuffer on every open. Respect SDL overrides and fall back
+        // to the window surface if this driver cannot create it.
+        if (tip && !SDL_GetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION) && !SDL_GetHint(SDL_HINT_RENDER_DRIVER))
+            canvas.renderer = SDL_CreateRenderer(tip, "opengles2");
     }
     if (tip) {
         anchor_height = h;

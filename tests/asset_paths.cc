@@ -2,14 +2,18 @@
 #include "join.h"
 #include "platform.h"
 
+#include <barrier>
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <zip.h>
 
@@ -44,18 +48,123 @@ int main() {
         auto source = zip_source_buffer(zip, "fixture", 7, 0);
         assert(source && zip_file_add(zip, name, source, 0) >= 0);
     }
+    // KTX1 header followed by a 4x4 ETC1 block, stored directly in the ZIP.
+    const uint32_t texture[] = {0x58544bab, 0xbb313120, 0x0a1a0a0d, 0x04030201, 0, 1, 0,
+                                0x8d64, 0x1907, 4, 4, 0, 0, 1, 1, 0, 8, 0xffffff, 0};
+    auto add_texture = [&](const char* path, int method) {
+        auto source = zip_source_buffer(zip, texture, sizeof(texture), 0);
+        assert(source);
+        auto index = zip_file_add(zip, path, source, 0);
+        assert(index >= 0 && zip_set_file_compression(zip, index, method, 0) == 0);
+    };
+    add_texture("assets/android/textures/sky/test.tex", ZIP_CM_STORE);
+    add_texture("assets/android/textures/water/test.ktx", ZIP_CM_DEFLATE);
+    add_texture("assets/android/textures/test.bin", ZIP_CM_STORE);
+    add_texture("assets/content/test.ktx", ZIP_CM_STORE);
     assert(zip_close(zip) == 0);
     assert(stain_assets_init(apk.c_str()));
     assert(setenv("STAIN_PACKAGE", root.c_str(), 1) == 0);
     auto original = fs::current_path();
     fs::current_path(files);
+    assert(setenv("STAIN_FPS_TARGET", "144", 1) == 0);
     stain_configure(files.c_str());
+
+    // Earlier readers retain the raw bytes when the renderer selects a GPU.
+    constexpr auto sky = "android/textures/sky/test.tex";
+    auto manager = lookup<AAssetManager*(void*, void*)>("AAssetManager_fromJava")(nullptr, nullptr);
+    auto open_asset = lookup<AAsset*(AAssetManager*, const char*, int)>("AAssetManager_open");
+    auto close_asset = lookup<void(AAsset*)>("AAsset_close");
+    auto buffer = lookup<const void*(AAsset*)>("AAsset_getBuffer");
+    auto raw = open_asset(manager, sky, 3);
+    assert(raw && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
+    stain_assets_set_etc1_fallback(true);
+    auto converted = open_asset(manager, sky, 3);
+    const void* data = nullptr;
+    size_t n = 0;
+    assert(stain_asset_view(sky, &data, &n) && n == sizeof(texture));
+    assert(converted && buffer(converted) == data && buffer(raw) != data);
+    assert(static_cast<const uint8_t*>(data)[28] == 0xf0);
+    off_t offset, length;
+    assert(lookup<int(AAsset*, off_t*, off_t*)>("AAsset_openFileDescriptor")(
+        converted, &offset, &length) == -1);
+    // Concurrent opens of a deflated texture share one stable conversion.
+    const void* water[4]{};
+    std::thread readers[4];
+    std::barrier start(std::size(readers));
+    for (unsigned i = 0; i < std::size(readers); ++i) {
+        readers[i] = std::thread([&, i] {
+            size_t size = 0;
+            start.arrive_and_wait();
+            assert(stain_asset_view("android/textures/water/test.ktx", &water[i], &size));
+            assert(size == sizeof(texture));
+        });
+    }
+    for (auto& reader : readers) reader.join();
+    for (auto p : water)
+        assert(p == water[0] && static_cast<const uint8_t*>(p)[28] == 0xf0);
+    // Eligibility depends on the complete asset path, even for valid ETC1.
+    for (auto path : {"android/textures/test.bin", "content/test.ktx"}) {
+        assert(stain_asset_view(path, &data, &n) && n == sizeof(texture));
+        assert(static_cast<const uint8_t*>(data)[28] == 0x64);
+    }
+    stain_assets_set_etc1_fallback(false);
+    assert(stain_asset_view(sky, &data, &n) && data == buffer(raw));
+    uint32_t bytes[std::size(texture)]{};
+    auto read_asset = lookup<int(AAsset*, void*, size_t)>("AAsset_read");
+    assert(read_asset(converted, bytes, sizeof bytes) == sizeof bytes);
+    assert(bytes[7] == 0x83f0 && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
+    close_asset(converted);
+    close_asset(raw);
 
     auto open_file = lookup<int(const char*, int, ...)>("open");
     auto stream = lookup<FILE*(const char*, const char*)>("fopen");
     auto check = lookup<int(const char*, int)>("access");
     using Stat = int(const char*, struct stat*);
     auto info = lookup<Stat>("stat"), link_info = lookup<Stat>("lstat");
+    // Ordinary host names and both Android aliases select the same file.
+    std::ofstream("local.txt") << "local";
+    struct stat local{}, mapped{};
+    assert(stat("local.txt", &local) == 0);
+    for (auto path : {"local.txt", "/data/data/com.roblox.client/files/local.txt",
+                      "/data/user/0/com.roblox.client/files/local.txt"}) {
+        assert(info(path, &mapped) == 0 && mapped.st_ino == local.st_ino && mapped.st_dev == local.st_dev);
+    }
+    fs::create_directories(root / "external");
+    int external = open_file("/sdcard/local.txt", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(external >= 0 && close(external) == 0);
+    assert(fs::is_regular_file(root / "external/local.txt"));
+    assert(check("/sdcard/local.txt", R_OK) == 0);
+    // Only the exact translated preference name gets the in-memory override.
+    assert(info("/data/user/0/com.roblox.client/files/appData/GlobalBasicSettings_13.xml", &mapped) == 0);
+    assert(mapped.st_size > 0 && !fs::exists(files / "appData/GlobalBasicSettings_13.xml"));
+    assert(info("/data/user/0/com.roblox.client/files/other/GlobalBasicSettings_13.xml", &mapped) == -1);
+
+    // Atomic saves through every supported spelling update the same snapshot.
+    const fs::path relative = "appData/GlobalBasicSettings_13.xml";
+    fs::create_directory(files / "appData");
+    auto rename_file = lookup<int(const char*, const char*)>("rename");
+    auto settings = [](const char* cap, unsigned volume) {
+        return std::string("<Properties><int name=\"FramerateCap\">") + cap +
+               "</int><int name=\"Volume\">" + std::to_string(volume) + "</int></Properties>";
+    };
+    unsigned volume = 0;
+    for (auto path : {files / relative, "/data/data/com.roblox.client/files" / relative,
+                      "/data/user/0/com.roblox.client/files" / relative, relative, "." / relative}) {
+        auto pending = path.string() + ".RBX01234567";
+        auto xml = settings("144", ++volume);
+        int fd = open_file(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        assert(fd >= 0 && write(fd, xml.data(), xml.size()) == ssize_t(xml.size()) && close(fd) == 0);
+        assert(rename_file(pending.c_str(), path.c_str()) == 0);
+        std::string saved;
+        std::getline(std::ifstream(files / relative), saved);
+        assert(saved == settings("-1", volume));
+        assert(info(path.c_str(), &mapped) == 0 && mapped.st_size == off_t(xml.size()));
+        fd = open_file(path.c_str(), O_RDONLY);
+        char bytes[256];
+        assert(fd >= 0 && read(fd, bytes, sizeof bytes) == ssize_t(xml.size()) && close(fd) == 0);
+        assert(std::string_view(bytes, xml.size()) == xml);
+    }
+
     auto expect_asset = [&](const fs::path& path) {
         const auto p = path.c_str();
         assert(check(p, R_OK) == 0 && check(p, W_OK) == -1);
@@ -133,6 +242,7 @@ int main() {
     assert(link_info("other-link", &st) == 0 && S_ISLNK(st.st_mode));
     assert(info("other-link", &st) == 0 && S_ISREG(st.st_mode));
     fs::current_path(root / "other");
+    assert(info(relative.c_str(), &st) == -1);
     assert(info("./exe/cacert.pem", &st) == 0 && st.st_size == 5);
     assert(info("exe/cacert.pem", &st) == 0 && st.st_size == 5);
     fs::current_path(original);

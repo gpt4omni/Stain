@@ -90,6 +90,44 @@ void check_ids(ALooper* l) {
     CHECK(!fd && !events && !data);
 }
 
+void check_activity_worker() {
+    auto probe = reinterpret_cast<decltype(&ALooper_pollOnce)>(stain_looper("ALooper_pollOnce"));
+    auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    int command = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(probe && l && command >= 0);
+    CHECK(ALooper_addFd(l, command, 1, ALOOPER_EVENT_INPUT, nullptr, &command) == 1);
+    int events = -1;
+    void* data = l;
+    auto idle = [&] {
+        // Go past both pacing thresholds without assuming scheduler timing.
+        for (int i = 0; i < 96; ++i) {
+            CHECK(probe(0, nullptr, &events, &data) == ALOOPER_POLL_TIMEOUT);
+            CHECK(!events && !data);
+        }
+    };
+    idle();
+    CHECK(eventfd_write(command, 1) == 0);
+    CHECK(probe(0, nullptr, &events, &data) == 1);
+    CHECK(events == ALOOPER_EVENT_INPUT && data == &command);
+    eventfd_t value;
+    CHECK(eventfd_read(command, &value) == 0 && value == 1);
+    idle();
+    ALooper_wake(l);
+    CHECK(probe(0, nullptr, &events, &data) == ALOOPER_POLL_WAKE);
+    CHECK(!events && !data);
+    idle();
+    CHECK(ALooper_addFd(l, command, 2, ALOOPER_EVENT_INPUT, nullptr, l) == 1);
+    CHECK(eventfd_write(command, 1) == 0);
+    CHECK(probe(0, nullptr, &events, &data) == 2);
+    CHECK(events == ALOOPER_EVENT_INPUT && data == l);
+    CHECK(eventfd_read(command, &value) == 0 && value == 1);
+    CHECK(ALooper_addFd(l, command, 1, ALOOPER_EVENT_INPUT, nullptr, &command) == 1);
+    idle();
+    CHECK(ALooper_removeFd(l, command) == 1);
+    CHECK(probe(0, nullptr, &events, &data) == ALOOPER_POLL_TIMEOUT);
+    close(command);
+}
+
 void check_callbacks(ALooper* l) {
     int calls = 0;
     int counter = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -265,6 +303,7 @@ int main() {
     CHECK(stain_looper_frame_fd() == -1);
     check_wake(l);
     check_ids(l);
+    std::thread(check_activity_worker).join();
     check_callbacks(l);
     check_close_callbacks(l);
     CHECK(stain_refresh_rate() == 60.0f);

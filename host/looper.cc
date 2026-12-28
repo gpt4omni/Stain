@@ -1,4 +1,5 @@
 #include "looper.h"
+#include "profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,6 +9,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +20,7 @@
 #include <unistd.h>
 
 namespace {
+namespace profile = stain::profile;
 constexpr uint64_t wake_key = 0, frame_key = 1;
 constexpr int64_t second = 1'000'000'000;
 std::mutex clocks_mutex;
@@ -124,7 +127,11 @@ struct AChoreographer {
         std::unique_lock lock(mutex);
         if (!ready && (frames.empty() || now_ns() < next_tick)) return false;
         if (!consume(timer)) return false;
-        const AChoreographerFrameCallbackData info{now_ns() / period * period, period};
+        const auto start = now_ns();
+        // Measure against the originally requested tick, including any lost
+        // periods. Android receives the latest tick as usual.
+        const auto delay = start - next_tick;
+        const AChoreographerFrameCallbackData info{start / period * period, period};
         auto end = std::lower_bound(frames.begin(), frames.end(), info.timestamp,
                                     [](const Frame& f, int64_t t) { return f.earliest < t; });
         // Keep common batches on the stack. Dispatch can reenter the looper
@@ -138,12 +145,15 @@ struct AChoreographer {
         frames.erase(frames.begin(), end);
         if (!frames.empty()) arm();
         lock.unlock();
+        profile::record(profile::Stage::FrameDelay, delay);
 
         bool called = false;
         for (const auto& f : due) {
             if (f.frame) {
+                profile::Scope callback(profile::Stage::FrameCallback);
                 f.frame(info.timestamp, f.data);
             } else if (f.vsync) {
+                profile::Scope callback(profile::Stage::FrameCallback);
                 f.vsync(&info, f.data);
             } else {
                 std::lock_guard guard(listeners_mutex);
@@ -186,16 +196,29 @@ struct ALooper {
     std::atomic<unsigned> refs{1};
     int epoll = epoll_create1(EPOLL_CLOEXEC);
     int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    const bool ui = gettid() == getpid();
     bool allow_ids = false;
     std::mutex mutex;
     std::unordered_map<int, Registration> registrations;
     uint32_t generation = 0;
     std::deque<epoll_event> pending;
     std::shared_ptr<AChoreographer> choreographer;
+    // Owner thread only. Start at the first empty probe, then measure gaps
+    // from each completed idle wait once the burst threshold is reached.
+    unsigned empty_probes = 0;
+    int64_t probe_start = 0;
 
     ~ALooper() {
         if (wake >= 0) close(wake);
         if (epoll >= 0) close(epoll);
+    }
+
+    bool has_activity_source() {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock || registrations.size() != 1) return false;
+        // GameActivity registers its command pipe as non-callback ID 1.
+        const auto& source = registrations.begin()->second;
+        return source.ident == 1 && !source.callback && source.data;
     }
 
     // A new generation prevents stale readiness or a retiring callback from
@@ -311,6 +334,7 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     if (data) *data = nullptr;
     auto* l = current.get();
     if (!l) return ALOOPER_POLL_ERROR;
+    profile::Scope poll(profile::poll_stage(timeout_ms, !l->ui));
 
     // Return one non-callback identifier at a time. Revalidate queued events
     // because callbacks may have removed an fd during this same poll.
@@ -333,6 +357,7 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     int count = epoll_wait(l->epoll, ready, std::size(ready), timeout_ms);
     if (count < 0) return errno == EINTR ? ALOOPER_POLL_WAKE : ALOOPER_POLL_ERROR;
     if (!count) return ALOOPER_POLL_TIMEOUT;
+    profile::add(profile::Stage::Poll, count);
     bool callbacks = false, frame = false;
     for (int i = 0; i < count; ++i) {
         uint64_t key = ready[i].data.u64;
@@ -364,6 +389,48 @@ int ALooper_pollAll(int timeout_ms, int* fd, int* events, void** data) {
             timeout_ms = static_cast<int>(left.count());
         }
     }
+}
+
+// The GameActivity command worker repeatedly probes its single source even
+// when idle. Only pace that guest call pattern, leaving the host's pollOnce,
+// pollAll, timed requests and ordinary nonblocking probes unchanged.
+static int activity_poll_once(int timeout_ms, int* fd, int* events, void** data) {
+    auto* l = current.get();
+    if (!l || l->ui || !l->allow_ids) return ALooper_pollOnce(timeout_ms, fd, events, data);
+    if (timeout_ms || fd || !events || !data || l->choreographer) {
+        l->empty_probes = 0;
+        return ALooper_pollOnce(timeout_ms, fd, events, data);
+    }
+
+    // Require 64 empty probes within 100 us. After 16 quiet waits, allow
+    // 1 ms waits while the caller still fits the burst's per-probe budget.
+    constexpr unsigned burst = 64, idle = burst + 16;
+    constexpr int64_t burst_ns = 100'000;
+    if (l->empty_probes >= burst) {
+        const auto gap = now_ns() - l->probe_start;
+        if (gap <= burst_ns && l->has_activity_source()) {
+            if (gap > burst_ns / burst) l->empty_probes = burst;
+            // Commands and explicit wakes interrupt both intervals. Only
+            // pollOnce consumes readiness.
+            profile::Scope wait(profile::Stage::WorkerWait);
+            pollfd source{l->epoll, POLLIN, 0};
+            const timespec pause{0, l->empty_probes == idle ? 1'000'000L : 250'000L};
+            const int rc = ppoll(&source, 1, &pause, nullptr);
+            if (rc != 0) l->empty_probes = burst;
+            else if (l->empty_probes < idle) ++l->empty_probes;
+            if (rc > 0) profile::add(profile::Stage::WorkerWait);
+        } else {
+            l->empty_probes = 0;
+        }
+    }
+    int result = ALooper_pollOnce(0, nullptr, events, data);
+    if (result == ALOOPER_POLL_TIMEOUT) {
+        if (!l->empty_probes || l->empty_probes >= burst) l->probe_start = now_ns();
+        if (l->empty_probes < burst) ++l->empty_probes;
+    } else {
+        l->empty_probes = 0;
+    }
+    return result;
 }
 
 AChoreographer* AChoreographer_getInstance() {
@@ -449,7 +516,7 @@ void* stain_looper(const char* name) {
     RESOLVE(ALooper_wake);
     RESOLVE(ALooper_addFd);
     RESOLVE(ALooper_removeFd);
-    RESOLVE(ALooper_pollOnce);
+    if (!std::strcmp(name, "ALooper_pollOnce")) return reinterpret_cast<void*>(&activity_poll_once);
     RESOLVE(ALooper_pollAll);
     RESOLVE(AChoreographer_getInstance);
     RESOLVE(AChoreographer_postFrameCallback);

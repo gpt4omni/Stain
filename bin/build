@@ -14,7 +14,8 @@ if ! pkg-config --exists zlib-ng; then
 fi
 
 blood build stain.main --release --opt z -o "$out/stain"
-install -m 644 tools/packages.py "$out/packages.py"
+install -m 644 tools/{packages,launcher,analyze}.py "$out/"
+install -m 644 packaging/stain.svg "$out/launcher.svg"
 blood build runtime --emit staticlib --release --opt 3 --rt-prefix stain \
     -o "$out/libstain_runtime.a" --emit-header "$out/runtime.h"
 

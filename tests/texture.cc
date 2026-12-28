@@ -1,0 +1,112 @@
+#include "texture.h"
+
+#include <array>
+#include <cassert>
+#include <cstring>
+#include <vector>
+
+namespace {
+using Bytes = std::vector<uint8_t>;
+using Block = std::array<uint8_t, 8>;
+
+void put(Bytes& b, unsigned offset, uint32_t value) {
+    std::memcpy(b.data() + offset, &value, 4);
+}
+
+Bytes image(Block block, unsigned width = 4, unsigned height = 4) {
+    Bytes b = {0xab, 'K','T','X',' ','1','1',0xbb,13,10,26,10};
+    b.resize(76);
+    put(b, 12, 0x04030201);
+    put(b, 20, 1);
+    put(b, 28, 0x8d64);
+    put(b, 32, 0x1907);
+    put(b, 36, width);
+    put(b, 40, height);
+    put(b, 52, 1);
+    put(b, 56, 1);
+    put(b, 64, 8);
+    std::memcpy(b.data() + 68, block.data(), 8);
+    return b;
+}
+
+void expect(Block input, Block output, unsigned width = 4, unsigned height = 4) {
+    auto original = image(input, width, height);
+    auto converted = stain::etc1_to_bc1(original);
+    assert(converted && original == image(input, width, height));
+    auto expected = image(output, width, height);
+    put(expected, 28, 0x83f0);
+    assert(std::memcmp(converted.get(), expected.data(), expected.size()) == 0);
+    assert(!stain::etc1_to_bc1(expected));
+}
+} // namespace
+
+int main() {
+    // If both endpoints quantize to white the selector must stay opaque.
+    expect({0xff,0xff,0xff,0,0,0,0,0}, {0xff,0xff,0xff,0xff,0,0,0,0});
+    // ETC1 individual mode, red on the left and blue on the right, then
+    // flipped to top/bottom. A negative modifier keeps zero channels black.
+    expect({0xf0,0,0x0f,0,0xff,0xff,0,0}, {0,0xf8,31,0,0x50,0x50,0x50,0x50});
+    expect({0xf0,0,0x0f,1,0xff,0xff,0,0}, {0,0xf8,31,0,0,0,0x55,0x55});
+    // Red base 31, delta -4. The second half rounds to 27 out of 31.
+    expect({0xfc,0,0,2,0xff,0xff,0,0}, {0,0xf8,0,0xd8,0x50,0x50,0x50,0x50});
+    // White and black selectors in different columns over light grey.
+    expect({0x55,0x55,0x55,0xfc,0,2,0,18}, {0xff,0xff,0,0,0xa2,0xa9,0xaa,0xaa});
+    // Equal distances must still pick the earliest row-major texel for
+    // endpoints, then the lower BC1 index when assigning selectors.
+    expect({0xa5,0x86,0x8f,0x20,0x1f,0x6d,0xb9,0x34}, {0xd3,0xbc,0xfe,0x4a,0x50,0x50,0x50,0x50});
+    expect({0x2a,0x2a,0x2a,0x96,0x78,0xfa,0xef,0x66}, {0x51,0x8c,0,0,0xc7,0x45,0x46,0x15});
+    // Partial blocks replicate both the last column and the last row.
+    expect({0x33,0x74,0x29,0x0c,0x39,0x3c,0xbb,0x9c}, {0x78,0x5b,0x63,0x2b,0xf5,5,5,5}, 3, 2);
+
+    // Repeated full and partial blocks have identical ETC1 bytes. Only
+    // the red half is visible in the last block of each row.
+    constexpr unsigned columns = 2048, blocks = 4 * columns;
+    Block split{0xf0,0,0x0f,0,0xff,0xff,0,0};
+    auto repeated = image(split, 4 * columns - 2, 16);
+    put(repeated, 64, 8 * blocks);
+    repeated.resize(68 + 8 * blocks);
+    for (unsigned i = 1; i < blocks; ++i)
+        std::memcpy(repeated.data() + 68 + 8 * i, split.data(), 8);
+    auto full = stain::etc1_to_bc1(repeated);
+    assert(full);
+    Block both{0,0xf8,31,0,0x50,0x50,0x50,0x50}, left{0,0xf8,0,0xf8,0,0,0,0};
+    for (unsigned i = 0; i < blocks; ++i) {
+        auto& expected = i % columns == columns - 1 ? left : both;
+        assert(!std::memcmp(full.get() + 68 + 8 * i, expected.data(), 8));
+    }
+
+    auto ktx = image({0xff,0xff,0xff,0,0,0,0,0});
+    put(ktx, 56, 3);
+    for (int i = 0; i < 2; ++i) {
+        const auto next = image({0,0,0,0,0xff,0xff,0,0});
+        ktx.insert(ktx.end(), next.begin() + 64, next.end());
+    }
+    auto converted = stain::etc1_to_bc1(ktx);
+    assert(converted && converted[68] == 255);
+    assert(converted[76] == 8 && converted[88] == 8);
+    assert(converted[80] == 0 && converted[92] == 0);
+
+    // In the 1x1 mip only texel zero is visible. The other fifteen
+    // selectors must not affect the endpoints.
+    auto small = image({0xf0,0,0x0f,0,0xff,0xff,0,0});
+    put(small, 36, 1);
+    put(small, 40, 1);
+    auto red = stain::etc1_to_bc1(small);
+    assert(red && red[68] == 0 && red[69] == 0xf8 && red[70] == 0 && red[71] == 0xf8);
+
+    for (size_t n = 0; n < ktx.size(); ++n)
+        assert(!stain::etc1_to_bc1({ktx.data(), n}));
+    for (auto pos : {0,12,16,20,24,28,32,36,40,44,48,52,56,60,64,76,88}) {
+        auto bad = ktx;
+        put(bad, pos, 0xffffffff);
+        assert(!stain::etc1_to_bc1(bad));
+    }
+    for (auto pos : {36,40,56}) {
+        auto bad = ktx;
+        put(bad, pos, 0);
+        assert(!stain::etc1_to_bc1(bad));
+    }
+    assert(!stain::etc1_to_bc1(image({0xfb,0,0,2,0,0,0,0}))); // differential overflow
+    ktx.push_back(0);
+    assert(!stain::etc1_to_bc1(ktx));
+}

@@ -1,19 +1,26 @@
 #include "activity.h"
+#include "profile.h"
 
 #include "display.h"
 #include "ime.h"
 #include "input.h"
 #include "java.h"
 #include "jni_vm.h"
+#include "join.h"
 #include "loader.h"
 #include "looper.h"
+#include "session.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace {
 constexpr auto game = "com/google/androidgamesdk/GameActivity";
@@ -31,6 +38,7 @@ struct Activity {
     void* handle;
     JNIEnv* env;
     StainDirectInput direct;
+    jboolean (*mouse_locked)(JNIEnv*, jclass);
     StainEdit edit;
     void (*sync)(JNIEnv*, jclass, jstring, jint);
     jobject self, surface, observer;
@@ -47,6 +55,12 @@ struct Activity {
     Callback<jboolean> focus;
     void (*retry)(JNIEnv*, jclass);
     void (*messages)(JNIEnv*, jclass);
+    void (*supported_rates)(JNIEnv*, jclass, jfloatArray);
+    void (*current_rate)(JNIEnv*, jclass, jfloat);
+    std::vector<float> rates;
+    float hz;
+    bool rates_changed;
+    bool frame_setting_sent;
 };
 
 Activity app{};
@@ -129,11 +143,88 @@ template <class Arg> bool configure(void* handle, const char* cls, const char* m
     return succeeded(method);
 }
 
+// Supply NativeGLInterface with the display's actual modes before startup
+// and after SDL monitor changes. Zero is SDL's "unknown", never an FPS cap.
+void publish_rates() {
+    app.rates_changed = false;
+    if (app.supported_rates) {
+        auto rates = stain_display_refresh_rates();
+        if (!rates.empty() && rates != app.rates) {
+            auto count = static_cast<jsize>(rates.size());
+            auto array = stain_local_float_array(count);
+            if (array) {
+                app.env->SetFloatArrayRegion(array, 0, count, rates.data());
+                if (!app.env->ExceptionCheck()) app.supported_rates(app.env, app.direct.graphics, array);
+                app.env->DeleteLocalRef(array);
+            }
+            if (succeeded("nativePassSupportedRefreshRates") && array) app.rates = std::move(rates);
+        }
+    }
+    auto hz = stain_display_refresh_rate();
+    if (app.current_rate && hz > 0 && hz != app.hz) {
+        app.current_rate(app.env, app.direct.graphics, hz);
+        if (succeeded("nativePassCurrentDisplayRefreshRate")) app.hz = hz;
+    }
+}
+
 void set_focus(bool focused) {
     if (focused == app.focused) return;
     app.focused = focused;
     stain_java_focus(focused ? app.self : nullptr);
     app.focus(app.env, app.self, app.code, focused ? JNI_TRUE : JNI_FALSE);
+}
+
+void enable_frame_rate_setting() {
+    // The client reads its saved FramerateCap during bootstrap. Zero leaves
+    // the choice to Maximum Frame Rate in the game's own settings menu.
+    if (app.frame_setting_sent) return;
+    using InitSettings = jint (*)(JNIEnv*, jclass, jstring, jstring, jstring);
+    auto init = exported<InitSettings>(app.handle, gl, "nativeInitClientSettings", false);
+    if (!init) return;
+    auto doc = app.env->NewStringUTF(R"({"applicationSettings":{}})");
+    auto choices = app.env->NewStringUTF(
+        R"({"FFlagGameBasicSettingsFramerateCap5":"True","DFIntTaskSchedulerTargetFps":"0"})");
+    auto empty = app.env->NewStringUTF("");
+    auto status = init(app.env, app.direct.graphics, doc, choices, empty);
+    stain_release_string(doc);
+    stain_release_string(choices);
+    stain_release_string(empty);
+    app.frame_setting_sent = succeeded("nativeInitClientSettings") && status == 0;
+    if (!app.frame_setting_sent)
+        std::fputs("stain: client declined the frame rate setting.\n", stderr);
+}
+
+// Raising the close event skips the normal activity tick for the final
+// SDL batch. Apply its pending input and check whether an in-game Leave
+// already completed before asking the client to save again.
+void leave_game() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto attempt = stain::join::state.load();
+    if (!app.ready || !app.direct.graphics || attempt.phase != StainFrameState::Phase::Game) return;
+    constexpr auto name = "nativeAppBridgeV2LeaveGame";
+    auto leave = exported<void (*)(JNIEnv*, jclass)>(app.handle, gl, name, false);
+    if (!leave) return;
+    succeeded("activity events before close");
+    app.messages(app.env, app.direct.graphics);
+    succeeded("nativeCallMessagesFromMainThread");
+    if (stain::join::state.load() != attempt) return;
+
+    leave(app.env, app.direct.graphics);
+    if (!succeeded(name)) return;
+
+    // A synchronous leave changes the attempt immediately. Allow deferred
+    // saves to run while the surface is alive, without dispatching frames
+    // or spinning on a callback that keeps its descriptor readable.
+    const auto deadline = Clock::now() + 100ms;
+    while (stain::join::state.load() == attempt && Clock::now() < deadline) {
+        const auto next = Clock::now() + 1ms;
+        app.messages(app.env, app.direct.graphics);
+        if (!succeeded("nativeCallMessagesFromMainThread") || stain::join::state.load() != attempt) break;
+        stain_looper_dispatch_on_close();
+        if (!succeeded("leave callbacks") || stain::join::state.load() != attempt) break;
+        std::this_thread::sleep_until(std::min(deadline, next));
+    }
 }
 
 bool publish_size(int w, int h) {
@@ -206,6 +297,9 @@ void update_text(JNIEnv* env, jclass cls, jlong id, jstring text, jboolean submi
 }
 
 void event(const SDL_Event& e) {
+    if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+        (e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST))
+        app.rates_changed = true;
     // The interruption itself releases held input. Ignore queued input until
     // the window is active again, but keep processing its lifecycle events.
     bool window = e.type >= SDL_EVENT_WINDOW_FIRST && e.type <= SDL_EVENT_WINDOW_LAST;
@@ -289,6 +383,7 @@ void stain_activity_engine_ready() {
 
 int stain_activity_start(void* handle, const char* apk, const char* files, const char* /*libdir*/,
                          int width, int height, void* native_window) {
+    stain::profile::Scope configure_time(stain::profile::Stage::Configure);
     // ANativeWindow_fromSurface resolves the display's single active window.
     if (app.code || !handle || !apk || !files || !native_window || width <= 0 || height <= 0) return 1;
     if (!ALooper_prepare(0)) {
@@ -309,6 +404,8 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
     app.direct.move = exported<decltype(app.direct.move)>(handle, input, "nativePassMouseMove");
     app.direct.button = exported<decltype(app.direct.button)>(handle, input, "nativePassMouseButton");
     app.direct.wheel = exported<decltype(app.direct.wheel)>(handle, input, "nativePassMouseWheel");
+    app.mouse_locked = exported<decltype(app.mouse_locked)>(
+        handle, input, "nativeGetMainWindowIsMouseLockedCenter", false);
     app.direct.key = exported<decltype(app.direct.key)>(handle, gl, "nativePassKeyEvent");
     app.surface = stain_java_surface();
     using Init = jlong (*)(JNIEnv*, jobject, jstring, jstring, jstring, jobject, jbyteArray, jobject);
@@ -324,30 +421,40 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
     auto cache = path(data / "cache");
     auto external = path(data / "external/files");
     auto manager = stain_java_assets();
-    auto optional_pair = [handle](const char* name, jstring first, jstring second) {
-        using Pair = void (*)(JNIEnv*, jclass, jstring, jstring);
-        auto fn = exported<Pair>(handle, settings, name, false);
+    auto optional_setting = [handle](const char* name, auto... values) {
+        using Setter = void (*)(JNIEnv*, jclass, decltype(values)...);
+        auto fn = exported<Setter>(handle, settings, name, false);
         if (!fn) return true;
-        if (!first || !second) return false;
-        fn(app.env, app.env->FindClass(settings), first, second);
+        if ((!values || ...)) return false;
+        fn(app.env, app.env->FindClass(settings), values...);
         return succeeded(name);
     };
     // Set the web and API origins before the engine configures its directories.
-    if (!optional_pair("nativeSetBaseUrl", app.env->NewStringUTF(web_url), app.env->NewStringUTF(api_url)))
-        return 1;
-    auto version = std::getenv("STAIN_VERSION_NAME");
-    if (version && !configure(handle, settings, "nativeSetRobloxVersion", app.env->NewStringUTF(version)))
-        return 1;
-    if (!configure(handle, asset_setup, "initNative", manager) ||
+    if (!optional_setting("nativeSetBaseUrl", app.env->NewStringUTF(web_url), app.env->NewStringUTF(api_url)) ||
+        !configure(handle, asset_setup, "initNative", manager) ||
         !configure(handle, settings, "nativeSetFilesDirectory", internal) ||
         !configure(handle, settings, "nativeSetCacheDirectory", cache) ||
         !configure(handle, settings, "nativeSetExternalDirectory", external) ||
-        !optional_pair("nativeSetBaseDataDirectories", internal, cache) ||
+        !optional_setting("nativeSetBaseDataDirectories", internal, cache) ||
+        !optional_setting("nativeSetPreferencesFile", path(data / "files/appData/GlobalBasicSettings_13.xml")) ||
+        !optional_setting("nativeSetDefaultAppPolicyFile",
+                          app.env->NewStringUTF("content/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json")))
+        return 1;
+
+    // Keep the installed package version and publish the Android release
+    // channel before initializeNativeCode starts loading client settings.
+    auto version = std::getenv("STAIN_VERSION_NAME");
+    if ((version && !configure(handle, settings, "nativeSetRobloxVersion", app.env->NewStringUTF(version))) ||
+        !optional_setting("nativeOverrideChannelPlatformName", app.env->NewStringUTF("GoogleAndroidApp")) ||
+        !optional_setting("nativeSetRobloxChannel", app.env->NewStringUTF("production")) ||
         !configure(handle, settings, "nativeSetDeviceInfo",
                    stain_object("com/roblox/engine/jni/model/DeviceParams")) ||
         !configure(handle, main_activity, "nativeSetAssetPath", path(assets)))
         return 1;
 
+    app.supported_rates = exported<decltype(app.supported_rates)>(handle, gl, "nativePassSupportedRefreshRates", false);
+    app.current_rate = exported<decltype(app.current_rate)>(handle, gl, "nativePassCurrentDisplayRefreshRate", false);
+    publish_rates();
     app.code = init(app.env, app.self, internal, path(data / "external/obb"), external, manager, nullptr,
                     stain_java_configuration());
     bool initialized = succeeded("initializeNativeCode");
@@ -369,10 +476,19 @@ void stain_activity_poll() {
 }
 
 void stain_activity_tick() {
+    stain::profile::Scope tick_time(stain::profile::Stage::Tick);
     if (!app.code) return;
+    if (app.rates_changed && app.resumed) publish_rates();
     stain_activity_poll();
     stain_ime_present(app.focused && app.resumed);
     unsigned events = pending.exchange(0);
+    if (events & (Bootstrap | FlagsLoaded)) enable_frame_rate_setting();
+    // GameActivity's cookie jar is ready at FlagsLoaded. SetInitParams
+    // synchronously reads NativeUserJavaInterface, so restore before it.
+    if (events & (FlagsLoaded | EngineReady)) {
+        stain::profile::Scope session_time(stain::profile::Stage::Session);
+        stain::session::restore(app.env);
+    }
     if ((events & FlagsLoaded) &&
         configure(app.handle, main_activity, "nativeAppBridgeSetInitParams",
                   stain_object("com/roblox/engine/jni/autovalue/InitParams")))
@@ -388,11 +504,30 @@ void stain_activity_tick() {
         app.retried = true;
         app.retry(app.env, app.env->FindClass(main_activity));
     }
-    if (app.ready || (events & Bootstrap)) app.messages(app.env, app.direct.graphics);
+    if (app.ready || (events & Bootstrap)) {
+        stain::profile::Scope message_time(stain::profile::Stage::Message);
+        app.messages(app.env, app.direct.graphics);
+        succeeded("nativeCallMessagesFromMainThread");
+    }
+    // First person and Shift Lock can change without a mouse button event.
+    if (app.ready && app.focused && app.resumed && app.mouse_locked) {
+        stain::profile::Scope mouse_lock_time(stain::profile::Stage::MouseLock);
+        auto locked = app.mouse_locked(app.env, app.direct.input);
+        if (!succeeded("nativeGetMainWindowIsMouseLockedCenter")) {
+            app.mouse_locked = nullptr;
+            locked = JNI_FALSE;
+        }
+        stain_input_camera(locked == JNI_TRUE);
+    }
+    if (app.ready) {
+        stain::profile::Scope session_time(stain::profile::Stage::Session);
+        stain::session::poll(app.env);
+    }
 }
 
 void stain_activity_stop() {
     if (!app.code) return;
+    leave_game();
     if (app.ready) stain_display_client_ready(false);
     stain_on_event(nullptr);
     // Pointer input can arrive without keyboard focus. Cancel any held
@@ -410,6 +545,7 @@ void stain_activity_stop() {
         stain_looper_dispatch_on_close();
         succeeded("activity close callback");
     }
+    if (app.ready && !app.env->ExceptionCheck()) stain::session::poll(app.env, true);
     if (app.has_surface) app.destroy_surface(app.env, app.self, app.code);
     if (app.started) transition("Stopped", app.stop);
     if (app.observer) notify("nativeOnPreDestroyed");

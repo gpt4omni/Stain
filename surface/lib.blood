@@ -20,11 +20,11 @@ pub struct Metrics {
 }
 
 priv fn effective(percent: i32) -> i32 {
-    if percent >= 50 && percent <= 100 { percent } else { 100 }
+    if percent >= 25 && percent <= 100 { percent } else { 100 }
 }
 
 priv fn scaled(pixels: i32, percent: i32) -> i32 {
-    ((pixels.to_i64() * percent.to_i64() + 50) / 100).to_i32()
+    std.num.max(1, ((pixels.to_i64() * percent.to_i64() + 50) / 100).to_i32())
 }
 
 priv fn dp(pixels: i32, percent: i32) -> i32 {

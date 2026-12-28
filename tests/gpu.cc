@@ -150,9 +150,12 @@ int main(int argc, char** argv) {
     check(target && context && eglMakeCurrent(d, target, target, context), "EGL context failed");
     EGLint width = 0, height = 0;
     // Verify both the guest's view and the driver's actual drawable.
-    for (auto size : {query, &eglQuerySurface})
-        check(size(d, target, EGL_WIDTH, &width) && size(d, target, EGL_HEIGHT, &height)
-              && width == w && height == h, "window and EGL dimensions differ");
+    auto check_size = [&] {
+        for (auto size : {query, &eglQuerySurface})
+            check(size(d, target, EGL_WIDTH, &width) && size(d, target, EGL_HEIGHT, &height)
+                  && width == w && height == h, "window and EGL dimensions differ");
+    };
+    check_size();
     auto program = glCreateProgram();
     for (auto shader : {compile(GL_VERTEX_SHADER, vertex), compile(GL_FRAGMENT_SHADER, fragment)}) {
         glAttachShader(program, shader);
@@ -164,11 +167,10 @@ int main(int argc, char** argv) {
     glGetProgramiv(program, GL_LINK_STATUS, &ok);
     check(ok, "shader link failed");
     glUseProgram(program);
-    glViewport(0, 0, w, h);
     constexpr float triangle[]{-1,-1, 3,-1, -1,3};
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, triangle);
     glEnableVertexAttribArray(0);
-    glUniform2f(glGetUniformLocation(program, "resolution"), w, h);
+    auto resolution = glGetUniformLocation(program, "resolution");
     auto phase = glGetUniformLocation(program, "phase");
     // Accumulate distinct light samples so each draw contributes to the image.
     if (draws > 1) {
@@ -187,7 +189,15 @@ int main(int argc, char** argv) {
         int i = verify ? cycle : frame % cycle;
         check(stain_pump(), "display closed");
         stain_display_pixels(&width, &height);
-        check(width == w && height == h, "window resized during benchmark");
+        // Tiling compositors can assign a final size after the first swap.
+        // Accept that configure during warm-up only. Keep timed draws fixed.
+        if (frame == -warmup || width != w || height != h) {
+            check(frame < 0 && width >= 32 && height >= 32, "window resized during benchmark");
+            w = width;
+            h = height;
+            glViewport(0, 0, w, h);
+            glUniform2f(resolution, w, h);
+        }
         // Acquire and clear before the clock starts. Exclude readback,
         // presentation and vsync. Include CPU submission and GPU completion.
         glClear(GL_COLOR_BUFFER_BIT);
@@ -208,6 +218,7 @@ int main(int argc, char** argv) {
             verify = seconds ? last - first >= SDL_SECONDS_TO_NS(seconds) : ms.size() == cycle;
         }
     }
+    check_size();
     const int samples = static_cast<int>(ms.size());
     check(presented == samples + warmup + begin + 1, "missed presentation callback");
     check(last > first, "invalid timing interval");

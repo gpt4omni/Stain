@@ -14,6 +14,9 @@ cp "$root"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} packaging/
 printf '#!/bin/sh\necho "test launcher $*"\n' > build/stain
 printf 'runtime\n' > build/stain-runtime
 printf 'helper\n' > build/packages.py
+printf 'open\n' > build/launcher.py
+printf 'analyze\n' > build/analyze.py
+cp packaging/stain.svg build/launcher.svg
 
 app="$HOME/.local/lib/stain"
 link="$HOME/.local/bin/stain"
@@ -38,6 +41,10 @@ bin/install --no-build
 [[ $(readlink "$link") == "$app/stain" && -x "$app/stain-runtime" ]]
 [[ $("$link" --help) == 'test launcher --help' ]]
 cmp "$app/packages.py" build/packages.py
+for file in launcher.py launcher.svg analyze.py; do
+    cmp "$app/$file" "build/$file"
+    [[ ! -x "$app/$file" ]]
+done
 cmp "$icon" packaging/stain.svg
 if command -v desktop-file-validate >/dev/null; then
     desktop-file-validate "$desktop" "$meter"
@@ -62,6 +69,9 @@ import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 receipt = json.loads(path.read_text())
 del receipt["stain-meter.desktop"]
+for file in ("launcher.py", "launcher.svg", "analyze.py"):
+    del receipt[file]
+    (path.parent / file).unlink()
 path.write_text(json.dumps(receipt))
 PY
 cp "$meter" expected.desktop
@@ -77,6 +87,11 @@ rm "$meter"
 bin/install --no-build
 cmp "$meter" expected.desktop
 cmp "$app/stain-runtime" build/stain-runtime
+cmp "$app/launcher.py" build/launcher.py
+echo custom >> "$app/launcher.py"
+expect_refusal
+grep -q custom "$app/launcher.py"
+cp build/launcher.py "$app/launcher.py"
 
 echo replacement > build/stain-runtime
 bin/install --no-build

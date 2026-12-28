@@ -3,11 +3,13 @@
 #include "jni_vm.h"
 #include <SDL3/SDL.h>
 #include <cassert>
+#include <cstring>
 #include <initializer_list>
 
 namespace {
 SDL_Surface* surface;
-int updates, edits, position;
+int updates, edits, position, renderer_attempts, borrowed;
+bool direct;
 bool fail_update, fail_move;
 int logical_w = 1280, logical_h = 720, popup_y, moves;
 
@@ -71,13 +73,26 @@ void SDL_DestroyWindow(SDL_Window*) {
     SDL_DestroySurface(surface);
     surface = nullptr;
 }
-SDL_Surface* SDL_GetWindowSurface(SDL_Window*) { return surface; }
+// Use a real software renderer to stand in for the tooltip's GLES context.
+// The first group exercises the fallback when this renderer is unavailable.
+SDL_Renderer* SDL_CreateRenderer(SDL_Window* window, const char* name) {
+    assert(window == reinterpret_cast<SDL_Window*>(surface));
+    assert(name && !std::strcmp(name, "opengles2"));
+    ++renderer_attempts;
+    return direct ? SDL_CreateSoftwareRenderer(surface) : nullptr;
+}
+SDL_Surface* SDL_GetWindowSurface(SDL_Window*) {
+    ++borrowed;
+    return surface;
+}
 bool SDL_UpdateWindowSurface(SDL_Window*) {
     ++updates;
     return !fail_update;
 }
 
 int main() {
+    SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_RENDER_DRIVER);
+    SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_FRAMEBUFFER_ACCELERATION);
     stain_ime_focus(stain_env(), 0, nullptr);
     stain_ime_present(true);
     assert(!surface);
@@ -150,6 +165,32 @@ int main() {
     assert(surface && edits == 5 && position == 1);
     stain_ime_blur();
     stain_ime_present(true);
-    assert(!surface);
+    assert(!surface && renderer_attempts > 0);
+
+    direct = true;
+    int before = renderer_attempts, old_surfaces = borrowed, old_updates = updates;
+    stain_ime_focus(stain_env(), 0, nullptr);
+    insert("a");
+    insert("b");
+    assert(surface && renderer_attempts == before + 1);
+    assert(borrowed == old_surfaces && updates == old_updates);
+    Uint8 r, g, b, a;
+    assert(SDL_ReadSurfacePixel(surface, 88, 15, &r, &g, &b, &a));
+    assert(r == 222 && g == 230 && b == 243 && a == 255);
+    stain_ime_blur();
+    stain_ime_present(true);
+    assert(!surface && !SDL_GetHint(SDL_HINT_RENDER_DRIVER) && !SDL_GetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION));
+
+    // Explicit driver preferences retain SDL's normal window surface path.
+    for (auto hint : {SDL_HINT_RENDER_DRIVER, SDL_HINT_FRAMEBUFFER_ACCELERATION}) {
+        assert(SDL_SetHint(hint, "opengl"));
+        stain_ime_focus(stain_env(), 0, nullptr);
+        insert("x");
+        assert(surface && renderer_attempts == before + 1 && !std::strcmp(SDL_GetHint(hint), "opengl"));
+        stain_ime_blur();
+        stain_ime_present(true);
+        assert(SDL_ResetHint(hint));
+    }
+    assert(updates == old_updates + 2);
     stain_ime_shutdown();
 }

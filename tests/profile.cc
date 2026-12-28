@@ -1,0 +1,190 @@
+#include "profile.h"
+#include <json-c/json.h>
+
+#include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+
+namespace fs = std::filesystem;
+using namespace stain::profile;
+
+namespace {
+using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
+
+Json row(std::ifstream& file) {
+    std::string line;
+    assert(std::getline(file, line));
+    Json value(json_tokener_parse(line.c_str()), json_object_put);
+    assert(value && json_object_is_type(value.get(), json_type_object));
+    return value;
+}
+
+json_object* field(json_object* object, const char* key) {
+    json_object* value{};
+    assert(json_object_object_get_ex(object, key, &value));
+    return value;
+}
+
+double number(json_object* object, const char* key) {
+    auto value = field(object, key);
+    assert(json_object_is_type(value, json_type_int) || json_object_is_type(value, json_type_double));
+    return json_object_get_double(value);
+}
+
+void check_interval(json_object* report, uint64_t presents, uint64_t total) {
+    auto wall = number(report, "interval_ms");
+    assert(wall > 0 && number(report, "elapsed_ms") >= wall);
+    assert(number(report, "schema") == 1 && number(report, "build_code") == 42);
+    assert(number(report, "fps_target") == 480 && number(report, "requested_scale_pct") == 75);
+    assert(number(report, "presents") == presents && number(report, "total_frames") == total);
+    assert(std::abs(number(report, "fps") - presents * 1000. / wall) <= .000001);
+    assert(number(report, "user_ms") >= 0 && number(report, "system_ms") >= 0);
+    assert(number(report, "ui_user_ms") >= 0 && number(report, "ui_system_ms") >= 0);
+    assert(number(report, "voluntary_cs") >= 0 && number(report, "involuntary_cs") >= 0);
+    if (field(report, "rss_mib")) assert(number(report, "rss_mib") > 0);
+    // No renderer was started in this process.
+    assert(!field(report, "gpu_busy_pct") && !field(report, "gpu_busy_source"));
+    assert(json_object_object_length(field(report, "stages")) == int(Stage::Count));
+}
+} // namespace
+
+int main() {
+    char tmp[] = "/tmp/stain-profile-XXXXXX";
+    assert(mkdtemp(tmp));
+    fs::path dir(tmp), path = dir / "trace.jsonl";
+    unsetenv("STAIN_TRACE_FILE");
+    start("42");
+    assert(!enabled() && !cut(true));
+    { Scope disabled(Stage::Tick); }
+    add(Stage::AssetHit);
+    record(Stage::Load, 99);
+
+    // Existing files and symlinks are never followed or replaced.
+    std::ofstream(path) << "original";
+    setenv("STAIN_TRACE_FILE", path.c_str(), 1);
+    start("42");
+    assert(!enabled() && fs::file_size(path) == 8);
+    fs::remove(path);
+    fs::create_symlink(dir / "elsewhere", path);
+    start("42");
+    assert(!enabled() && fs::is_symlink(path) && !fs::exists(dir / "elsewhere"));
+    fs::remove(path);
+    setenv("STAIN_FPS_TARGET", "480", 1);
+    setenv("STAIN_RENDER_SCALE", "75", 1);
+    start("42");
+    // The request belongs to this launch, even before any renderer starts.
+    unsetenv("STAIN_FPS_TARGET");
+    unsetenv("STAIN_RENDER_SCALE");
+    struct stat st{};
+    assert(enabled() && stat(path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+    assert(cut(true));
+    publish({});
+    std::ifstream file(path);
+    auto first = row(file);
+    check_interval(first.get(), 0, 0);
+    assert(!field(first.get(), "first_present_ms") && !field(first.get(), "join_duration_ms"));
+    assert(!field(first.get(), "p50_ms") && !field(first.get(), "p95_ms") &&
+           !field(first.get(), "p99_ms") && !field(first.get(), "max_ms"));
+    assert(!number(first.get(), "frames_over_target") && !number(first.get(), "frames_over_60hz"));
+    auto stages = field(first.get(), "stages");
+    for (auto name : {"tick", "asset_hit", "load"}) {
+        assert(!number(field(stages, name), "count"));
+        assert(!number(field(stages, name), "units"));
+    }
+
+    std::thread workers[4];
+    for (unsigned i = 0; i < 4; ++i) {
+        workers[i] = std::thread([i] {
+            for (unsigned n = 0; n < 100; ++n) {
+                record(Stage::Present, i + 1);
+                add(Stage::Mapped, 16);
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    record(Stage::FenceWait, 57);
+    { Scope tick(Stage::Tick); }
+    for (int i = 0; i < 128; ++i) {
+        Scope worker_poll(poll_stage(0, true));
+    }
+    { Scope main_poll(poll_stage(0, false)); }
+    { Scope blocking_poll(poll_stage(-1, true)); }
+    { Scope finite_poll(poll_stage(5, true)); }
+    for (int us = 100000; us > 0; us -= 1000) interval(us);
+    buffer_mismatch();
+    assert(cut(true));
+    // An interval collected during publication belongs to the next batch.
+    interval(1234);
+    // Worker records after the cut must stay with the next frame batch.
+    std::thread([] {
+        record(Stage::Join, 73);
+        add(Stage::AssetMiss, 7);
+        for (unsigned i = 0; i < 65; ++i) {
+            Scope poll(poll_stage(0));
+        }
+    }).join();
+    Snapshot snapshot{101, 0.25, 1920, 1080, "game", true, "loaded", 73};
+    publish(snapshot);
+    auto game = row(file);
+    check_interval(game.get(), 101, 101);
+    assert(number(game.get(), "first_present_ms") == .25 && number(game.get(), "join_duration_ms") == 73);
+    assert(number(game.get(), "render_width") == 1920 && number(game.get(), "render_height") == 1080);
+    assert(json_object_get_boolean(field(game.get(), "game_loaded")));
+    assert(number(game.get(), "frame_count") == 100 && number(game.get(), "buffer_mismatches") == 1);
+    assert(number(game.get(), "p50_ms") == 50 && number(game.get(), "p95_ms") == 95);
+    assert(number(game.get(), "p99_ms") == 99 && number(game.get(), "max_ms") == 100);
+    assert(number(game.get(), "frames_over_target") == 98 && number(game.get(), "frames_over_60hz") == 84);
+    stages = field(game.get(), "stages");
+    assert(number(field(stages, "fence_wait"), "ns") == 57);
+    auto present = field(stages, "present");
+    assert(number(present, "count") == 400 && number(present, "ns") == 1000 && number(present, "max_ns") == 4);
+    assert(number(field(stages, "mapped"), "units") == 6400);
+    assert(number(field(stages, "tick"), "count") == 1);
+    assert(!number(field(stages, "join"), "count"));
+    assert(!number(field(stages, "asset_miss"), "units"));
+    auto poll = field(stages, "poll");
+    assert(number(poll, "count") == 131 && number(poll, "timed_count") == 5);
+
+    ++snapshot.total_frames;
+    assert(cut(true));
+    publish(snapshot);
+    auto next = row(file);
+    check_interval(next.get(), 1, 102);
+    assert(number(next.get(), "frame_count") == 1 && number(next.get(), "p50_ms") == 1.234);
+    assert(number(next.get(), "buffer_mismatches") == 0);
+    stages = field(next.get(), "stages");
+    assert(!number(field(stages, "present"), "count") && !number(field(stages, "mapped"), "units"));
+    assert(number(field(stages, "join"), "count") == 1 && number(field(stages, "join"), "ns") == 73);
+    assert(number(field(stages, "asset_miss"), "units") == 7);
+    poll = field(stages, "poll");
+    assert(number(poll, "count") == 65 && number(poll, "timed_count") == 2);
+    assert(!number(field(stages, "fence_wait"), "count"));
+
+    for (unsigned i = 0; i < 4999; ++i) interval(4200);
+    interval(1000000);
+    snapshot.total_frames += 5000;
+    assert(cut(true));
+    publish(snapshot);
+    auto overflow = row(file);
+    check_interval(overflow.get(), 5000, 5102);
+    assert(number(overflow.get(), "frame_count") + number(overflow.get(), "frame_overflow") == 5000);
+    assert(number(overflow.get(), "max_ms") == 1000);
+    assert(number(overflow.get(), "frames_over_target") == 5000);
+    assert(number(overflow.get(), "frames_over_60hz") == 1);
+
+    for (auto us : {2083, 2084, 16667, 16668}) interval(us);
+    snapshot.total_frames += 4;
+    assert(cut(true));
+    publish(snapshot);
+    auto edges = row(file);
+    assert(number(edges.get(), "frames_over_target") == 3 && number(edges.get(), "frames_over_60hz") == 1);
+    assert(file.peek() == EOF);
+    fs::remove(path);
+    assert(fs::remove(dir));
+}

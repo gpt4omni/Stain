@@ -6,19 +6,41 @@ tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
 export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
-unset EXPECTED_SCALE EXIT_BEFORE_SAMPLE HOLD_PROFILE
+export STAIN_FPS_TARGET=600 STAIN_TRACE_FILE=/wrong
+unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
 cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
 cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
 printf 'raise SystemExit(13)\n' > build/packages.py
+cp packaging/stain.svg build/launcher.svg
+cat >build/launcher.py <<'TEST'
+import pathlib, sys
+assert sys.flags.isolated
+assert sys.argv[1:] == [str(pathlib.Path(__file__).with_name("stain"))]
+print("launcher")
+TEST
+cat >build/analyze.py <<'TEST'
+import os, sys
+assert sys.flags.isolated
+assert sys.argv[1] == os.environ["XDG_DATA_HOME"] + "/stain/profiles"
+print(*sys.argv[2:])
+TEST
 cat >build/stain-runtime <<'TEST'
 #!/bin/bash
 set -eu
 root="$HOME/data with spaces/stain"
 [[ ! -v STAIN_JNI_TRACE && ! -v STAIN_BOOT_TRACE ]]
 [[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
+[[ ${STAIN_FPS_TARGET-unset} == "${EXPECTED_FPS-unset}" ]]
+if [[ -v EXPECTED_TRACE ]]; then
+    [[ $STAIN_TRACE_FILE == "$root/profiles/"*.jsonl && ! -e $STAIN_TRACE_FILE ]]
+    [[ -v STAIN_METER ]]
+    touch "$STAIN_TRACE_FILE"
+else
+    [[ ! -v STAIN_TRACE_FILE ]]
+fi
 if [[ $1 == --assets ]]; then
     [[ $2 == "$root/packages/builds/123/base.apk" ]]
     exit 0
@@ -54,10 +76,12 @@ root="$XDG_DATA_HOME/stain"
 [[ $(./stain --help) == *"stain report game"* ]]
 [[ $(./stain --help) == *"reports persist after exit"* ]]
 [[ $(./stain --help) == *"--scale N"* ]]
-for bad in 49 101 75.5 "75 --other" 18446744073709551691; do
+[[ $(./stain) == launcher && $(./stain launcher) == launcher ]]
+[[ $(./stain analyze before after) == "before after" ]]
+for bad in 24 101 75.5 "75 --other" 18446744073709551691; do
     if ./stain meter --scale "$bad" >output 2>message; then exit 1; else [[ $? == 2 ]]; fi
     [[ ! -s output ]]
-    grep -q 'whole number from 50 to 100' message
+    grep -q 'whole number from 25 to 100' message
 done
 if ./stain smoke --scale 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'stain play --scale 75' message
@@ -82,7 +106,8 @@ with open("verified.txt", "w") as receipt:
         print(f, st.st_size, st.st_mtime_ns, st.st_ino, file=receipt)
 PY
 ./stain doctor >/dev/null
-[[ $(./stain) == started ]]
+[[ $(./stain) == launcher ]]
+[[ $(EXPECTED_FPS=2000 EXPECTED_SCALE=25 ./stain play --scale 25 --fps 2000) == started ]]
 [[ $(./stain play) == started ]]
 [[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
 [[ $(./stain play --scale 100) == started ]]
@@ -205,6 +230,9 @@ echo stale >"$root/frames.json"
 if ./stain meter --scale 75 --scale 80 2>message; then exit 1; else [[ $? == 2 ]]; fi
 [[ $(cat "$root/frames.json") == stale ]]
 EXPECTED_SCALE=99 ./stain meter --scale 99 >/dev/null
+EXPECTED_TRACE=1 EXPECTED_FPS=360 EXPECTED_SCALE=75 ./stain profile --fps 360 --scale 75 >/dev/null
+EXPECTED_TRACE=1 ./stain profile >/dev/null
+[[ $(find "$root/profiles" -name '*.jsonl' | wc -l) == 2 ]]
 [[ $(./stain report) == '{"phase":"menu"}' ]]
 ./stain meter >output
 grep -q 'Android build 123' output

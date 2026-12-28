@@ -18,6 +18,10 @@ _jobject activity, key, motion;
 int objects;
 constexpr jlong handle = 0x123456789L;
 StainWindowSize window{1280, 720, 2.f, 2.f};
+SDL_Window* const main_window = reinterpret_cast<SDL_Window*>(&window);
+bool focused, relative, reject_capture;
+SDL_FPoint restored;
+int warps;
 
 jvalue get(jobject obj, const char* name, const char* signature = "()I", int a = 0, int b = 0) {
     jvalue value{}, args[] = {{.i = a}, {.i = b}};
@@ -299,11 +303,188 @@ void pointer_resize() {
     window = {1280, 720, 2, 2};
 }
 
+void camera() {
+    StainDirectInput api{};
+    api.move = [](JNIEnv*, jclass, float x, float y, float dx, float dy) {
+        sample.x = x;
+        sample.y = y;
+        sample.dx = dx;
+        sample.dy = dy;
+    };
+    api.button = [](JNIEnv*, jclass, float x, float y, jboolean down, jint button) {
+        sample.x = x;
+        sample.y = y;
+        sample.buttons = down;
+        sample.button = button;
+    };
+    api.wheel = [](JNIEnv*, jclass, float x, float y, float) {
+        sample.x = x;
+        sample.y = y;
+    };
+    SDL_Event button{}, motion{}, wheel{};
+    button.button.windowID = motion.motion.windowID = wheel.wheel.windowID = 1;
+    button.button.button = SDL_BUTTON_RIGHT;
+    button.button.x = 639;
+    button.button.y = 20;
+    focused = true;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    CHECK(relative && sample.buttons && sample.button == 1);
+    stain_input_camera(true); // a transient native lock during a right drag
+    stain_input_camera(false);
+    CHECK(relative);
+    motion.motion.x = 639;
+    motion.motion.y = 20;
+    motion.motion.xrel = 401;
+    motion.motion.yrel = 1.5f;
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 2080 && sample.y == 43 && sample.dx == 802 && sample.dy == 3);
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 2882 && sample.y == 46);
+    motion.motion.xrel = -1500;
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == -118 && sample.dx == -3000);
+    wheel.wheel.y = 1;
+    send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+    CHECK(sample.x == 1278 && sample.y == 40);
+    button.button.x = 320;
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    CHECK(!relative && !sample.buttons && sample.x == 1278 && sample.y == 40);
+    CHECK(warps == 1 && restored.x == 639 && restored.y == 20);
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 1278 && sample.y == 40);
+
+    stain_input_camera(true);
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    CHECK(relative && warps == 1 && sample.x == 640 && sample.y == 360);
+    stain_input_camera(false);
+    CHECK(!relative && warps == 2 && restored.x == 320 && restored.y == 180);
+
+    for (auto type : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_MINIMIZED,
+                      SDL_EVENT_WINDOW_HIDDEN, SDL_EVENT_WINDOW_DESTROYED}) {
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        CHECK(relative);
+        SDL_Event e{};
+        send(e, type, &api);
+        CHECK(!relative && !sample.buttons && warps == 2);
+    }
+    // A backend without relative motion still gets the original absolute drag.
+    reject_capture = true;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(!relative && sample.x == 1278 && sample.y == 40);
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    reject_capture = false;
+
+    // Keep accumulated motion relative to the new center, even if the
+    // display size changed before SDL delivered its resize notification.
+    stain_input_camera(true);
+    motion.motion.xrel = 401;
+    motion.motion.yrel = -3.5f;
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 1442 && sample.y == 353);
+    window = {640, 360, 2, 2};
+    motion.motion.xrel = -1.5f;
+    motion.motion.yrel = 0;
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 1119 && sample.y == 173 && sample.dx == -3 && sample.dy == 0);
+    send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+    CHECK(sample.x == 320 && sample.y == 180);
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    CHECK(sample.x == 320 && sample.y == 180);
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    // Unlock without another pointer event after a second resize.
+    window = {825, 537, .75f, .75f, 1.f / .75f};
+    stain_input_camera(false);
+    CHECK(!relative && warps == 3 && restored.x == 550 && restored.y == 358);
+    stain_input_camera(true);
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    window = {1280, 720, 2, 2};
+    SDL_Event lost{};
+    send(lost, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    CHECK(!relative && !sample.buttons && sample.x == 640 && sample.y == 360 && warps == 3);
+
+    // SDL itself needs an in-bounds pointer after a shrink so that
+    // further button and wheel events reach the input adapter.
+    SDL_Event resized{};
+    for (bool center : {false, true}) {
+        button.button.x = 630;
+        button.button.y = 20;
+        stain_input_camera(center);
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        window = {240, 135, .75f, .75f, 1.f / .75f};
+        const int before = warps;
+        send(resized, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, &api);
+        CHECK(relative && warps == before + 1);
+        CHECK(restored.x == (center ? 160 : 319) && restored.y == (center ? 90 : 20));
+        send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+        CHECK(sample.x == restored.x && sample.y == restored.y);
+        focused = false;
+        window = {1280, 720, 2, 2};
+        send(resized, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, &api);
+        send(lost, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+        CHECK(!relative && !sample.buttons && warps == before + 1);
+        focused = true;
+    }
+
+    focused = false;
+    stain_input_camera(true);
+    CHECK(!relative);
+}
+
+void game_keys() {
+    struct Key { SDL_Scancode sc; int scan, android; };
+    static constexpr Key checks[] = {
+        {SDL_SCANCODE_W, 17, 51}, {SDL_SCANCODE_A, 30, 29},
+        {SDL_SCANCODE_S, 31, 47}, {SDL_SCANCODE_D, 32, 32},
+        {SDL_SCANCODE_SPACE, 57, 62}, {SDL_SCANCODE_LALT, 56, 57},
+        {SDL_SCANCODE_LSHIFT, 42, 59}, {SDL_SCANCODE_RCTRL, 97, 114},
+        {SDL_SCANCODE_ESCAPE, 1, 111}, {SDL_SCANCODE_UP, 103, 19},
+        {SDL_SCANCODE_SLASH, 53, 76}, {SDL_SCANCODE_0, 11, 7},
+        {SDL_SCANCODE_F11, 87, 141}, {SDL_SCANCODE_KP_1, 79, 145}
+    };
+    static bool held[SDL_SCANCODE_COUNT];
+    static int events;
+    StainDirectInput api{};
+    api.key = [](JNIEnv*, jclass, jboolean down, jint scan, jint android, jboolean repeat) {
+        for (auto k : checks) {
+            if (k.scan != scan) continue;
+            CHECK(k.android == android && !repeat && held[k.sc] != bool(down));
+            held[k.sc] = down;
+            ++events;
+            return;
+        }
+        CHECK(false);
+    };
+    // Wayland, X11 and synthetic input can report different raw codes
+    // for one physical key. Layout changes must not alter game controls.
+    SDL_Event e{};
+    for (auto k : checks) {
+        e.key.scancode = k.sc;
+        e.key.raw = k.scan + 8;
+        e.key.key = SDLK_Z;
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+        CHECK(held[k.sc]);
+        e.key.raw = 0;
+        send(e, SDL_EVENT_KEY_UP, &api);
+        CHECK(!held[k.sc]);
+    }
+    for (auto sc : {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_SPACE}) {
+        e.key.scancode = sc;
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+    }
+    send(e, SDL_EVENT_KEY_UP, &api, true);
+    CHECK(held[SDL_SCANCODE_W] && held[SDL_SCANCODE_A] && !held[SDL_SCANCODE_SPACE]);
+    send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    CHECK(!held[SDL_SCANCODE_W] && !held[SDL_SCANCODE_A]);
+    CHECK(events == 2 * int(std::size(checks)) + 6);
+}
+
 void direct_events() {
     static _jclass graphics, input;
     static int keys, moves, wheels, buttons;
     static bool pressed, repeated;
-    static int unicode, index;
+    static int index;
     const StainDirectInput api{
         &graphics, &input,
         [](JNIEnv*, jclass cls, float x, float y, float dx, float dy) {
@@ -320,24 +501,23 @@ void direct_events() {
             CHECK(cls == &input && x == 22 && y == 44 && distance == -2);
             ++wheels;
         },
-        [](JNIEnv*, jclass cls, jboolean down, jint code, jint ch, jboolean repeat) {
-            CHECK(cls == &graphics && code == 51);
+        [](JNIEnv*, jclass cls, jboolean down, jint scan, jint code, jboolean repeat) {
+            CHECK(cls == &graphics && scan == 17 && code == 51);
             ++keys;
             pressed = down;
             repeated = repeat;
-            unicode = ch;
         }
     };
     SDL_Event e{};
     e.key.scancode = SDL_SCANCODE_W;
     send(e, SDL_EVENT_KEY_DOWN, &api);
-    CHECK(keys == 1 && pressed && !repeated && unicode == 'w');
+    CHECK(keys == 1 && pressed && !repeated);
     e.key.repeat = true;
     send(e, SDL_EVENT_KEY_DOWN, &api);
     CHECK(keys == 2 && pressed && repeated);
     send(e, SDL_EVENT_KEY_DOWN, &api, true);
     send(e, SDL_EVENT_KEY_UP, &api, true);
-    CHECK(keys == 3 && !pressed && !repeated && !unicode);
+    CHECK(keys == 3 && !pressed && !repeated);
 
     // A key pressed while editing must not leak to gameplay after blur.
     e.key.repeat = false;
@@ -382,7 +562,7 @@ void direct_events() {
     send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
     CHECK(buttons == 3 && pressed && index == 2);
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
-    CHECK(buttons == 6 && !pressed && keys == 5 && !unicode);
+    CHECK(buttons == 6 && !pressed && keys == 5);
     send(e, SDL_EVENT_MOUSE_BUTTON_UP, &api);
     CHECK(buttons == 6);
 
@@ -416,6 +596,20 @@ void* stain_native(const char* cls, const char* name, const char* sig) {
 }
 
 StainWindowSize stain_window_size() { return window; }
+SDL_Window* SDL_GetWindowFromID(SDL_WindowID id) { return id == 1 ? main_window : nullptr; }
+SDL_WindowID SDL_GetWindowID(SDL_Window* w) { CHECK(w == main_window); return 1; }
+SDL_Window* SDL_GetKeyboardFocus() { return focused ? main_window : nullptr; }
+bool SDL_SetWindowRelativeMouseMode(SDL_Window* w, bool enabled) {
+    CHECK(w == main_window && enabled != relative);
+    if (enabled && reject_capture) return false;
+    relative = enabled;
+    return true;
+}
+void SDL_WarpMouseInWindow(SDL_Window* w, float x, float y) {
+    CHECK(w == main_window && relative && focused);
+    restored = {x, y};
+    ++warps;
+}
 SDL_Keycode SDL_GetKeyFromScancode(SDL_Scancode sc, SDL_Keymod mod, bool) {
     return sc == SDL_SCANCODE_W ? ((mod & SDL_KMOD_SHIFT) ? 'W' : 'w') : SDLK_ESCAPE;
 }
@@ -425,6 +619,8 @@ int main() {
     mouse();
     fingers();
     pointer_resize();
+    camera();
+    game_keys();
     direct_events();
     CHECK(objects == 2);
 }

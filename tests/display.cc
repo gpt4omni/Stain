@@ -1,7 +1,9 @@
 #include "configuration.h"
 #include "display.h"
 #include "extent.h"
+#include "framerate.h"
 #include "platform.h"
+#include "profile.h"
 #include "viewport.h"
 
 #include <EGL/egl.h>
@@ -10,10 +12,14 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <latch>
+#include <string>
 #include <sys/eventfd.h>
 #include <thread>
 #include <unistd.h>
@@ -29,17 +35,102 @@ void stain_present() { ++frames; }
 
 // Exercise the queue result handling in the default, GPU-free test.
 static int queue_result;
-extern "C" int vkQueuePresentKHR(void*, const void*) { return queue_result; }
+static void (*during_present)(const void*);
+extern "C" int vkQueuePresentKHR(void*, const void* info) {
+    if (during_present) during_present(info);
+    return queue_result;
+}
 extern "C" int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t* out) {
     static uint64_t next = 7;
     *out = next++;
     return 0;
 }
 
+struct TestAcquireInfo {
+    uint32_t type;
+    const void* next;
+    uint64_t chain, timeout, semaphore, fence;
+    uint32_t mask;
+};
+static constexpr int suboptimal = 1000001003, out_of_date = -1000001004;
+static uint32_t next_image;
+static int acquire_result;
+extern "C" int vkAcquireNextImageKHR(void* device, uint64_t chain, uint64_t timeout,
+                                     uint64_t semaphore, uint64_t fence, uint32_t* index) {
+    CHECK(device == &frames && chain && timeout == UINT64_MAX && semaphore == 19 && fence == 5);
+    if (acquire_result == 0 || acquire_result == suboptimal) *index = next_image;
+    return acquire_result;
+}
+extern "C" int vkAcquireNextImage2KHR(void* device, const void* info, uint32_t* index) {
+    auto p = static_cast<const TestAcquireInfo*>(info);
+    CHECK(p->mask == 1);
+    return vkAcquireNextImageKHR(device, p->chain, p->timeout, p->semaphore, p->fence, index);
+}
+extern "C" int vkQueueSubmit(void* queue, uint32_t count, const void* info, uint64_t fence) {
+    CHECK(queue == &frames && count == 3 && info == &queue_result && fence == UINT64_MAX);
+    return -4; // VK_ERROR_DEVICE_LOST
+}
+extern "C" int vkQueueSubmit2(void* queue, uint32_t count, const void* info, uint64_t fence) {
+    CHECK(queue == &frames && count == 0 && !info && fence == 11);
+    return 0;
+}
+
+static const uint64_t fences[]{7, UINT64_MAX};
+static uint64_t expected_timeout;
+extern "C" int vkWaitForFences(void* device, uint32_t count, const uint64_t* handles,
+                                uint32_t all, uint64_t timeout) {
+    CHECK(device == &frames && count == 2 && handles == fences);
+    CHECK(timeout == expected_timeout && all == (timeout == UINT64_MAX));
+    return queue_result;
+}
+
 template<typename T> T lookup(const char* name) {
     void* p = stain_graphics(name);
     CHECK(p);
     return reinterpret_cast<T>(p);
+}
+
+static void test_profile_dispatch() {
+    // Resolve before and after profiling starts. The instrumented calls must
+    // preserve all handles, the image index and the driver's result.
+    auto& active = stain::profile::detail::active;
+    bool previous = active.exchange(false);
+    auto native_submit = lookup<decltype(&vkQueueSubmit)>("vkQueueSubmit");
+    auto native_wait = lookup<decltype(&vkWaitForFences)>("vkWaitForFences");
+    char dir[] = "/tmp/stain-dispatch-XXXXXX";
+    CHECK(mkdtemp(dir));
+    auto path = std::string(dir) + "/trace.jsonl";
+    CHECK(!setenv("STAIN_TRACE_FILE", path.c_str(), 1));
+    stain::profile::start("1");
+    unsetenv("STAIN_TRACE_FILE");
+    std::ifstream trace(path);
+    CHECK(trace && !unlink(path.c_str()) && !rmdir(dir));
+    auto wait = lookup<decltype(&vkWaitForFences)>("vkWaitForFences");
+    CHECK(wait != native_wait);
+    for (int status : {2, -4, 0}) { // VK_TIMEOUT, VK_ERROR_DEVICE_LOST, VK_SUCCESS
+        queue_result = status;
+        for (auto timeout : {UINT64_C(0), UINT64_C(1) << 32, UINT64_MAX}) {
+            expected_timeout = timeout;
+            CHECK(wait(&frames, 2, fences, timeout == UINT64_MAX, timeout) == status);
+        }
+    }
+    auto acquire = lookup<decltype(&vkAcquireNextImageKHR)>("vkAcquireNextImageKHR");
+    auto submit = lookup<decltype(&vkQueueSubmit)>("vkQueueSubmit");
+    CHECK(submit != native_submit);
+    uint32_t index = 0;
+    next_image = 2;
+    CHECK(acquire(&frames, 7, UINT64_MAX, 19, 5, &index) == 0 && index == 2);
+    CHECK(submit(&frames, 3, &queue_result, UINT64_MAX) == -4);
+    CHECK(lookup<decltype(&vkQueueSubmit2)>("vkQueueSubmit2")(&frames, 0, nullptr, 11) == 0);
+    CHECK(stain::profile::cut(true));
+    stain::profile::publish({});
+    std::string row;
+    CHECK(std::getline(trace, row));
+    // Of the nine fence calls, three only polled with zero timeout.
+    CHECK(row.find("\"fence_wait\":{\"count\":6,") != row.npos);
+    CHECK(row.find("\"acquire_image\":{\"count\":1,") != row.npos);
+    CHECK(row.find("\"submit\":{\"count\":2,") != row.npos);
+    active = previous;
 }
 
 static void test_idle_viewport() {
@@ -158,6 +249,92 @@ struct TestPresentInfo {
     int* results;
 };
 
+static void test_deferred_acquire() {
+    auto acquire = lookup<decltype(&vkAcquireNextImageKHR)>("vkAcquireNextImageKHR");
+    auto acquire2 = lookup<decltype(&vkAcquireNextImage2KHR)>("vkAcquireNextImage2KHR");
+    auto present = lookup<decltype(&vkQueuePresentKHR)>("vkQueuePresentKHR");
+    uint64_t chain = create_test_chain(640, 360);
+    auto get = [&](uint32_t image, int status, bool second = false) {
+        next_image = image;
+        acquire_result = status;
+        uint32_t index = UINT32_MAX;
+        TestAcquireInfo info{1000060010, nullptr, chain, UINT64_MAX, 19, 5, 1};
+        int result = second ? acquire2(&frames, &info, &index)
+                            : acquire(&frames, chain, UINT64_MAX, 19, 5, &index);
+        CHECK(result == (status == suboptimal ? 0 : status));
+        CHECK(index == (result ? UINT32_MAX : image));
+    };
+    uint32_t image = 1;
+    TestPresentInfo p{1000001001, nullptr, 0, nullptr, 1, &chain, &image, nullptr};
+    queue_result = 0;
+    for (int status : {1, 2, -4, out_of_date}) {
+        get(1, status);
+        get(1, status, true);
+        CHECK(!present(nullptr, &p));
+    }
+    get(2, suboptimal);
+    get(1, 0, true);
+    CHECK(!present(nullptr, &p)); // different image in the same chain
+    get(0, suboptimal, true);
+    get(0, 2); // timeout leaves both outstanding images intact
+    uint64_t chains[]{chain + 1, chain};
+    uint32_t indices[]{0, 0};
+    int results[]{0, 0};
+    TestPresentInfo batch{1000001001, nullptr, 0, nullptr, 1, chains, indices, results};
+    CHECK(!present(nullptr, &batch)); // unrelated swapchain
+    batch.count = 2;
+    during_present = [](const void* raw) {
+        auto p = static_cast<const TestPresentInfo*>(raw);
+        CHECK(!p->results[0] && !p->results[1]); // no hint before WSI consumes waits
+    };
+    CHECK(present(nullptr, &batch) == suboptimal && !results[0] && results[1] == suboptimal);
+    during_present = nullptr;
+    image = 2;
+    CHECK(!present(nullptr, &p)); // coalesced with image 0
+    chain = create_test_chain(640, 360);
+    for (int i = 0; i < 74; ++i) {
+        get(image, suboptimal, i % 2);
+        CHECK(!present(nullptr, &p)); // same-size replacement must not loop
+    }
+    chain = create_test_chain(800, 600);
+    get(image, suboptimal);
+    int before = frames;
+    queue_result = out_of_date;
+    CHECK(present(nullptr, &p) == out_of_date && frames == before);
+    queue_result = 0;
+    CHECK(!present(nullptr, &p));
+    get(image, suboptimal, true);
+    queue_result = -1; // out of host memory leaves the image acquired
+    CHECK(present(nullptr, &p) == -1);
+    queue_result = 0;
+    CHECK(present(nullptr, &p) == suboptimal && !present(nullptr, &p));
+    chain = create_test_chain(980, 610);
+    get(image, suboptimal);
+    uint64_t old = chain;
+    chain = create_test_chain(980, 610);
+    CHECK(!present(nullptr, &p));
+    p.swaps = &old;
+    CHECK(!present(nullptr, &p)); // obsolete notice retired on replacement
+    p.swaps = &chain;
+    get(image, suboptimal);
+    get(image, 0); // released and reacquired without presentation
+    CHECK(!present(nullptr, &p));
+    get(image, suboptimal);
+    int failed = out_of_date;
+    p.results = &failed;
+    queue_result = suboptimal;
+    CHECK(present(nullptr, &p) == suboptimal && failed == out_of_date);
+    queue_result = 0;
+    p.results = nullptr;
+    CHECK(!present(nullptr, &p));
+    // A replacement may be created while the driver still owns the call.
+    // Never block it or publish its predecessor's pending notice afterward.
+    get(image, suboptimal);
+    during_present = [](const void*) { create_test_chain(980, 610); };
+    CHECK(!present(nullptr, &p));
+    during_present = nullptr;
+}
+
 static void test_swapchain(uint64_t handle, bool expect_resize) {
     auto present = lookup<int (*)(void*, const void*)>("vkQueuePresentKHR");
     int result = 0;
@@ -211,6 +388,19 @@ static void test_stale_replacements(SDL_Window* main) {
     int w = 637, h = 496;
     resize(w, h);
     auto active = create_test_chain(w, h);
+    auto acquire = lookup<decltype(&vkAcquireNextImageKHR)>("vkAcquireNextImageKHR");
+    auto present = lookup<decltype(&vkQueuePresentKHR)>("vkQueuePresentKHR");
+    uint32_t image;
+    TestPresentInfo info{1000001001, nullptr, 0, nullptr, 1, &active, &image, nullptr};
+    queue_result = 0;
+    acquire_result = suboptimal;
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    resize(744, 417);
+    CHECK(present(nullptr, &info) == suboptimal);
+    test_swapchain(active, false); // A resize and an acquire share one hint.
+    resize(w, h);
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    CHECK(present(nullptr, &info) == suboptimal); // A real size change re-arms it.
     for (int move = 0; move < 20; ++move) {
         int old_w = w, old_h = h;
         w = move % 2 ? 637 : 1100;
@@ -270,6 +460,13 @@ static void test_egl(void* window, SDL_Window* main) {
     CHECK(surface);
     auto query = lookup<decltype(&eglQuerySurface)>("eglQuerySurface");
     auto destroy = lookup<decltype(&eglDestroySurface)>("eglDestroySurface");
+    auto get = lookup<decltype(&eglGetProcAddress)>("eglGetProcAddress");
+    CHECK(reinterpret_cast<decltype(query)>(get("eglQuerySurface")) == query);
+    auto swap = reinterpret_cast<decltype(&eglSwapBuffers)>(get("eglSwapBuffers"));
+    CHECK(swap);
+    int before = frames;
+    static int samples;
+    int previous_samples = samples;
     auto check_size = [&] {
         EGLint w = 0, h = 0;
         CHECK(query(display, surface, EGL_WIDTH, &w));
@@ -279,7 +476,9 @@ static void test_egl(void* window, SDL_Window* main) {
         return size;
     };
     check_size();
-    const EGLint offscreen[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    const EGLint offscreen[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+                                EGL_OPENGL_ES2_BIT, EGL_NONE};
     EGLConfig pbuffer_config;
     CHECK(eglChooseConfig(display, offscreen, &pbuffer_config, 1, &count));
     if (count) {
@@ -288,9 +487,17 @@ static void test_egl(void* window, SDL_Window* main) {
         EGLint value;
         CHECK(pbuffer && query(display, pbuffer, EGL_WIDTH, &value) && value == 17);
         CHECK(query(display, pbuffer, EGL_HEIGHT, &value) && value == 11);
+        auto offscreen_context = eglCreateContext(display, pbuffer_config, nullptr, version);
+        CHECK(offscreen_context && eglMakeCurrent(display, pbuffer, pbuffer, offscreen_context));
+        CHECK(swap(display, pbuffer) && frames == before);
+        CHECK(!stain_meter_present);
+        stain_meter_present = [](unsigned, unsigned, unsigned) { ++samples; };
+        CHECK(swap(display, pbuffer) && samples == previous_samples && frames == before);
+        stain_meter_present = nullptr;
+        CHECK(eglMakeCurrent(display, nullptr, nullptr, nullptr));
+        CHECK(eglDestroyContext(display, offscreen_context));
         CHECK(destroy(display, pbuffer));
     }
-    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     auto context = eglCreateContext(display, config, nullptr, version);
     CHECK(context && eglMakeCurrent(display, surface, surface, context));
     lookup<decltype(&glClearColor)>("glClearColor")(1, 0, 0, 1);
@@ -298,14 +505,21 @@ static void test_egl(void* window, SDL_Window* main) {
     GLubyte pixel[4]{};
     glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
     CHECK(pixel[0] == 255 && pixel[1] == 0 && pixel[2] == 0);
-    auto get = lookup<decltype(&eglGetProcAddress)>("eglGetProcAddress");
-    CHECK(reinterpret_cast<decltype(query)>(get("eglQuerySurface")) == query);
-    auto swap = reinterpret_cast<decltype(&eglSwapBuffers)>(get("eglSwapBuffers"));
-    int before = frames;
-    CHECK(swap && swap(display, surface));
-    CHECK(frames == before + 1);
+    CHECK(swap(display, surface) && frames == before + 1);
     CHECK(!swap(display, EGL_NO_SURFACE) && frames == before + 1);
     eglGetError();
+    stain_meter_present = [](unsigned revision, unsigned width, unsigned height) {
+        CHECK(revision == stain_display_revision());
+        if (!std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
+            const auto size = stain_window_size();
+            CHECK(width == unsigned(size.pixel_width) && height == unsigned(size.pixel_height));
+        } else {
+            CHECK(!width && !height);
+        }
+        ++samples;
+    };
+    CHECK(swap(display, surface) && samples == previous_samples + 1 && frames == before + 1);
+    stain_meter_present = nullptr;
     // Query before the first swap, as a resize callback would do.
     if (!std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
         int w, h;
@@ -449,7 +663,51 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(!SDL_CursorVisible());
 }
 
+static void test_drag_batch(SDL_WindowID id) {
+    // Use SDL's real dummy driver. Switching relative mode in the button
+    // callback flushes mouse motion still in SDL's queue.
+    static std::vector<int> received;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+            bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
+            auto* window = SDL_GetWindowFromID(e.button.windowID);
+            CHECK(window && SDL_SetWindowRelativeMouseMode(window, down));
+            received.push_back(down ? 1 : 2);
+        } else if (e.type == SDL_EVENT_MOUSE_MOTION) {
+            received.push_back(int(e.motion.xrel));
+        } else if (e.type == SDL_EVENT_KEY_DOWN) {
+            received.push_back(3);
+        }
+    });
+    auto push = [id](SDL_EventType type, float delta = 0) {
+        SDL_Event e{};
+        e.type = type;
+        e.button.windowID = id;
+        if (type == SDL_EVENT_MOUSE_MOTION) e.motion.xrel = delta;
+        else if (type == SDL_EVENT_KEY_DOWN) e.key.scancode = SDL_SCANCODE_W;
+        else e.button.button = SDL_BUTTON_RIGHT;
+        CHECK(SDL_PushEvent(&e));
+    };
+    push(SDL_EVENT_MOUSE_BUTTON_DOWN);
+    push(SDL_EVENT_MOUSE_MOTION, 401);
+    push(SDL_EVENT_KEY_DOWN);
+    push(SDL_EVENT_MOUSE_MOTION, -1500);
+    push(SDL_EVENT_MOUSE_BUTTON_UP);
+    push(SDL_EVENT_MOUSE_MOTION, 7);
+    CHECK(stain_pump());
+    CHECK(received == std::vector<int>({1, 401, 3, -1500, 2, 7}));
+    stain_on_event(nullptr);
+}
+
 static void test_wait() {
+    using stain::framerate::tick_ns;
+    static_assert(tick_ns(0, true, false) == 1'000'000);
+    static_assert(tick_ns(240, true, false) == 1'000'000);
+    static_assert(tick_ns(400, true, false) == 625'000);
+    static_assert(tick_ns(500, true, false) == 500'000);
+    static_assert(tick_ns(2000, true, false) == 500'000);
+    static_assert(tick_ns(2000, false, true) == 1'000'000);
+    static_assert(tick_ns(2000, true, true) == 4'000'000);
     // A continuously readable source can trigger at most one early wake
     // before the scheduled guest tick. Waiting must leave the event intact.
     int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -489,13 +747,24 @@ static void test_wait() {
     stain_on_event([](const SDL_Event& e) {
         if (e.type == SDL_EVENT_USER) ++delivered;
     });
-    std::thread([] {
+    auto post = [] {
         SDL_Event e{.type = SDL_EVENT_USER};
         CHECK(SDL_PushEvent(&e));
-    }).join();
-    CHECK(!stain_display_wait(-1) && !delivered);
-    CHECK(stain_pump() && delivered == 1);
-    CHECK(stain_display_wait(-1));
+    };
+    // Draining a worker notification must leave the next one eligible in
+    // the same tick. Allow a tick boundary while starting the second thread.
+    int bursts = 0;
+    for (int i = 0; i < 4; ++i) {
+        std::thread(post).join();
+        CHECK(!stain_display_wait(-1) && delivered == 2 * i);
+        CHECK(stain_pump() && delivered == 2 * i + 1);
+        std::thread(post).join();
+        if (!stain_display_wait(-1)) ++bursts;
+        else CHECK(!stain_display_wait(-1));
+        CHECK(stain_pump() && delivered == 2 * i + 2);
+        CHECK(stain_display_wait(-1));
+    }
+    CHECK(bursts > 0);
     stain_on_event(nullptr);
 }
 
@@ -531,6 +800,7 @@ static void test_cached_egl_size() {
     stain::EglWindow egl;
     egl.created(&window);
     egl.created(EGL_NO_SURFACE); // Failed creation must not forget the window.
+    CHECK(egl.current(&window) && !egl.current(&other) && !egl.current(EGL_NO_SURFACE));
     EGLint width = 637, height = 496;
     CHECK(!egl.resolve(EGL_FALSE, &window, EGL_WIDTH, &width, target) && width == 637);
     CHECK(egl.resolve(EGL_TRUE, &other, EGL_WIDTH, &width, target) && width == 637);
@@ -540,10 +810,12 @@ static void test_cached_egl_size() {
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_HEIGHT, &height, target));
     CHECK(width == 1100 && height == 716);
     egl.destroyed(&window);
+    CHECK(!egl.current(&window));
     width = 17;
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_WIDTH, &width, target) && width == 17);
     egl.created(&window);
     egl.clear(); // eglTerminate implicitly destroys the window.
+    CHECK(!egl.current(&window));
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_WIDTH, &width, target) && width == 17);
 }
 
@@ -608,10 +880,12 @@ static void test_resize_during_focus() {
 }
 
 int main(int argc, char** argv) {
+    test_profile_dispatch();
     test_idle_viewport();
     test_extents();
     test_present_count();
     test_buffer_meter();
+    test_deferred_acquire();
     // The default test never opens a desktop window. Opt in on a private
     // Xvfb/Wayland display with --egl and/or --vulkan for real driver tests.
     if (argc == 1) {
@@ -628,6 +902,12 @@ int main(int argc, char** argv) {
     auto main_id = SDL_GetWindowID(windows[0]);
     auto mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(windows[0]));
     CHECK(stain_display_refresh_rate() == (mode ? mode->refresh_rate : 0));
+    auto rates = stain_display_refresh_rates();
+    CHECK(std::is_sorted(rates.begin(), rates.end()));
+    CHECK(std::adjacent_find(rates.begin(), rates.end()) == rates.end());
+    for (auto hz : rates) CHECK(hz > 0 && std::isfinite(hz));
+    if (mode && mode->refresh_rate > 0)
+        CHECK(std::binary_search(rates.begin(), rates.end(), mode->refresh_rate));
     SDL_free(windows);
     CHECK(stain_display(nullptr, nullptr) == window);
     auto from = lookup<void* (*)(void*, void*)>("ANativeWindow_fromSurface");
@@ -641,14 +921,17 @@ int main(int argc, char** argv) {
     CHECK(!stain_graphics("ANativeWindow_unknown") && !stain_graphics("unknown"));
     CHECK(!stain_graphics("glob") && !stain_graphics("glUnknown"));
     CHECK(stain_pump());
-    if (argc == 1) test_wait();
+    if (argc == 1) {
+        test_wait();
+        test_drag_batch(main_id);
+    }
     int expected_scale = 0;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--egl")) test_egl(window, SDL_GetWindowFromID(main_id));
         else if (!std::strcmp(argv[i], "--vulkan")) test_vulkan(window);
         else if (!std::strcmp(argv[i], "--expect-scale") && i + 1 < argc) {
             expected_scale = std::atoi(argv[++i]);
-            CHECK(expected_scale >= 50 && expected_scale <= 100);
+            CHECK(expected_scale >= 25 && expected_scale <= 100);
         }
         else return 2;
     }
@@ -747,6 +1030,7 @@ int main(int argc, char** argv) {
     CHECK(SDL_CursorVisible());
     stain_display_close();
     CHECK(stain_display_refresh_rate() == 0);
+    CHECK(stain_display_refresh_rates().empty());
     CHECK(!stain_pump());
     std::puts("display tests passed");
 }

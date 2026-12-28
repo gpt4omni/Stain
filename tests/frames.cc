@@ -249,6 +249,10 @@ int main(int argc, char** argv) {
     assert(mkdtemp(tmp));
     auto frames = fs::path(tmp) / "frames.json";
     auto game = fs::path(tmp) / "game.json";
+    auto trace = fs::path(tmp) / "trace.jsonl";
+    setenv("STAIN_TRACE_FILE", trace.c_str(), 1);
+    unsetenv("STAIN_FPS_TARGET");
+    setenv("STAIN_RENDER_SCALE", "075", 1); // The launcher rejects noncanonical options.
     using Clock = std::chrono::steady_clock;
     using Millis = std::chrono::duration<double, std::milli>;
     if (mode == "meter") setenv("STAIN_VERSION_CODE", "9223372036854775807", 1);
@@ -378,10 +382,13 @@ int main(int argc, char** argv) {
         auto full = check(game, "game", 1698, 1024);
         assert(number(full, "first_present_ms") == first);
         assert(number(full, "budget_us") == 8333);
-        check(frames, "game", 1698, 1024);
+        auto live = check(frames, "game", 1698, 1024);
+        for (auto name : {"fps", "p50_ms", "p99_ms", "max_ms", "elapsed_ms", "low_1pct_fps"})
+            assert(number(full, name) == number(live, name));
         refresh_hz = 60;
         stain_checkpoint(true);
-        check(frames, "game", 1698, 1024, false);
+        auto previous_sample = check(frames, "game", 1698, 1024, false);
+        assert(number(previous_sample, "budget_us") == 8333);
         present();
         stain_checkpoint(true);
         assert(read_report(game) == full);
@@ -450,9 +457,23 @@ int main(int argc, char** argv) {
         assert(number(settled, "refresh_hz") == 144 && number(settled, "output_width") == 1920);
         check_reconnects(frames, game);
         check_buffers(frames);
+        // A row may cover several transitions. Reporting still accounts for
+        // every successful present and mismatched buffer exactly once.
+        std::ifstream stream(trace);
+        std::string line;
+        uint64_t total = 0, mismatches = 0;
+        while (std::getline(stream, line)) {
+            total += number(line, "presents");
+            mismatches += number(line, "buffer_mismatches");
+            assert(number(line, "total_frames") == total);
+            assert(number(line, "fps_target") == 0 && number(line, "requested_scale_pct") == 100);
+            assert(number(line, "first_present_ms") <= number(line, "elapsed_ms"));
+        }
+        assert(total == stain_frames() && mismatches == 1);
+        fs::remove(trace);
         fs::remove(game);
     } else {
-        assert(!fs::exists(game));
+        assert(!fs::exists(game) && !fs::exists(trace));
     }
     assert(number(read_report(frames), "first_present_ms") == first);
     if (mode == "smoke") {

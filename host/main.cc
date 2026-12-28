@@ -1,4 +1,5 @@
 #include "activity.h"
+#include "profile.h"
 #include "assets.h"
 #include "display.h"
 #include "java.h"
@@ -7,6 +8,7 @@
 #include "looper.h"
 #include "platform.h"
 #include "runtime.h"
+#include "session.h"
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -116,6 +118,10 @@ int run(int argc,char** argv){
     std::ifstream metadata(package/"version.txt");
     if(std::string version;std::getline(metadata,version))setenv("STAIN_VERSION_NAME",version.c_str(),1);
     stain_record(getenv("STAIN_METER"), !smoke);
+    if (const char* trace = std::getenv("STAIN_TRACE_FILE"); !smoke && trace && *trace) {
+        if (!stain::profile::enabled()) return 1;
+        dprintf(STDOUT_FILENO, "Recording detailed timings in %s\nRun stain analyze after you finish playing.\n", trace);
+    }
     if(!stain_assets_init(apk.c_str()))return 1;
     int w=1280,h=720;
     auto window=stain_display(&w,&h);
@@ -127,7 +133,10 @@ int run(int argc,char** argv){
     stain_java_config(apk.c_str(),files.c_str(),package.c_str(),w,h);
     stain_exports();
     if(smoke)fprintf(stderr,"stain: window %dx%d, loading client\n",w,h);
-    auto handle=stain_load((package/"libroblox.so").c_str(),stain_resolve);
+    auto handle = [&] {
+        stain::profile::Scope load_time(stain::profile::Stage::Load);
+        return stain_load((package/"libroblox.so").c_str(),stain_resolve);
+    }();
     if(!handle)return 3;
     using Load=jint(*)(JavaVM*,void*);
     auto onload=reinterpret_cast<Load>(stain_symbol(handle,"JNI_OnLoad"));
@@ -135,14 +144,27 @@ int run(int argc,char** argv){
     if(!onload || onload(stain_vm(),nullptr)<JNI_VERSION_1_1){
         fputs("stain: JNI initialization failed\n",stderr);return 4;}
     if(smoke)fputs("stain: JNI initialized\n",stderr);
-    if(stain_activity_start(handle,apk.c_str(),files.c_str(),package.c_str(),w,h,window))return 5;
+    if (!smoke) {
+        stain::profile::Scope session_time(stain::profile::Stage::Session);
+        stain::session::open(profile, handle);
+    }
+    if(stain_activity_start(handle,apk.c_str(),files.c_str(),package.c_str(),w,h,window)){
+        stain::session::close();
+        return 5;
+    }
     if(smoke)fputs("stain: activity started\n",stderr);
+    if (stain::profile::enabled())
+        stain::profile::record(stain::profile::Stage::Startup, stain_loop_now_ns() - launch);
     int status = stain_runtime_run(refresh, smoke, launch);
     if (stain_last_trap_code()) {
         std::fprintf(stderr, "stain: event loop failed: %s\n", stain_last_trap_msg());
         status = 1;
     }
-    stain_activity_stop();
+    {
+        stain::profile::Scope shutdown(stain::profile::Stage::Shutdown);
+        stain_activity_stop();
+        stain::session::close();
+    }
     // The loop flushes before shutdown. Stop/terminate can deliver another
     // outcome even when the client never presents a further frame.
     if (stain::join::enabled) stain_checkpoint(true);

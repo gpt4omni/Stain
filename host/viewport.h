@@ -98,7 +98,7 @@ struct Viewport {
         auto end = value.data() + value.size();
         int requested;
         auto parsed = std::from_chars(value.data(), end, requested);
-        if (parsed.ec != std::errc{} || parsed.ptr != end || requested < 50 || requested >= 100) return;
+        if (parsed.ec != std::errc{} || parsed.ptr != end || requested < 25 || requested >= 100) return;
         if (surface)
             percent = requested;
         else

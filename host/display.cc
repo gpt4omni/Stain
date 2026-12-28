@@ -1,6 +1,10 @@
 #include "display.h"
+#include "assets.h"
 #include "extent.h"
+#include "framerate.h"
+#include "gpu_profile.h"
 #include "platform.h"
+#include "profile.h"
 #include "runtime.h"
 #include "viewport.h"
 
@@ -13,8 +17,10 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -23,6 +29,8 @@
 #include <vector>
 
 namespace {
+namespace profile = stain::profile;
+
 // SDL supplies opaque Vulkan handles even with only the Vulkan loader installed.
 // These are the x86-64 ABI structures needed for the surface translation.
 struct InstanceInfo {
@@ -36,6 +44,13 @@ struct InstanceInfo {
     const char* const* extensions;
 };
 struct Extension { char name[256]; uint32_t version; };
+// VkPhysicalDeviceFeatures consists of 55 VkBool32 values in Vulkan 1.0.
+struct DeviceFeatures {
+    uint32_t before_compression[20];
+    uint32_t etc2, astc, bc;
+    uint32_t remaining[32];
+};
+static_assert(sizeof(DeviceFeatures) == 220);
 struct AndroidSurface {
     uint32_t type;
     const void* next;
@@ -51,6 +66,12 @@ struct SwapchainCreatePrefix {
     stain::Extent image_extent;
 };
 static_assert(offsetof(SwapchainCreatePrefix, image_extent) == 44);
+struct AcquireInfoPrefix {
+    uint32_t type;
+    const void* next;
+    uint64_t swapchain;
+};
+static_assert(offsetof(AcquireInfoPrefix, swapchain) == 16);
 struct PresentInfo {
     uint32_t type;
     const void* next;
@@ -72,8 +93,16 @@ using Proc = void (*)();
 extern "C" {
 int vkEnumerateInstanceExtensionProperties(const char*, uint32_t*, Extension*);
 int vkCreateInstance(const InstanceInfo*, const VkAllocationCallbacks*, VkInstance*);
+void vkGetPhysicalDeviceFeatures(VkPhysicalDevice, DeviceFeatures*);
+int vkCreateDevice(VkPhysicalDevice, const void*, const VkAllocationCallbacks*, void**);
 Proc vkGetInstanceProcAddr(VkInstance, const char*);
 Proc vkGetDeviceProcAddr(void*, const char*);
+int vkAcquireNextImageKHR(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t*);
+int vkAcquireNextImage2KHR(void*, const void*, uint32_t*);
+int vkQueueSubmit(void*, uint32_t, const void*, uint64_t);
+[[gnu::weak]] int vkQueueSubmit2(void*, uint32_t, const void*, uint64_t);
+// VkFence is a 64-bit handle and VkBool32 is a 32-bit unsigned value.
+int vkWaitForFences(void*, uint32_t, const uint64_t*, uint32_t, uint64_t);
 int vkQueuePresentKHR(void*, const void*);
 int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t*);
 int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, stain::SurfaceCapabilities*);
@@ -84,6 +113,7 @@ struct Display {
     SDL_Window* window = nullptr;
     bool ready = false;
     bool focused = false;
+    bool hidden = false;
     bool mouse_inside = false;
     bool cursor_hidden = false;
     stain::Viewport viewport;
@@ -94,6 +124,8 @@ struct Display {
     std::atomic<stain::Extent> pixels{};
     std::atomic<stain::Extent> output{};
     std::atomic<uint64_t> swapchain{};
+    std::atomic<bool> acquire_notified{}, acquire_pending{};
+    std::vector<uint32_t> pending_images;
     std::atomic<stain::Extent> swap_pixels{};
     std::atomic<stain::Extent> notified_pixels{};
     std::atomic<stain::Extent> retry_pixels{};
@@ -108,7 +140,8 @@ struct Display {
     void* connection = nullptr;
     int connection_fd = -1;
     int posted = -1;
-    Uint64 tick_deadline = 0;
+    Uint64 tick_start = 0;
+    bool waiting = false;
     pollfd sources[3]{};
     uintptr_t drawable{};
 } screen;
@@ -146,8 +179,8 @@ bool hyprland_session() {
     return false;
 }
 
-// SDL cursor visibility belongs to this video subsystem. Never capture the
-// mouse, and restore only the cursor that this window hid.
+// The input adapter controls relative mouse capture. Here we only manage
+// cursor visibility, restoring the cursor if this window hid it.
 void update_cursor() {
     // A pointer-only Wayland seat never grants keyboard focus. Require
     // actual pointer focus on our window before hiding its system cursor.
@@ -172,11 +205,13 @@ void cursor_event(Uint32 type) {
             break; // Re-evaluate whether this is a pointer-only seat.
         case SDL_EVENT_WINDOW_HIDDEN:
         case SDL_EVENT_WINDOW_MINIMIZED:
+            screen.hidden = true;
             screen.focused = screen.mouse_inside = false;
             break;
         case SDL_EVENT_WINDOW_SHOWN:
         case SDL_EVENT_WINDOW_MAXIMIZED:
         case SDL_EVENT_WINDOW_RESTORED:
+            screen.hidden = false;
             screen.focused = SDL_GetKeyboardFocus() == screen.window;
             screen.mouse_inside = SDL_GetMouseFocus() == screen.window;
             break;
@@ -198,7 +233,8 @@ void publish_change() {
 void update_refresh_rate() {
     auto display = SDL_GetDisplayForWindow(screen.window);
     auto mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
-    const float hz = mode ? mode->refresh_rate : 0;
+    const float hz = mode && std::isfinite(mode->refresh_rate) && mode->refresh_rate > 0
+                     ? mode->refresh_rate : 0;
     if (hz != screen.refresh_rate.load()) {
         begin_change();
         screen.refresh_rate = hz;
@@ -217,6 +253,7 @@ bool sync_pixels(SDL_WindowID id) {
     stain::Extent logical{uint32_t(x), uint32_t(y)};
     stain::Extent output{uint32_t(w), uint32_t(h)};
     if (logical == screen.logical && output == screen.output.load()) return true;
+    profile::Scope resize(profile::Stage::DisplayResize);
     auto layout = stain_surface_layout(x, y, w, h, screen.viewport.percent);
     if (layout.width <= 0 || layout.height <= 0) return false;
     if (!id && !screen.viewport.create(layout.width, layout.height)) {
@@ -255,6 +292,7 @@ bool sync_pixels(SDL_WindowID id) {
     // A tiled window can return to the same floating size while retaining
     // its original swapchain. Each actual transition needs a fresh hint.
     screen.notified_pixels.store({});
+    screen.acquire_notified = false;
     if (id && on_event) {
         SDL_Event resized{};
         resized.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
@@ -311,6 +349,17 @@ int create_instance(const InstanceInfo* requested, const VkAllocationCallbacks* 
     return vkCreateInstance(&info, alloc, instance);
 }
 
+int create_device(VkPhysicalDevice gpu, const void* info, const VkAllocationCallbacks* alloc, void** device) {
+    int result = vkCreateDevice(gpu, info, alloc, device);
+    if (result == 0) {
+        // Query the adapter the client actually selected on multi-GPU hosts.
+        DeviceFeatures features{};
+        vkGetPhysicalDeviceFeatures(gpu, &features);
+        stain_assets_set_etc1_fallback(!features.etc2 && features.bc);
+    }
+    return result;
+}
+
 int create_surface(VkInstance instance, const AndroidSurface* info,
                    const VkAllocationCallbacks* alloc, VkSurfaceKHR* out) {
     if (!info || info->window != &screen || !screen.window || !screen.wsi)
@@ -334,21 +383,34 @@ int capabilities2(VkPhysicalDevice device, const void* info, Capabilities2* caps
     return result;
 }
 
-// Only the meter needs the handle and image extent as a coherent pair.
+// Keep the active chain, its deferred image notices and the meter in sync.
 // Never hold this lock across a driver call or frame sampling.
 std::mutex measured_chain;
 
+// Time only the host call, including any driver waits. This is wall time on
+// the calling thread, not a GPU timestamp or a measurement of scanout.
+template<profile::Stage stage, class Call, class... Args>
+auto driver_call(Call call, Args... args) {
+    profile::Scope scope(stage);
+    return call(args...);
+}
+
 int create_swapchain(void* device, const void* info, const VkAllocationCallbacks* alloc, uint64_t* out) {
-    int result = vkCreateSwapchainKHR(device, info, alloc, out);
+    int result = driver_call<profile::Stage::SwapchainCreate>(vkCreateSwapchainKHR, device, info, alloc, out);
     if (result == 0) {
+        if (profile::enabled()) profile::gpu_start();
         // The render thread may have built this request before a configure.
         // Only the image extent in the successful request describes its buffers.
         stain::Extent requested;
         auto bytes = static_cast<const std::byte*>(info);
         std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
-        std::unique_lock lock(measured_chain, std::defer_lock);
-        if (stain_meter_present) lock.lock();
+        std::lock_guard lock(measured_chain);
         auto replaced = screen.swap_pixels.exchange(requested);
+        screen.pending_images.clear();
+        screen.acquire_pending = false;
+        // Some drivers report SUBOPTIMAL on every acquire. Rebuilding at
+        // the same extent must not start another recreation loop.
+        if (replaced != requested) screen.acquire_notified = false;
         // A replacement queued before the resize may arrive after its hint.
         // Share one retry between the last target and the original extent.
         // An unrelated replacement also consumes the retry.
@@ -365,6 +427,57 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
 
 constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
 
+// SUBOPTIMAL still hands the caller an image and signals its sync objects.
+// The Android client can abandon that image if asked to rebuild here. Defer
+// the hint until the driver has consumed this exact image and its waits.
+void remember_image(uint64_t chain, uint32_t image, bool degraded) {
+    std::lock_guard lock(measured_chain);
+    if (!chain || chain != screen.swapchain.load() || screen.acquire_notified) return;
+    auto& pending = screen.pending_images;
+    auto it = std::find(pending.begin(), pending.end(), image);
+    if (degraded) {
+        if (it == pending.end()) pending.push_back(image);
+    } else if (it != pending.end()) {
+        // A previously released image can be reacquired without a present.
+        pending.erase(it);
+    }
+    screen.acquire_pending = !pending.empty();
+}
+
+// Claim the notice before entering WSI. A different thread can reacquire the
+// same image while the present is returning. Do not hold a lock in the driver.
+uint32_t take_notice(const PresentInfo* p) {
+    if (!p || !p->swaps || !p->indices) return UINT32_MAX;
+    std::lock_guard lock(measured_chain);
+    auto& pending = screen.pending_images;
+    for (uint32_t i = 0; i < p->count; ++i) {
+        if (p->swaps[i] != screen.swapchain.load()) continue;
+        auto it = std::find(pending.begin(), pending.end(), p->indices[i]);
+        if (it == pending.end()) continue;
+        pending.erase(it);
+        screen.acquire_pending = !pending.empty();
+        return i;
+    }
+    return UINT32_MAX;
+}
+
+int finish_notice(const PresentInfo& p, uint32_t i, int result) {
+    if (result == -1 || result == -2) {
+        // Out-of-memory leaves the image and synchronization untouched.
+        remember_image(p.swaps[i], p.indices[i], true);
+        return result;
+    }
+    if ((result && result != suboptimal) ||
+        (p.results && p.results[i] && p.results[i] != suboptimal)) return result;
+    std::lock_guard lock(measured_chain);
+    if (p.swaps[i] != screen.swapchain.load() || screen.acquire_notified) return result;
+    screen.acquire_notified = true;
+    screen.pending_images.clear();
+    screen.acquire_pending = false;
+    if (p.results) p.results[i] = suboptimal;
+    return suboptimal;
+}
+
 [[gnu::noinline]] void measure_present(const PresentInfo* p) {
     auto version = revision.load();
     stain::Extent size{};
@@ -378,41 +491,96 @@ constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
 }
 
 int present(void* queue, const void* info) {
-    int result = screen.viewport.pending.present([&] { return vkQueuePresentKHR(queue, info); });
+    auto p = static_cast<const PresentInfo*>(info);
+    auto notice = screen.acquire_pending ? take_notice(p) : UINT32_MAX;
+    int result = screen.viewport.pending.present([&] {
+        return driver_call<profile::Stage::Present>(vkQueuePresentKHR, queue, info);
+    });
+    if (notice != UINT32_MAX) result = finish_notice(*p, notice, result);
     if (result != 0 && result != suboptimal) return result;
-    if (stain_meter_present) measure_present(static_cast<const PresentInfo*>(info));
+    if (stain_meter_present) measure_present(p);
     else stain_present();
     // Wayland permits a successful present of the previous-size buffer.
     // Notify the client once, after the driver consumed the image and waits.
     auto pixels = screen.pixels.load();
-    if (pixels != screen.swap_pixels.load() && pixels != screen.notified_pixels.load() && info) {
+    if (pixels != screen.swap_pixels.load() && pixels != screen.notified_pixels.load() && p && p->swaps) {
         auto active = screen.swapchain.load();
-        auto& p = *static_cast<const PresentInfo*>(info);
-        for (uint32_t i = 0; i < p.count; ++i) {
-            if (!active || active != p.swaps[i]) continue;
+        for (uint32_t i = 0; i < p->count; ++i) {
+            if (!active || active != p->swaps[i]) continue;
             screen.notified_pixels = pixels;
-            if (p.results && !p.results[i]) p.results[i] = suboptimal;
+            if (p->results && !p->results[i]) p->results[i] = suboptimal;
             return suboptimal;
         }
     }
     return result;
 }
 
+int acquired(int result, uint64_t chain, const uint32_t* index) {
+    if (!index || !chain) return result;
+    if (result == suboptimal) {
+        if (!screen.acquire_notified) remember_image(chain, *index, true);
+        return 0;
+    }
+    if (!result && screen.acquire_pending) remember_image(chain, *index, false);
+    return result;
+}
+
+int acquire_image(void* device, uint64_t chain, uint64_t timeout, uint64_t semaphore,
+                  uint64_t fence, uint32_t* index) {
+    int result = driver_call<profile::Stage::AcquireImage>(vkAcquireNextImageKHR, device, chain,
+                                                          timeout, semaphore, fence, index);
+    return acquired(result, chain, index);
+}
+
+int acquire_image2(void* device, const void* info, uint32_t* index) {
+    int result = driver_call<profile::Stage::AcquireImage>(vkAcquireNextImage2KHR, device, info, index);
+    if (!info || (result != 0 && result != suboptimal)) return result;
+    uint64_t chain;
+    auto bytes = static_cast<const std::byte*>(info);
+    std::memcpy(&chain, bytes + offsetof(AcquireInfoPrefix, swapchain), sizeof chain);
+    return acquired(result, chain, index);
+}
+
+template<auto submit>
+int queue_submit(void* queue, uint32_t count, const void* info, uint64_t fence) {
+    profile::Scope scope(profile::Stage::Submit);
+    return submit(queue, count, info, fence);
+}
+
+int wait_for_fences(void* device, uint32_t count, const uint64_t* fences, uint32_t all, uint64_t timeout) {
+    // A zero timeout only polls. Keep those calls out of the wait totals.
+    if (!timeout) return vkWaitForFences(device, count, fences, all, timeout);
+    return driver_call<profile::Stage::FenceWait>(vkWaitForFences, device, count, fences, all, timeout);
+}
+
 Proc instance_proc(VkInstance, const char*);
 Proc device_proc(void*, const char*);
 
 #define SYMBOL(api, fn) if (name == #api) return reinterpret_cast<Proc>(&fn)
+Proc device_bridge(std::string_view name) {
+    SYMBOL(vkCreateSwapchainKHR, create_swapchain);
+    SYMBOL(vkQueuePresentKHR, present);
+    SYMBOL(vkAcquireNextImageKHR, acquire_image);
+    SYMBOL(vkAcquireNextImage2KHR, acquire_image2);
+    // Resolve submissions and waits to the driver's own functions on ordinary launches.
+    if (profile::enabled()) {
+        SYMBOL(vkWaitForFences, wait_for_fences);
+        SYMBOL(vkQueueSubmit, queue_submit<vkQueueSubmit>);
+        if (vkQueueSubmit2) SYMBOL(vkQueueSubmit2, queue_submit<vkQueueSubmit2>);
+    }
+    return nullptr;
+}
+
 Proc vulkan(std::string_view name) {
     SYMBOL(vkEnumerateInstanceExtensionProperties, extensions);
     SYMBOL(vkCreateInstance, create_instance);
+    SYMBOL(vkCreateDevice, create_device);
     SYMBOL(vkCreateAndroidSurfaceKHR, create_surface);
     SYMBOL(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, capabilities);
     SYMBOL(vkGetPhysicalDeviceSurfaceCapabilities2KHR, capabilities2);
-    SYMBOL(vkCreateSwapchainKHR, create_swapchain);
     SYMBOL(vkGetInstanceProcAddr, instance_proc);
     SYMBOL(vkGetDeviceProcAddr, device_proc);
-    SYMBOL(vkQueuePresentKHR, present);
-    return nullptr;
+    return device_bridge(name);
 }
 
 Proc instance_proc(VkInstance instance, const char* symbol) {
@@ -430,10 +598,9 @@ Proc instance_proc(VkInstance instance, const char* symbol) {
 
 Proc device_proc(void* device, const char* symbol) {
     auto native = vkGetDeviceProcAddr(device, symbol);
-    if (native && !std::strcmp(symbol, "vkCreateSwapchainKHR"))
-        return reinterpret_cast<Proc>(&create_swapchain);
-    if (native && !std::strcmp(symbol, "vkQueuePresentKHR"))
-        return reinterpret_cast<Proc>(&present);
+    if (native) {
+        if (auto bridge = device_bridge(symbol)) return bridge;
+    }
     return native;
 }
 
@@ -448,7 +615,11 @@ EGLDisplay get_platform(EGLenum platform, void*, const Attr*) {
 }
 
 EGLSurface track_window_surface(EGLSurface surface) {
-    if (screen.platform == EGL_PLATFORM_WAYLAND_KHR) screen.egl_window.created(surface);
+    if (surface) {
+        screen.egl_window.created(surface);
+        stain_assets_set_etc1_fallback(false);
+        if (profile::enabled()) profile::gpu_start();
+    }
     return surface;
 }
 
@@ -483,26 +654,29 @@ EGLBoolean terminate_display(EGLDisplay d) {
 
 EGLBoolean query_surface(EGLDisplay d, EGLSurface surface, EGLint attribute, EGLint* value) {
     auto success = eglQuerySurface(d, surface, attribute, value);
+    if (screen.platform != EGL_PLATFORM_WAYLAND_KHR) return success;
     return screen.egl_window.resolve(success, surface, attribute, value, screen.pixels.load());
 }
 
-[[gnu::noinline]] void measure_swap(EGLSurface surface) {
+[[gnu::noinline]] void measure_swap() {
     auto version = revision.load();
     int w = 0, h = 0;
-    // Only Wayland window surfaces are tracked. The guest's eglQuerySurface
-    // may already return the requested size before this buffer catches up.
-    if (screen.drawable && screen.egl_window.current(surface))
+    // The guest's eglQuerySurface may already return the requested size
+    // before this buffer catches up. An X11 drawable is a numeric XID.
+    if (screen.platform == EGL_PLATFORM_WAYLAND_KHR && screen.drawable)
         wl_egl_window_get_attached_size(reinterpret_cast<wl_egl_window*>(screen.drawable), &w, &h);
     stain_meter_present(version, w > 0 ? w : 0, h > 0 ? h : 0);
 }
 
 void swapped(EGLSurface surface) {
-    if (stain_meter_present) measure_swap(surface);
+    // An offscreen pbuffer can swap successfully without presenting a frame.
+    if (!screen.egl_window.current(surface)) return;
+    if (stain_meter_present) measure_swap();
     else stain_present();
 }
 
 EGLBoolean swap(EGLDisplay d, EGLSurface surface) {
-    auto success = eglSwapBuffers(d, surface);
+    auto success = driver_call<profile::Stage::Present>(eglSwapBuffers, d, surface);
     if (success) swapped(surface);
     return success;
 }
@@ -511,7 +685,8 @@ template<bool khr>
 EGLBoolean swap_damage(EGLDisplay d, EGLSurface s, const EGLint* rects, EGLint n) {
     static auto native = reinterpret_cast<PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC>(
         eglGetProcAddress(khr ? "eglSwapBuffersWithDamageKHR" : "eglSwapBuffersWithDamageEXT"));
-    auto success = native ? native(d, s, rects, n) : eglSwapBuffers(d, s);
+    if (!native) return swap(d, s);
+    auto success = driver_call<profile::Stage::Present>(native, d, s, rects, n);
     if (success) swapped(s);
     return success;
 }
@@ -662,6 +837,26 @@ bool stain_display_focused() {
 }
 
 float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
+std::vector<float> stain_display_refresh_rates() {
+    if (!screen.window) return {};
+    auto display = SDL_GetDisplayForWindow(screen.window);
+    if (!display) return {};
+    std::vector<float> rates;
+    // A compositor may expose only the desktop mode. Keep the active rate
+    // even if SDL omitted it from the fullscreen list.
+    if (auto hz = stain_display_refresh_rate(); hz > 0) rates.push_back(hz);
+    if (auto modes = SDL_GetFullscreenDisplayModes(display, nullptr)) {
+        for (auto m = modes; *m; ++m) {
+            auto hz = (*m)->refresh_rate;
+            if (hz > 0 && std::isfinite(hz)) rates.push_back(hz);
+        }
+        SDL_free(modes);
+    }
+    std::sort(rates.begin(), rates.end());
+    rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
+    return rates;
+}
+
 unsigned stain_display_revision() { return revision.load(); }
 
 void stain_display_client_ready(bool ready) {
@@ -673,12 +868,17 @@ void stain_display_client_ready(bool ready) {
 void stain_on_event(void (*handler)(const SDL_Event&)) { on_event = handler; }
 
 bool stain_pump() {
+    profile::Scope pump(profile::Stage::Pump);
     if (!screen.window) return false;
+    // Include activity work in the tick budget. Early wakes share that budget.
+    if (screen.ready && !screen.waiting) screen.tick_start = SDL_GetTicksNS();
     const auto main_id = SDL_GetWindowID(screen.window);
     bool checked_size = false;
     bool checked_pointer = false;
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) {
+    auto dispatch = [&](const SDL_Event& event) {
+        profile::add(profile::Stage::Pump);
+        // SDL made progress. Keep its socket eligible for the next input burst.
+        screen.sources[0].revents &= ~POLLIN;
         // Popups have their own size, focus and lifetime.
         bool window = event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST;
         bool mouse = event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_WHEEL;
@@ -686,7 +886,7 @@ bool stain_pump() {
         if (window || mouse || touch) {
             // Mouse events share windowID's offset, finger events do not.
             auto id = touch ? event.tfinger.windowID : event.window.windowID;
-            if (id && id != main_id) continue;
+            if (id && id != main_id) return true;
             // A focus callback can dispatch a newer configure while SDL is
             // draining the batch. Recheck before the first pointer and on
             // each size notification, including when the first event was stale.
@@ -705,12 +905,27 @@ bool stain_pump() {
             screen.viewport.pending.hidden();
         cursor_event(event.type);
         if (event.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            event.type == SDL_EVENT_DISPLAY_ADDED || event.type == SDL_EVENT_DISPLAY_REMOVED ||
             event.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
             event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
             update_refresh_rate();
         }
-        if (event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) continue;
-        if (on_event) on_event(event);
+        if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && on_event) on_event(event);
+        return true;
+    };
+    SDL_Event event;
+    while (SDL_PollEvent(&event)) {
+        // Switching relative mode flushes SDL's queued motion. Preserve the
+        // rest of this poll batch in order before dispatching a drag boundary.
+        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+            event.button.button == SDL_BUTTON_RIGHT && SDL_HasEvent(SDL_EVENT_MOUSE_MOTION)) {
+            std::vector<SDL_Event> batch;
+            do { batch.push_back(event); } while (SDL_PollEvent(&event));
+            for (const auto& queued : batch)
+                if (!dispatch(queued)) return false;
+            break;
+        }
+        if (!dispatch(event)) return false;
     }
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
@@ -724,39 +939,60 @@ bool stain_pump() {
 }
 
 bool stain_display_wait(int looper_fd, int frame_fd) {
+    profile::Scope wait(profile::Stage::Wait);
     const auto now = SDL_GetTicksNS();
     auto& fds = screen.sources;
-    if (!screen.tick_deadline) {
-        screen.tick_deadline = now + SDL_NS_PER_MS;
+    if (!screen.waiting) {
+        if (!screen.tick_start) screen.tick_start = now;
+        screen.waiting = true;
         fds[0] = {screen.connection_fd, POLLIN, 0};
         fds[1] = {screen.posted, POLLIN, 0};
         fds[2] = {looper_fd, POLLIN, 0};
     }
-    if (now < screen.tick_deadline) {
-        timespec left{0, static_cast<long>(screen.tick_deadline - now)};
+    // Re-evaluate on early focus changes. Pointer-only seats can be active
+    // without keyboard focus. A captured pointer cannot unminimize a window.
+    const bool idle = screen.hidden || (!screen.focused && !screen.mouse_inside);
+    const auto budget = stain::framerate::tick_ns(stain::framerate::target(), screen.ready, idle);
+    const auto deadline = screen.tick_start + budget;
+    if (now < deadline) {
+        // Only suppress sources that stayed ready through the last pump.
+        // A guest can leave an fd readable indefinitely. Keep its separate
+        // frame timer eligible even when that happens.
+        auto busy = [](pollfd& source) { return source.revents && poll(&source, 1, 0) != 0; };
+        if (busy(fds[0])) fds[0].fd = -1;
+        if (busy(fds[2]))
+            fds[2].fd = fds[2].fd == looper_fd && frame_fd != looper_fd ? frame_fd : -1;
+        timespec left{0, static_cast<long>(deadline - now)};
         if (ppoll(fds, 3, &left, nullptr) > 0) {
-            if (fds[1].revents & POLLIN) {
+            // One early wake may have multiple sources.
+            profile::add(profile::Stage::Wait);
+            if (fds[0].revents) profile::add(profile::Stage::DisplayWake);
+            if (fds[1].revents) profile::add(profile::Stage::PostedWake);
+            if (fds[2].revents) profile::add(profile::Stage::LooperWake);
+            // Draining the eventfd allows another worker notification in
+            // this tick without spinning on an unchanged counter.
+            if (fds[1].revents) {
                 eventfd_t count;
-                eventfd_read(screen.posted, &count);
+                if (!(fds[1].revents & POLLIN) || eventfd_read(screen.posted, &count) < 0)
+                    fds[1].fd = -1;
             }
-            // After a looper wake, watch only its frame timer for the rest
-            // of this tick. Bound each source to one wake even if a guest
-            // leaves an fd readable. The looper owns both descriptors.
-            bool watch_frame = (fds[2].revents & POLLIN) && fds[2].fd == looper_fd &&
-                               frame_fd != looper_fd;
-            for (auto& fd : fds) if (fd.revents) fd.fd = -1;
-            if (watch_frame) fds[2].fd = frame_fd;
             return false;
         }
+    } else {
+        // The host had already used the full tick budget before waiting.
+        profile::record(profile::Stage::WaitOverrun, now - deadline);
     }
-    screen.tick_deadline = 0;
+    screen.tick_start = 0;
+    screen.waiting = false;
     return true;
 }
 
 void stain_display_close() {
     if (!screen.window) return;
+    stain_assets_set_etc1_fallback(false);
     screen.connection_fd = -1;
-    screen.tick_deadline = 0;
+    screen.tick_start = 0;
+    screen.waiting = false;
     if (screen.posted >= 0) {
         SDL_RemoveEventWatch(posted_event, nullptr);
         close(screen.posted);
@@ -769,6 +1005,8 @@ void stain_display_close() {
     screen.cursor_hidden = false;
     screen.window = nullptr;
     screen.swapchain = 0;
+    screen.pending_images.clear();
+    screen.acquire_pending = screen.acquire_notified = false;
     screen.swap_pixels.store({});
     screen.notified_pixels.store({});
     screen.retry_pixels.store({});

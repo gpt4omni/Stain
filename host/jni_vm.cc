@@ -55,7 +55,7 @@ struct Registry {
     std::mutex lock;
     std::unordered_map<jobject, std::shared_ptr<Object>> objects;
     std::unordered_map<jobject, TemporaryBytes> temporary_bytes;
-    struct Refs { size_t locals = 1, globals = 0; };
+    struct Refs { size_t locals = 1, globals = 0, borrows = 0; };
     std::unordered_map<jobject, Refs> snapshots;
     std::unordered_map<std::string_view, jclass> classes;
     std::map<Member, _jmethodID, Member::Less> methods;
@@ -112,7 +112,7 @@ std::shared_ptr<Object> lookup(jobject obj) {
     return it == r.objects.end() ? nullptr : it->second;
 }
 
-template<class Handle>
+template<class Handle, bool local = false>
 Handle make(const std::string& name, std::shared_ptr<void> payload = {}, jsize length = -1) {
     auto& r = registry();
     std::lock_guard guard(r.lock);
@@ -120,6 +120,11 @@ Handle make(const std::string& name, std::shared_ptr<void> payload = {}, jsize l
     auto& o = *r.objects.at(h);
     o.payload = std::move(payload);
     o.length = length;
+    if constexpr (local) {
+        r.snapshots.try_emplace(h);
+        has_snapshots.store(true, std::memory_order_relaxed);
+        ++thread_refs.frames.back()[h];
+    }
     return h;
 }
 
@@ -353,15 +358,16 @@ std::shared_ptr<Text> text(jstring str, size_t Text::*borrow = nullptr) {
 
 enum class Drop { Host, Global, Wide, Utf, Local, Bytes };
 
-// Only primitive-field snapshots opt into local frame management. Retire
-// their fields too, before a later allocation can reuse the address.
+// Only host snapshots opt into local frame management. Retire their
+// fields too, before a later allocation can reuse the address.
 void drop_snapshot_locked(Registry& r, jobject obj, Drop kind, size_t count = 1) {
     auto it = r.snapshots.find(obj);
     if (it == r.snapshots.end()) return;
     auto& refs = it->second;
     if (kind == Drop::Local) refs.locals -= count;
     if (kind == Drop::Global && refs.globals) --refs.globals;
-    if (refs.locals || refs.globals) return;
+    if (kind == Drop::Bytes && refs.borrows) --refs.borrows;
+    if (refs.locals || refs.globals || refs.borrows) return;
     auto field = r.values.lower_bound({obj, nullptr});
     while (field != r.values.end() && field->first.first == obj) field = r.values.erase(field);
     r.snapshots.erase(it);
@@ -494,7 +500,7 @@ bool in_bounds(jsize size, jsize offset, jsize count, const char* error) {
     return false;
 }
 
-template<class T, class Array>
+template<class T, class Array, bool local = false>
 Array new_array(jsize n, const std::string& name, T initial = {}) {
     if (n < 0) {
         raise("java/lang/NegativeArraySizeException");
@@ -502,7 +508,7 @@ Array new_array(jsize n, const std::string& name, T initial = {}) {
     }
     std::shared_ptr<T[]> data(new T[n]);
     std::fill_n(data.get(), n, initial);
-    return make<Array>(name, data, n);
+    return make<Array, local>(name, data, n);
 }
 
 void* primitive_elements(jarray array, jboolean* copy, const char* expected = nullptr) {
@@ -514,6 +520,7 @@ void* primitive_elements(jarray array, jboolean* copy, const char* expected = nu
     auto& o = *it->second;
     if (o.name.size() != 2 || o.name[0] != '[' || (expected && o.name != expected)) return nullptr;
     if (auto b = r.temporary_bytes.find(array); b != r.temporary_bytes.end()) ++b->second.borrows;
+    if (auto s = r.snapshots.find(array); s != r.snapshots.end()) ++s->second.borrows;
     return o.payload.get();
 }
 
@@ -521,6 +528,8 @@ void release_elements(jarray array, void* data) {
     auto& r = registry();
     std::lock_guard guard(r.lock);
     drop_bytes_locked(r, array, Drop::Bytes, data);
+    if (r.snapshots.contains(array) && r.objects.at(array)->payload.get() == data)
+        drop_snapshot_locked(r, array, Drop::Bytes);
 }
 
 template<class T>
@@ -721,7 +730,7 @@ JNINativeInterface_ build_table() {
         return static_cast<T*>(primitive_elements(a, copy, code)); \
     }; \
     t.Release##Name##ArrayElements = [](JNIEnv*, T##Array a, T* p, jint) { \
-        if constexpr (std::is_same_v<T, jbyte>) release_elements(a, p); \
+        if constexpr (std::is_same_v<T, jbyte> || std::is_same_v<T, jfloat>) release_elements(a, p); \
     }; \
     t.Get##Name##ArrayRegion = [](JNIEnv*, T##Array a, jsize i, jsize n, T* buf) { \
         if (auto p = region<T>(a, i, n, code)) std::copy_n(p.get(), n, buf); \
@@ -884,14 +893,11 @@ jobject stain_object(const char* name) {
 }
 
 jobject stain_local_object(const char* name) {
-    if (!name || !*name) return nullptr;
-    auto& r = registry();
-    std::lock_guard guard(r.lock);
-    auto obj = r.create<jobject>(name);
-    r.snapshots.try_emplace(obj);
-    has_snapshots.store(true, std::memory_order_relaxed);
-    ++thread_refs.frames.back()[obj];
-    return obj;
+    return name && *name ? make<jobject, true>(name) : nullptr;
+}
+
+jfloatArray stain_local_float_array(jsize n) {
+    return new_array<jfloat, jfloatArray, true>(n, "[F");
 }
 
 const char* stain_class(jobject obj) {

@@ -24,7 +24,7 @@ test "invalid or minimized windows have no usable target" {
 }
 
 test "unsupported percentages fall back to native size" {
-    assert compute(640, 480, 1280, 960, 49).width == 1280
+    assert compute(640, 480, 1280, 960, 24).width == 1280
     assert compute(640, 480, 1280, 960, 101).height == 960
     assert compute(640, 480, 1280, 960, std.i32.MIN).scale_x == 2.0
     let native = metrics(1280, 960, 101)
@@ -64,7 +64,7 @@ priv fn check_range(percent: i32) {
 }
 
 test "all supported scales preserve at least one pixel without overflow or allocation" {
-    for i in 50..=100 {
+    for i in 25..=100 {
         check_range(i.to_i32())
     }
     assert compute(1, 1, 1, std.i32.MAX, 50).height == 1073741824

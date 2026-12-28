@@ -6,21 +6,24 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.2 · Roblox for Linux x86-64
-  stain                         Start Roblox
-  stain play [--scale N]        Open Roblox
-  stain meter [--scale N]       Start Roblox and record frame statistics
+Stain 0.3.0 · Roblox for Linux x86-64
+  stain                         Show Open and Settings
+  stain play [options]          Open Roblox directly
+  stain meter [options]         Start Roblox and record frame statistics
+  stain profile [options]       Record frame and host timing intervals to a new local file
+  stain analyze [FILE [FILE]]   Summarize the latest profile or compare two runs
   stain report                  Print the latest meter sample as JSON
   stain report game             Print the latest loaded game's frame sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
   stain sync                    Check APKPure for a signed x86-64 update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
-  stain smoke [--scale N]       Run a separate 15-second startup test
+  stain smoke [options]         Run a separate 15-second startup test
 
   Meter reports persist after exit. Ordinary play leaves them unchanged.
 
-  --scale N   Wayland render scale for one launch, 50 to 100% (default 100%).
+  --fps N     Request 30 to 2000 FPS for this launch (default in-game setting).
+  --scale N   Wayland render scale for one launch, 25 to 100% (default 100%).
               Lower values render fewer pixels and may soften the image.
 """
 }
@@ -92,17 +95,25 @@ priv fn number(value: str) -> bool {
     (std.num.parse_u64(value) ?? 0) <= 9223372036854775807
 }
 
-priv fn valid_scale(value: str) -> bool {
-    let percent = std.num.parse_u64(value) ?? return false
-    percent >= 50 && percent <= 100 && value == "$percent"
+priv fn valid_option(flag: str, value: str) -> bool {
+    let n = std.num.parse_u64(value) ?? return false
+    if value != "$n" { return false }
+    match flag {
+        "--scale" => n >= 25 && n <= 100,
+        "--fps" => n >= 30 && n <= 2000,
+        _ => false,
+    }
 }
 
 priv fn valid(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
     let n = args.len()
     match args[0] {
-        "play" | "meter" | "smoke" => n == 1 || (n == 3 && args[1] == "--scale" && valid_scale(args[2])),
-        "sync" | "doctor" | "help" | "--help" => n == 1,
+        "play" | "meter" | "profile" | "smoke" => n == 1 ||
+            ((n == 3 || n == 5) && valid_option(args[1], args[2]) &&
+                (n == 3 || (args[1] != args[3] && valid_option(args[3], args[4])))),
+        "launcher" | "sync" | "doctor" | "help" | "--help" => n == 1,
+        "analyze" => n <= 3,
         "report" => n == 1 || (n == 2 && args[1] == "game"),
         "import" => n == 2 || n == 3,
         "assets" => n == 1 || (n == 2 && args[1] == "zip"),
@@ -187,7 +198,7 @@ priv fn execute(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.Stdio
 }
 
 priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys } fails { std.Malformed, std.sys.IoError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.ProcSys, std.sys.Clock } fails { std.Malformed, std.sys.IoError } {
     let binary = "$dir/stain-runtime"
     if !std.sys.Fs.exists(binary)? {
         std.sys.Stdio.eprintln("Stain runtime is missing. Run bin/install again.")
@@ -207,8 +218,13 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     env = env.set("XDG_CACHE_HOME", "$xdg/cache")?
     env = env.set("XDG_CONFIG_HOME", "$xdg/config")?
     env = env.set("XDG_STATE_HOME", "$xdg/state")?
-    if args.len() == 3 && args[1] == "--scale" && args[2] != "100" {
-        env = env.set("STAIN_RENDER_SCALE", args[2])?
+    for i in 1..args.len() {
+        if args[i] == "--scale" && args[i + 1] != "100" {
+            env = env.set("STAIN_RENDER_SCALE", args[i + 1])?
+        }
+        if args[i] == "--fps" {
+            env = env.set("STAIN_FPS_TARGET", args[i + 1])?
+        }
     }
     let argv = runtime_args(binary, build, profile, args)
     if command == "assets" { return execute(argv, env) }
@@ -240,7 +256,12 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
             return 1
         }
     }
-    if command == "meter" || command == "smoke" {
+    if command == "profile" {
+        std.sys.Fs.make_dir_all("$root/profiles")?
+        let time = std.sys.Clock.wall().ns
+        env = env.set("STAIN_TRACE_FILE", "$root/profiles/$time.jsonl")?
+    }
+    if command == "meter" || command == "profile" || smoke {
         let frames = if command == "smoke" { "$profile/frames.json" } else { "$root/frames.json" }
         if std.sys.Fs.exists(frames)? { std.sys.Fs.remove(frames)? }
         env = env.set("STAIN_METER", frames)?
@@ -257,9 +278,9 @@ priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
-        if args.contains("--scale") {
-            std.sys.Stdio.eprintln("Use --scale once after play, meter or smoke with a whole number from 50 to 100.")
-            std.sys.Stdio.eprintln("Try stain play --scale 75.")
+        if args.contains("--scale") || args.contains("--fps") {
+            std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 2000.")
+            std.sys.Stdio.eprintln("Try stain play --scale 75 --fps 240.")
         } else {
             std.sys.Stdio.eprintln(help())
         }
@@ -272,10 +293,18 @@ priv fn run(args: Vec<str>) -> u8
         return 0
     }
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    if command == "launcher" {
+        return execute(["/usr/bin/python3", "-I", "$dir/launcher.py", "$dir/stain"], std.sys.Env.snapshot())
+    }
     let home = std.sys.Env.var("HOME") ?? ""
     let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
     if !data.starts_with("/") || home.is_empty() { return 1 }
     let root = "$data/stain"
+    if command == "analyze" {
+        let argv: Vec<str> = ["/usr/bin/python3", "-I", "$dir/analyze.py", "$root/profiles"]
+        for i in 1..args.len() { argv.push(args[i].clone()) }
+        return execute(argv, std.sys.Env.snapshot())
+    }
     let packages = "$root/packages"
     let helper = "$dir/packages.py"
     if command == "report" {
@@ -335,7 +364,7 @@ priv fn run(args: Vec<str>) -> u8
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     provide { Linux } { let _ = Linux.mask(63) }
     let args = std.os.args()
-    if args.is_empty() { args.push("play") }
+    if args.is_empty() { args.push("launcher") }
     try { provide { std.sys.ProcSys } { run(args)? } } catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("Stain could not access a required file or process ($kind).")

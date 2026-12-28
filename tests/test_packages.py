@@ -52,6 +52,28 @@ class Packages(unittest.TestCase):
             self.install()
             fetch.assert_called_once()
 
+    def test_asset_layout_shared_parents_and_archive_order(self):
+        with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+            archive.writestr("assets/z/fonts/a", b"first", zipfile.ZIP_DEFLATED)
+            archive.writestr("assets/!intro/game.txt", b"stored")
+            archive.writestr("assets/z/fonts/b", b"stored")
+            archive.writestr("assets/z/icons/small/c", b"stored")
+            archive.writestr("assets/root", b"second", zipfile.ZIP_DEFLATED)
+            archive.writestr("assets/z/fonts/d", b"third", zipfile.ZIP_DEFLATED)
+            folders, compressed = pkg.asset_layout(archive)
+            self.assertEqual(folders, [Path(p) for p in (
+                ".", "!intro", "ExtraContent", "android", "content", "z", "z/fonts", "z/icons", "z/icons/small")])
+            self.assertEqual([entry.filename for entry in compressed],
+                             ["assets/z/fonts/a", "assets/root", "assets/z/fonts/d"])
+
+    def test_asset_layout_validates_every_path_in_known_folders(self):
+        for suffix in ("..", ".", "/bad", "../bad"):
+            with self.subTest(suffix=suffix), zipfile.ZipFile(io.BytesIO(), "w") as archive:
+                archive.writestr("assets/content/ui/good", b"example")
+                archive.writestr("assets/content/ui/" + suffix, b"invalid")
+                with self.assertRaisesRegex(pkg.Error, "Invalid asset path"):
+                    pkg.asset_layout(archive)
+
     def test_listing_and_redirects(self):
         self.assertEqual(pkg.latest(listing() + listing(11))[:2], (42, "2.3.4"))
         for bad in (b"<html>challenge</html>", listing().replace(b"/APK/", b"/XAPK/")):

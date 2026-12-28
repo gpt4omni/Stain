@@ -14,8 +14,9 @@ window has a complete interval or when no presentation has arrived for a
 second. Desktop launches and redirected commands use the file reports.
 
 The [display adapter](../host/display.cc) records a timestamp after each
-successful Vulkan present or EGL buffer swap, including suboptimal Vulkan
-presents. The [host](../host/frames.cc) starts a new timing window when
+successful Vulkan present or EGL window swap, including suboptimal Vulkan
+presents. Offscreen EGL swaps do not count as frames.
+The [host](../host/frames.cc) starts a new timing window when
 the client changes phase or starts another join attempt. A change in the
 reported refresh rate, render size or output size also starts a new window.
 The first presentation starts the clock. The [Blood summary function](lib.blood)
@@ -100,7 +101,7 @@ update are excluded.
 
 For Wayland EGL the meter reads the attached size after a successful swap
 on the tracked window. For Vulkan it checks that the presentation used the
-active swapchain and reports its image extent. Other EGL surfaces and
+active swapchain and reports its image extent. X11 EGL window swaps and
 ambiguous swapchain submissions count as unknown. A few mismatches during
 resize can be temporary. A rising mismatch count with the old buffer size
 suggests the renderer kept using it. Matching sizes alone cannot show

@@ -13,7 +13,9 @@ from contextlib import ExitStack
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PROGRAMS = ("stain", "stain-runtime", "packages.py")
+EXECUTABLES = ("stain", "stain-runtime")
+LEGACY = (*EXECUTABLES, "packages.py")
+PROGRAMS = (*LEGACY, "launcher.py", "launcher.svg", "analyze.py")
 RECEIPT = ".stain-install.json"
 
 
@@ -58,7 +60,7 @@ def install():
     if app.is_symlink() or app.exists():
         receipt = app / RECEIPT
         if (app.is_symlink() or not app.is_dir() or receipt.is_symlink()
-                or {p.name for p in app.iterdir()} != {*PROGRAMS, RECEIPT}):
+                or {p.name for p in app.iterdir()} not in ({*LEGACY, RECEIPT}, {*PROGRAMS, RECEIPT})):
             parser.error(f"Unrecognized installation at {app}")
         previous = json.loads(receipt.read_text())
         if not isinstance(previous, dict):
@@ -80,7 +82,7 @@ def install():
         bundle.mkdir()
         for name in PROGRAMS:
             shutil.copyfile(ROOT / "build" / name, bundle / name)
-            (bundle / name).chmod(0o644 if name == "packages.py" else 0o755)
+            (bundle / name).chmod(0o755 if name in EXECUTABLES else 0o644)
 
         svg = stage(icon)
         shutil.copyfile(ROOT / "packaging/stain.svg", svg)

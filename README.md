@@ -1,4 +1,4 @@
-# Stain 0.2.0
+# Stain 0.3.0
 
 Stain runs the unmodified Android x86-64 build of Roblox on Linux x86-64.
 The [Blood launcher](src/main.blood) starts an experimental compatibility
@@ -6,23 +6,20 @@ host with a [Blood event loop](runtime/lib.blood) and [C/C++ adapters](host/).
 The client supplies the game engine. This repository contains no Roblox
 APK or game assets.
 
-The current goal is steadier frame times on high-refresh displays. With a
-client installed, run [`stain meter --scale 75`](#try-a-lower-render-resolution)
-on Wayland to test a smaller render target. Ordinary launches use 100%.
+Run `stain` for the launch screen. **Open** starts the player. **Settings**
+lets you save an FPS target, render scale and recording mode. Ordinary
+launches use the game's frame limit, 100% resolution and no recording.
+For a direct launch, use `stain play`. For a [performance breakdown](#profile-a-game),
+use `stain profile` and then `stain analyze`.
 
-**Gameplay FPS is unverified.** Roblox for Android 2.749.1427 (24086)
-reached the menus. Earlier attempts to join public experiences returned
-error 524 before the client confirmed a game load.
-
-Those attempts predate a change to [Stain's startup sequence](host/activity.cc).
-Following [Cordial's published example](https://github.com/luohoa97/cordial/commit/8311c22fae512fbcae9c8be567898d4ab7f9763e),
-Stain now passes the web origin (`www.roblox.com`) and API origin
-(`api.roblox.com`) to `nativeSetBaseUrl` when available, before configuring
-Android data directories. The effect on signed-in joins remains unverified.
+To address error 524 during public joins, the [startup sequence](host/activity.cc)
+now supplies the Android production channel, release settings and app policy. The
+[Java adapter](host/java.cc) reports the signed-in account to the client.
+[Roblox also returns 524 for server or account restrictions](https://en.help.roblox.com/hc/en-us/articles/41933144508180-Error-Code-524-You-do-not-have-permission-to-join-this-game).
 
 The host implements a subset of Android and JNI. Android media codecs and
 image capture are unavailable. A successful startup test checks the app-ready
-signal and presentation activity. Sign-in still needs separate validation.
+signal and presentation activity. It runs without a player sign-in.
 Client updates can change compatibility.
 
 Some Android text fields show what you typed only after you click away.
@@ -38,8 +35,10 @@ drivers. Install the following tools and development files.
   C++20 support, CMake 3.22+, Ninja, Git, pkg-config and a C compiler at `cc`.
 - Bash, `flock`, GNU coreutils with `mv --exchange`, and Python 3.11+ at
   `/usr/bin/python3`.
+- The desktop launch screen uses PyGObject and GTK 4 (`python-gobject`
+  and `gtk4` on Arch Linux). Direct launches work without GTK.
 - SDL3, Vulkan, EGL, OpenGL ES 2, `wayland-egl`, libelf, libzip, libdeflate,
-  zlib and zlib-ng with its native API. The build requires `wayland-egl`
+  libsecret, json-c, zlib and zlib-ng with its native API. The build requires `wayland-egl`
   even if you use X11.
 - JDK 17+ with JNI headers. Set `JAVA_HOME` if CMake cannot find the JDK.
   Package verification uses `aapt` and `apksigner` from Android SDK Build
@@ -83,16 +82,25 @@ then open **Stain** or run `stain` in a terminal.
 
 | Command | Purpose |
 | --- | --- |
-| `stain` or `stain play [--scale N]` | Launch with the player profile. |
-| `stain smoke [--scale N]` | Run a 15-second startup test in a separate profile. |
-| `stain meter [--scale N]` | Launch with [frame timing](meter/README.md) enabled. |
+| `stain` or `stain launcher` | Open the launch screen without starting the game or checking for updates. |
+| `stain play` | Start the player directly. |
+| `stain smoke` | Run a 15-second startup test in a separate profile. |
+| `stain meter` | Launch with [frame timing](meter/README.md) enabled. |
+| `stain profile` | Record both frame timing and per-interval performance data. |
+| `stain analyze [FILE [FILE]]` | Summarize the newest profile, open a specific run or compare two runs. |
 | `stain report` | Print the latest timing window as JSON, including menus. |
 | `stain report game` | Print the last archived game sample as JSON. |
 | `stain assets` | Time the mapped asset reader and verify every asset. |
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
 
-With no valid installation, launching Stain triggers a sync. After a
+The launch screen saves preferences in `$XDG_CONFIG_HOME/stain/launcher.json`
+(normally `~/.config/stain/launcher.json`). The **Open** button applies
+them on every launch. Direct commands and desktop shortcuts use their own
+arguments. You can pass `--fps N` and `--scale N` in either order to
+`play`, `meter`, `profile` or `smoke`.
+
+With no valid installation, starting the player triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
 again. If an automatic update check fails, Stain can use the previous
 installation while its receipt still matches.
@@ -111,9 +119,52 @@ the player profile. Smoke tests use separate XDG directories for data,
 cache, configuration and state. The native client runs with your user
 permissions. Keep profiles and logs private.
 
-Ordinary settings persist across launches. Roblox sign-in currently does
-not survive a full exit. The profile lock prevents simultaneous writes
-and cannot restore sign-in.
+### Stay signed in
+
+Sign in once in Stain after upgrading. Stain and Stain Meter share one
+**Stain sign-in** entry in your desktop keyring. The [session adapter](host/session.cc)
+saves the client's sign-in cookie and account fields together. It never
+saves your password. An empty `.remember-sign-in` file in the player
+profile lets Stain know it can look up the entry. Smoke runs skip the keyring.
+
+This requires a running Secret Service provider, such as GNOME Keyring,
+with its default collection unlocked. If the keyring is unavailable, Stain
+can run without saving a sign-in. There is no plaintext fallback. Unlock
+the keyring and relaunch Stain to use an existing saved session.
+
+Sign out in Roblox to disable restoration and delete the saved entry. If
+the keyring is locked during sign-out, Stain disables restoration and
+the old item may remain in the keyring. You can remove it with your
+desktop's keyring manager. Expired or revoked sessions require a new sign-in.
+
+The startup and session handling follow the Android interfaces documented
+by [Cordial](https://github.com/luohoa97/cordial/tree/aed936215a3ecad9306f4157f82af21d83410e8b/crates/cordial-runtime/src)
+and [Mocktail](https://github.com/komaruworld/mocktail/blob/8423a4c43c4cfdce14510408c77b5239ebc49417/src/jnivm/jnivm.cc).
+Stain uses its own keyring entries. The keyring integration test runs on
+a temporary D-Bus session when `dbus-run-session`, `gdbus` and
+`gnome-keyring-daemon` are installed.
+
+## Camera and frame rate
+
+Hold the right mouse button to turn past the window edge. Release it to
+return the pointer to the start of the drag. In first person and Shift
+Lock, Stain follows the game's request to keep the pointer centered.
+Switching away from the game releases the pointer.
+
+In a game, press **Esc** and open **Settings → Display & Graphics**.
+Scroll past **Reduce motion** to **Maximum Frame Rate**. On build 24086
+you can select **Default** or a limit from 60 to 240 FPS. Stain asks the
+player to leave a loaded game on normal window close so it can save your
+camera sensitivity and frame limit. A crash or forced exit can lose changes.
+
+For a higher limit, choose **Settings → FPS target** in the launcher or
+run `stain play --fps 2000`. A direct request accepts 30–2000 FPS for
+one launch. Stain supplies the requested value through the player's
+`FramerateCap` preference and preserves the previous in-game limit on
+save unless you change it in the game. Select **In-game** to use your saved
+in-game limit on future launches. Higher
+targets can increase heat and power consumption. A target of 2,000 FPS
+requires each frame to finish in 0.5 ms.
 
 ## Try a lower render resolution
 
@@ -124,7 +175,7 @@ pixel rounding. At 1920×1080, 75% requests a 1440×810 render target,
 about 44% fewer pixels. Text and fine details may look softer. The setting
 doesn't change the client's frame limit.
 
-`--scale` accepts a whole percentage from 50 to 100 for one launch.
+`--scale` accepts a whole percentage from 25 to 100 for one launch.
 Omit it to return to 100%. Scaling requires SDL3 to obtain a viewport from
 a Wayland compositor with `wp_viewporter` support. If you request scaling on
 X11 or Stain cannot set up the scaled surface, it warns and uses native
@@ -171,11 +222,55 @@ The meter cannot identify an error code or verify that the game was playable.
 
 The [meter](meter/README.md) measures intervals between successful presentation
 calls. It cannot measure scanout or the engine's internal rendering resolution.
+At 2,000 FPS its 1,024 intervals cover only 0.512 seconds. Use a detailed
+profile to measure sustained throughput and catch stalls outside this window.
+
+## Profile a game
+
+Choose **Settings → Performance data → Detailed profile** or run
+`stain profile --fps 2000`. Play for at least a minute. Leave the game,
+then run `stain analyze`. Each run writes a private, timestamped JSONL
+file under `$XDG_DATA_HOME/stain/profiles` (normally
+`~/.local/share/stain/profiles`). The terminal prints its path on launch.
+Profile files accumulate until you remove them.
+
+For a comparison, run the same scene with one change, then pass the first
+and second filenames to `stain analyze`. Keep the scene, camera, window size
+and player count as similar as possible. Alternate the order on repeat runs.
+
+```sh
+stain profile --fps 2000 --scale 100
+stain profile --fps 2000 --scale 75
+stain analyze /path/to/first.jsonl /path/to/second.jsonl
+```
+
+- Gameplay FPS divides successful presents by elapsed time across intervals
+  that start and end in a loaded game. The launch, menu and join still
+  appear in the raw data. Frame-time percentiles are medians of individual
+  intervals' percentiles. Lower p99 means fewer long gaps in a typical interval.
+- The budget counts show how often a frame took longer than the requested
+  interval or 16.67 ms. They include samples omitted from percentiles.
+  The main thread's CPU time is part of the process total. GPU activity is optional.
+  A device-wide reading includes other applications. If GPU activity is high,
+  try reducing the scale and check both frame times and readability.
+- Stage timings include waits and may overlap. For example, the activity tick
+  includes the message callback. Driver calls measure host time. The
+  `fence_wait` row excludes Vulkan calls with a zero timeout. The worker
+  wait deliberately sleeps until a command arrives or its deadline expires.
+  A sampled row counts every call but reports durations only for timed calls.
+- Detailed measurement has overhead. Confirm changes with the lighter
+  `stain meter`. Ordinary play disables both recorders. The profile format
+  records aggregate counts and timings without account IDs, game names,
+  typed text, session contents or GPU identifiers.
+
+For a synthetic event-loop test, run
+`cmake --build build/standalone --target stain-latency`, then
+`SDL_VIDEO_DRIVER=dummy build/standalone/stain-latency --stress`.
 
 ### Test rendering without a client
 
 After `bin/build`, run `tests/test_display_wayland.sh` to check EGL resizing
-at 100%, 75% and 50% with headless Weston 15, Pixman and Mesa software rendering.
+at 100%, 75%, 50% and 25% with headless Weston 15, Pixman and Mesa software rendering.
 
 For GPU timings, run the optional [OpenGL ES 2 benchmark](tests/gpu.cc).
 This example uses headless Weston 15 with its OpenGL renderer and kiosk shell.
@@ -225,12 +320,22 @@ updates and checks smoke test completion. Blood also calculates
 [frame timing summaries](meter/lib.blood). The build links these packages
 and the APK index into the host through [one C interface](runtime/abi.blood).
 
+The [input adapter](host/input.cc) maps each physical SDL key to a Linux
+scan code and an Android key code. The engine expects those two codes in
+that order for gameplay. Text entry uses the active keyboard layout.
+
 The [Blood APK index](depot/lib.blood) locates ZIP entries in a read-only
 mapping. The [asset reader](host/assets.cc) returns views of stored entries
 directly from the APK. For DEFLATE entries the updater prepares a separate
 `deflated.bin` cache. On first use the reader checks the cached bytes against
 the entry's CRC. If the cache is missing or invalid, it decodes the entry
 from the APK. Subsequent lookups reuse the result.
+
+On Vulkan devices with BC compression and no ETC2 support, the
+[texture converter](host/texture.cc) converts bundled ETC1 textures to
+BC1 in memory on first use. This restores reflections and surface details
+on affected GPUs. The APK, mapped cache and asset benchmark retain the
+original bytes.
 
 ## Reproduce the asset benchmark
 

@@ -1,0 +1,111 @@
+#include "preferences.h"
+
+#include <cerrno>
+#include <charconv>
+#include <cstdio>
+#include <fcntl.h>
+#include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+
+namespace stain::framerate {
+namespace {
+using namespace std::literals;
+constexpr auto tag = R"(<int name="FramerateCap">)"sv;
+constexpr auto fresh = R"(<roblox version="4"><Item class="UserGameSettings"><Properties><int name="FramerateCap">-1</int></Properties></Item></roblox>)"sv;
+
+struct File {
+    int fd;
+    ~File() { if (fd >= 0) close(fd); }
+
+    bool read(std::string& text) const {
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+            st.st_size <= 0 || st.st_size > 256 * 1024) return false;
+        text.resize(st.st_size);
+        return pread(fd, text.data(), text.size(), 0) == st.st_size;
+    }
+
+    bool write_tail(std::string_view text, size_t pos) const {
+        const ssize_t size = text.size() - pos;
+        const auto written = pwrite(fd, text.data() + pos, size, pos);
+        if (written < 0) return false;
+        if (written != size) { errno = EIO; return false; }
+        return !ftruncate(fd, text.size());
+    }
+};
+
+// Accept only the player's known integer field. Leave unknown formats alone.
+std::string_view cap(std::string_view text) {
+    const auto pos = text.find(tag);
+    if (pos == text.npos || text.find(tag, pos + tag.size()) != text.npos) return {};
+    text.remove_prefix(pos + tag.size());
+    int number;
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), number);
+    if (result.ec != std::errc{} || number < -1 || !text.substr(result.ptr - text.data()).starts_with("</int>"))
+        return {};
+    return text.substr(0, result.ptr - text.data());
+}
+} // namespace
+
+void Preferences::configure(const std::filesystem::path& files, unsigned fps) {
+    requested.clear();
+    xml.reset();
+    if (!fps) return;
+    file = files / "appData/GlobalBasicSettings_13.xml";
+    std::string text;
+    File settings{open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+    if (settings.fd < 0 && errno == ENOENT) text = fresh;
+    else if (!settings.read(text)) text.clear();
+    const auto current = cap(text);
+    if (current.empty()) {
+        std::fputs("stain: cannot read frame rate preference, using the game's setting.\n", stderr);
+        return;
+    }
+    auto target = std::to_string(fps);
+    if (current == target) return;
+    requested = std::move(target);
+    original = current;
+    text.replace(current.data() - text.data(), current.size(), requested);
+    xml = std::make_shared<const std::string>(std::move(text));
+}
+
+std::shared_ptr<const std::string> Preferences::view(const std::filesystem::path& path) const {
+    if (!active() || path.native() != file) return {};
+    std::lock_guard guard(mutex);
+    return xml;
+}
+
+int Preferences::commit(const char* from, const char* to) {
+    // Undo the injected value only in the player's sibling .RBX file.
+    const std::string_view src(from);
+    if (!active() || to != file || !src.starts_with(file)) return std::rename(from, to);
+    const auto suffix = src.substr(file.size());
+    if (!suffix.starts_with(".RBX") || suffix.find('/') != suffix.npos) return std::rename(from, to);
+
+    std::lock_guard guard(mutex);
+    File pending{open(from, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+    if (pending.fd < 0) return -1;
+    auto next = std::make_shared<std::string>();
+    if (!pending.read(*next)) { errno = EIO; return -1; }
+    const auto value = cap(*next);
+    if (!original.empty() && value == requested) {
+        const auto pos = value.data() - next->data();
+        auto text = *next;
+        text.replace(pos, value.size(), original);
+        if (!pending.write_tail(text, pos) || std::rename(from, to)) {
+            // Keep a retry from mistaking the restored cap for a menu change.
+            const int error = errno;
+            pending.write_tail(*next, pos);
+            errno = error;
+            return -1;
+        }
+    } else if (std::rename(from, to)) return -1;
+    // Once the player changes the cap in-game, subsequent choices stick,
+    // including a deliberate return to the launch target.
+    if (!value.empty() && value != requested) original.clear();
+    xml = std::move(next);
+    return 0;
+}
+} // namespace stain::framerate

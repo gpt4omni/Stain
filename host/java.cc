@@ -1,4 +1,5 @@
 #include "android_api.h"
+#include "profile.h"
 #include "configuration.h"
 #include "connectivity.h"
 #include "java.h"
@@ -7,7 +8,9 @@
 #include "ime.h"
 #include "activity.h"
 #include "looper.h"
+#include "session.h"
 
+#include <SDL3/SDL_touch.h>
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -39,7 +42,7 @@ struct Platform {
     std::atomic<Pixels> pixels{};
     std::atomic<jobject> focused{};
     jint version;
-    bool trace;
+    bool trace, touchscreen;
 } app{};
 
 // Count exact, unimplemented Android SDK calls. Only a category bit
@@ -129,6 +132,20 @@ size_t encode_utf8(const jchar* chars, jsize length, jbyte* out) {
         emit(0x80 | (c & 63));
     }
     return count;
+}
+
+// Login JSON may contain supplementary characters in a display name.
+// GetStringUTFChars would give the JSON parser modified UTF-8.
+string login_data(JNIEnv* env, jobject obj) {
+    auto s = static_cast<jstring>(obj);
+    if (!s || env->GetStringLength(s) > 32 * 1024) return {};
+    auto chars = env->GetStringChars(s, nullptr);
+    if (!chars) return {};
+    auto length = env->GetStringLength(s);
+    string data(encode_utf8(chars, length, nullptr), '\0');
+    encode_utf8(chars, length, reinterpret_cast<jbyte*>(data.data()));
+    env->ReleaseStringChars(s, chars);
+    return data;
 }
 
 jbyteArray string_bytes(JNIEnv* env, jstring source) {
@@ -394,6 +411,16 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     app.resources = app.apk.parent_path() / "resources";
     app.focused.store(nullptr);
     stain::join::state.store({});
+    // An indirect touchpad sends mouse input. Only a direct touchscreen
+    // should cause the client to select the mobile controls.
+    app.touchscreen = false;
+    int count = 0;
+    if (auto devices = SDL_GetTouchDevices(&count)) {
+        for (int i = 0; i < count; ++i)
+            if (SDL_GetTouchDeviceType(devices[i]) == SDL_TOUCH_DEVICE_DIRECT)
+                app.touchscreen = true;
+        SDL_free(devices);
+    }
     stain_java_resize(width, height);
     auto trace = std::getenv("STAIN_JNI_TRACE");
     app.trace = trace && string_view(trace) == "1";
@@ -427,7 +454,7 @@ void stain_java_resize(int width, int height) {
     set_int(env, obj, "smallestScreenWidthDp", std::min(m.width_dp, m.height_dp));
     set_int(env, obj, "orientation", width > height ? 2 : 1);
     set_int(env, obj, "densityDpi", m.density_dpi);
-    set_int(env, obj, "touchscreen", 3);
+    set_int(env, obj, "touchscreen", app.touchscreen ? 3 : 1);
     set_int(env, obj, "keyboard", 2);
     set_int(env, obj, "keyboardHidden", 1);
     set_int(env, obj, "hardKeyboardHidden", 1);
@@ -449,6 +476,7 @@ void stain_java_resize(int width, int height) {
 
 jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char* method,
                   const char* signature, const jvalue* args) {
+    stain::profile::Scope java_time(stain::profile::Stage::Java);
     const string_view type(slash_class), name(method), sig(signature);
     // Reuse immutable VM handles. Runtime values and paths stay separate.
     auto fixed = [env](Literal key) {
@@ -770,11 +798,27 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "SUPPORTED_32_BIT_ABIS")
             return ref(env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr));
     }
-    // No Android account has been selected on startup.
+    // Both sign-in during play and a restored session update these answers.
     if (type == "com/roblox/engine/jni/user/NativeUserJavaInterface") {
-        if(sig=="()Ljava/lang/String;") return ref(resource_locale(env).empty);
-        if(name=="getUserId") return {.j=0};
-        if(name=="getIsUnder13") return boolean(true);
+        auto user = stain::session::user();
+        if (name == "getUserId" && sig == "()J") return {.j = user.id};
+        if (name == "getIsUnder13" && sig == "()Z") return boolean(user.under13);
+        if (name == "getMembershipType" && sig == "()I") return integer(user.membership);
+        if (name == "getHasRobloxSubscription" && sig == "()Z") return boolean(user.subscribed);
+        if (sig == "()Ljava/lang/String;") {
+            if (name == "getUsername") return text(user.username);
+            if (name == "getDisplayName") return text(user.display_name);
+            if (name == "getPlatformName") return fixed("Android");
+            return ref(resource_locale(env).empty);
+        }
+    }
+    if (type == "com/roblox/engine/jni/autovalue/StartAppParams" ||
+        type == "com/roblox/engine/jni/autovalue/StartGameParams") {
+        auto user = stain::session::user();
+        if (name == "username") return text(user.username);
+        if (name == "appUserId" || name == "userId") return {.j = user.id};
+        if (name == "isUnder13") return boolean(user.under13);
+        if (name == "membershipType") return integer(user.membership);
     }
     // Use the resource locale when no app or experience preference is available.
     if (type == "com/roblox/engine/jni/locale/NativeLocaleJavaInterface" && sig == "()Ljava/lang/String;" &&
@@ -787,6 +831,15 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     const bool gl = type == "com/roblox/engine/jni/NativeGLJavaInterface";
     const bool helper = type == "com/roblox/client/startup/NativeHelper";
+    if (gl && name == "onDataModelNotificationCallback" &&
+        sig == "(Ljava/lang/String;Ljava/lang/String;)V") {
+        auto event = utf(env, arg());
+        if (event == "DID_LOG_OUT" || event == "LUA_UNAUTHORIZED_LOG_OUT")
+            stain::session::logout();
+        if (event == "DID_LOG_IN" || event == "DID_SIGN_UP" || event == "DID_SWITCH_ACCOUNT")
+            stain::session::login(login_data(env, arg(1)), event == "DID_SWITCH_ACCOUNT");
+        return none;
+    }
     if (gl && name == "getDeviceStaticParams")
         return one("com/roblox/engine/jni/model/DeviceStaticParams");
     // Both Java entry points use the same editor. A zero text box ID is valid.
@@ -802,6 +855,10 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         return none;
     }
     if (type == "com/roblox/client/startup/MainGameActivity") {
+        if (name == "syncCookiesFromEngine" && sig == "()V") {
+            stain::session::changed();
+            return none;
+        }
         if (name == "getNativeHelper") return one("com/roblox/client/startup/NativeHelper");
         if (name == "bootstrapTheApp") {
             stain_activity_bootstrap();
@@ -834,6 +891,16 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         return none;
     }
     if (helper) {
+        if ((name == "gameActivity_onDidLogInReceived" || name == "gameActivity_onDidSignUp") &&
+            sig == "(Ljava/lang/String;)V") {
+            stain::session::login(login_data(env, arg()));
+            return none;
+        }
+        if ((name == "gameActivity_onDidLogOutReceived" || name == "gameActivity_onDidSwitchAccountReceived") &&
+            sig == "()V") {
+            stain::session::logout();
+            return none;
+        }
         if (name == "gameActivity_onAppReady" && sig == "(Ljava/lang/String;)V") {
             StainFrameState startup{};
             stain::join::state.compare_exchange_strong(startup, {Phase::Menu});
@@ -864,8 +931,9 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "platformParams") return one("com/roblox/engine/jni/model/PlatformParams");
         if (name == "surface") return ref(stain_java_surface());
         if (name == "baseURL") return fixed("https://www.roblox.com/");
-        if (name == "userAgent") return fixed("Stain (Linux x86_64)");
-        if (name == "buildVariant" || name == "appStarterPlace" ||
+        if (name == "userAgent") return text("RobloxApp/" + app.version_name + "(GlobalDist; Stain)");
+        if (name == "buildVariant") return fixed("release");
+        if (name == "appStarterPlace" ||
             name == "appStarterScript" || name == "selectedTheme") return ref(resource_locale(env).empty);
         if (name == "isTablet" || name == "isVrDevice" || name == "isPotato" ||
             name == "pioneerPlaceId" || name == "vrContext") return none;
@@ -874,7 +942,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "assetFolderPath") return text(app.apk.parent_path() / "resources/content/");
         if (name == "dpiScale") return {.f = surface_metrics().density};
         if (name == "isKeyboardDevice" || name == "isMouseDevice") return boolean(true);
-        if (name == "isTouchDevice") return boolean(true);
+        if (name == "isTouchDevice") return boolean(app.touchscreen);
         if (name == "viewportWidthMm") return integer(millimeters(app.pixels.load().width));
         if (name == "viewportHeightMm") return integer(millimeters(app.pixels.load().height));
     }
@@ -892,7 +960,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             if (transport == stain::Transport::Ethernet) return fixed("ethernet");
             return ref(resource_locale(env).empty);
         }
-        if (name == "appBuildVariant") return ref(resource_locale(env).empty);
+        if (name == "appBuildVariant") return fixed("release");
         auto pixels = app.pixels.load();
         if (name == "displayResolution")
             return text(std::to_string(pixels.width) + "x" + std::to_string(pixels.height));

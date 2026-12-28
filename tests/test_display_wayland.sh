@@ -5,7 +5,7 @@ display=${1:-"$(dirname "$0")/../build/standalone/display"}
 [[ -x "$display" ]] || { echo "Missing display test executable: $display" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
-for scale in 100 75 50; do
+for scale in 100 75 50 25; do
     # Weston can exit successfully even if its child failed. Check the
     # child's success line.
     if ! env -i PATH="$PATH" HOME="$tmp" XDG_RUNTIME_DIR="$tmp" \

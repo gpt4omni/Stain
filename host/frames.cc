@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "display.h"
 #include "java.h"
+#include "profile.h"
 #include "runtime.h"
 
 #include <algorithm>
@@ -105,8 +106,10 @@ struct Buffers {
         width = w;
         height = h;
         if (!w || !h) ++unknown;
-        else if (w != unsigned(target.render_width) || h != unsigned(target.render_height))
+        else if (w != unsigned(target.render_width) || h != unsigned(target.render_height)) {
             ++mismatches;
+            if (stain::profile::enabled()) stain::profile::buffer_mismatch();
+        }
     }
 } buffers;
 
@@ -126,11 +129,19 @@ struct Report {
         if (path.empty() || !window.total ||
             (written == window.total && status == last_status && sample == last_sample &&
              sizes == last_buffers)) return;
-        // Blood sorts the window, so wrapped samples need no reordering.
-        auto n = std::min<uint64_t>(window.intervals, window.us.size());
         const auto& d = window.display;
-        auto s = stain_meter_summary(window.us.data(), n, d.hz);
-        if (stain_last_trap_code() || !s.frames) return;
+        // Both reports run on the UI thread. A completed window is immutable
+        // until its total advances, even if join status or geometry changes.
+        static uint64_t summarized{};
+        static meter_Summary s{};
+        if (summarized != window.total) {
+            // Blood computes ranks independent of order, so wrapped samples need no reordering.
+            auto n = std::min<uint64_t>(window.intervals, window.us.size());
+            auto result = stain_meter_summary(window.us.data(), n, d.hz);
+            if (stain_last_trap_code() || !result.frames) return;
+            s = result;
+            summarized = window.total;
+        }
         auto tmp = path + ".XXXXXX";
         int fd = mkstemp(tmp.data());
         if (fd < 0) return;
@@ -225,12 +236,14 @@ void stain_record(const char* path, bool save_game) {
     if (!path || path[0] != '/') return;
     build_code = package_code();
     terminal = save_game && isatty(STDOUT_FILENO) && isatty(STDERR_FILENO);
-    recording_started = Clock::now();
     latest.path = path;
     stain::join::enabled = save_game;
     stain_meter_present = save_game ? sample_present : nullptr;
-    if (save_game)
+    if (save_game) {
         gameplay.path = latest.path.substr(0, latest.path.rfind('/') + 1) + "game.json";
+        stain::profile::start(build_code.c_str());
+    }
+    recording_started = Clock::now();
 }
 
 unsigned long long stain_frames() {
@@ -266,7 +279,9 @@ unsigned long long stain_frames() {
     // Keep the last completed game window until a new game has two presents.
     auto& window = current.phase == Phase::Game ? game : other;
     const auto us = std::chrono::round<std::chrono::microseconds>(elapsed).count();
-    window.us[intervals % window.us.size()] = std::clamp<int64_t>(us, 1, UINT32_MAX);
+    const uint32_t sample = std::clamp<int64_t>(us, 1, UINT32_MAX);
+    window.us[intervals % window.us.size()] = sample;
+    if (stain::profile::enabled()) stain::profile::interval(sample);
     window.intervals = ++intervals;
     window.phase = current.phase;
     window.display = *display;
@@ -281,21 +296,14 @@ void stain_present() {
         sample_present(stain_display_revision(), 0, 0);
 }
 
-void stain_checkpoint(bool finish) {
-    if (latest.path.empty()) return;
-    const auto now = Clock::now();
-    if (!finish && now < next) {
-        if (!stain::join::enabled) return;
-        // Let the UI tick publish a new attempt or outcome promptly. Frame
-        // timing and observation-only updates keep the normal cadence.
-        const auto status = stain_frame_state();
-        if (status.phase == checked_state.phase && status.attempt == checked_state.attempt) return;
-    }
+// Avoid reserving two timing windows on every event-loop tick.
+[[gnu::noinline]] static void publish_checkpoint(Clock::time_point now, bool finish) {
     next = now + std::chrono::seconds(1);
     Window outside, inside;
     Buffers sizes;
     stain::join::Snapshot snapshot;
     bool current;
+    std::optional<stain::profile::Snapshot> trace;
     Clock::time_point last_present;
     {
         // Snapshot the windows and join state together. Summaries and file
@@ -321,7 +329,14 @@ void stain_checkpoint(bool finish) {
         // present in a new window, intervals stays zero until the second.
         current = intervals && previous_state.phase == snapshot.status.phase &&
                   previous_state.attempt == snapshot.status.attempt;
+        if (stain::profile::cut(finish)) {
+            auto phase = snapshot.status.phase;
+            trace = {stain_frames(), first_present_ms, sizes.target.render_width, sizes.target.render_height,
+                     label(phase), phase == Phase::Game, join_status(phase), snapshot.duration_ms};
+        }
     }
+    if (trace) stain::profile::publish(*trace);
+    if (stain::profile::enabled()) next = std::min(next, stain::profile::deadline());
     // An exit can arrive after the last present. Preserve the measured phase
     // while reporting the current outcome, even if no further frames arrive.
     const auto& window = inside.total > outside.total ? inside : outside;
@@ -331,4 +346,17 @@ void stain_checkpoint(bool finish) {
         bool fresh = current && latest.written == window.total && now - last_present < std::chrono::seconds(1);
         show_meter(snapshot.status.phase, sizes.target, fresh ? latest.fps : 0, finish);
     }
+}
+
+void stain_checkpoint(bool finish) {
+    if (latest.path.empty()) return;
+    const auto now = Clock::now();
+    if (!finish && now < next) {
+        if (!stain::join::enabled) return;
+        // Let the UI tick publish a new attempt or outcome promptly. Frame
+        // timing and observation-only updates keep the normal cadence.
+        const auto status = stain_frame_state();
+        if (status.phase == checked_state.phase && status.attempt == checked_state.attempt) return;
+    }
+    publish_checkpoint(now, finish);
 }

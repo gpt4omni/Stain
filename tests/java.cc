@@ -287,6 +287,8 @@ void check_display(jobject activity) {
     auto visible = stain_object("android/graphics/Rect");
     auto init = stain_object("com/roblox/engine/jni/autovalue/InitParams");
     auto platform = call(init, "platformParams", "()Lcom/roblox/engine/jni/model/PlatformParams;");
+    assert(!env->CallBooleanMethod(platform, method(platform, "isTouchDevice", "()Z")));
+    assert(number(config, "touchscreen") == 1);
     auto device = call(init, "deviceParams", "()Lcom/roblox/engine/jni/model/DeviceParams;");
     auto dimension = [](jobject obj, const char* name) {
         return env->CallIntMethod(obj, method(obj, name, "()I"));
@@ -544,6 +546,8 @@ void check_android_version() {
     assert(version_string("RELEASE") == "15");
 
     auto init = stain_object("com/roblox/engine/jni/autovalue/InitParams");
+    assert(text(call(init, "userAgent", "()Ljava/lang/String;")) == "RobloxApp/2.3.4(GlobalDist; Stain)");
+    assert(text(call(init, "buildVariant", "()Ljava/lang/String;")) == "release");
     auto device = call(init, "deviceParams", "()Lcom/roblox/engine/jni/model/DeviceParams;");
     auto gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
     auto getter = env->GetStaticMethodID(gl, "getDeviceStaticParams",
@@ -553,7 +557,47 @@ void check_android_version() {
     for (auto params : {device, static_device}) {
         auto field = env->GetFieldID(env->GetObjectClass(params), "osVersion", "Ljava/lang/String;");
         assert(text(env->GetObjectField(params, field)) == sdk);
+        assert(text(call(params, "appBuildVariant", "()Ljava/lang/String;")) == "release");
     }
+}
+
+void check_account(jobject activity) {
+    auto user = env->FindClass("com/roblox/engine/jni/user/NativeUserJavaInterface");
+    auto helper = call(activity, "getNativeHelper", "()Lcom/roblox/client/startup/NativeHelper;");
+    auto gl = env->FindClass("com/roblox/engine/jni/NativeGLJavaInterface");
+    auto notify = env->GetStaticMethodID(gl, "onDataModelNotificationCallback",
+                                         "(Ljava/lang/String;Ljava/lang/String;)V");
+    auto id = [&] { return env->CallStaticLongMethod(user, env->GetStaticMethodID(user, "getUserId", "()J")); };
+    auto name = [&](const char* key) {
+        return env->CallStaticObjectMethod(user, env->GetStaticMethodID(user, key, "()Ljava/lang/String;"));
+    };
+    auto flag = [&](const char* key) {
+        return env->CallStaticBooleanMethod(user, env->GetStaticMethodID(user, key, "()Z"));
+    };
+    assert(id() == 0 && text(name("getUsername")).empty() && flag("getIsUnder13"));
+    assert(text(name("getPlatformName")) == "Android");
+    auto login = env->NewStringUTF(R"({"userId":7000000000,"username":"Player","displayName":"🌕",
+        "isUnder13":false,"hasRobloxSubscription":true,"membershipType":3})");
+    env->CallVoidMethod(helper, method(helper, "gameActivity_onDidLogInReceived", "(Ljava/lang/String;)V"), login);
+    env->CallVoidMethod(activity, method(activity, "syncCookiesFromEngine", "()V"));
+    assert(id() == 7000000000 && text(name("getUsername")) == "Player");
+    assert(text(name("getDisplayName")) == text(env->NewStringUTF("🌕")));
+    assert(!flag("getIsUnder13") && flag("getHasRobloxSubscription"));
+    assert(env->CallStaticIntMethod(user, env->GetStaticMethodID(user, "getMembershipType", "()I")) == 3);
+    auto app = stain_object("com/roblox/engine/jni/autovalue/StartAppParams");
+    auto game = stain_object("com/roblox/engine/jni/autovalue/StartGameParams");
+    assert(env->CallLongMethod(app, method(app, "appUserId", "()J")) == id());
+    assert(env->CallLongMethod(game, method(game, "userId", "()J")) == id());
+    assert(text(call(game, "username", "()Ljava/lang/String;")) == "Player");
+    env->CallStaticVoidMethod(gl, notify, env->NewStringUTF("DID_SWITCH_ACCOUNT"),
+                              env->NewStringUTF(R"({"userId":5,"username":"Other","isUnder13":true})"));
+    assert(id() == 5 && flag("getIsUnder13") && !flag("getHasRobloxSubscription"));
+    env->CallStaticVoidMethod(gl, notify, env->NewStringUTF("LUA_UNAUTHORIZED_LOG_OUT"), jobject{});
+    assert(id() == 0 && text(call(app, "username", "()Ljava/lang/String;")).empty());
+    env->CallStaticVoidMethod(gl, notify, env->NewStringUTF("DID_LOG_IN"), login);
+    assert(id() == 7000000000);
+    env->CallVoidMethod(helper, method(helper, "gameActivity_onDidLogOutReceived", "()V"));
+    assert(!id());
 }
 
 void check_keyboard(jobject helper) {
@@ -764,6 +808,7 @@ int main() {
     check_bytes();
     check_fixed_strings(activity);
     check_android_version();
+    check_account(activity);
     check_join_clock();
     check_callbacks(activity);
     assert(!env->ExceptionCheck());

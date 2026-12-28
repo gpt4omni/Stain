@@ -1,5 +1,7 @@
 #include "assets.h"
+#include "profile.h"
 #include "runtime.h"
+#include "texture.h"
 
 #include <libdeflate.h>
 #include <zip.h>
@@ -22,6 +24,8 @@
 #include <unistd.h>
 
 namespace {
+namespace profile = stain::profile;
+using profile::Stage;
 constexpr std::string_view prefix = "assets/";
 
 struct Mapping {
@@ -51,10 +55,27 @@ struct Entry {
     depot_Entry zip;
     size_t cache_offset;
     std::once_flag once;
+    std::atomic<bool> ready{};
     std::unique_ptr<uint8_t[]> owned;
     const uint8_t* data = nullptr;
+    std::once_flag converted;
+    const bool texture;
+    std::unique_ptr<uint8_t[]> bc1;
 
-    Entry(depot_Entry z, size_t offset) : zip(z), cache_offset(offset) {}
+    Entry(depot_Entry z, size_t offset, bool eligible)
+        : zip(z), cache_offset(offset), texture(eligible) {}
+
+    // Keep the mapped bytes for existing readers and verification. A texture
+    // may have been opened already when the renderer selects its device.
+    const uint8_t* guest_data() {
+        if (!texture || !stain_etc1_fallback) return data;
+        std::call_once(converted, [&] {
+            profile::Scope scope(Stage::Convert);
+            bc1 = stain::etc1_to_bc1({data, zip.size});
+            if (bc1) profile::add(Stage::Convert, zip.size);
+        });
+        return bc1 ? bc1.get() : data;
+    }
 
     void load(const Mapping& apk, const Mapping& cache, bool zip_only) {
         auto source = apk.data + zip.data;
@@ -63,12 +84,14 @@ struct Entry {
                 // The package was authenticated at installation. A stored
                 // entry needs neither a second copy nor an eager page walk.
                 data = source;
+                profile::add(Stage::Mapped, zip.size);
                 return;
             }
             if (cache.data && cache_offset + zip.size <= cache.size) {
                 auto p = cache.data + cache_offset;
                 if (zng_crc32_z(0, p, zip.size) == zip.crc) {
                     data = p;
+                    profile::add(Stage::Mapped, zip.size);
                     return;
                 }
             }
@@ -81,6 +104,7 @@ struct Entry {
         if (zip.method == 0) {
             std::memcpy(buf.get(), source, zip.size);
         } else {
+            profile::Scope scope(Stage::Inflate);
             auto decoder = libdeflate_alloc_decompressor();
             if (!decoder) return;
             size_t consumed = 0;
@@ -88,6 +112,8 @@ struct Entry {
                 decoder, source, zip.compressed, buf.get(), zip.size, &consumed, nullptr);
             libdeflate_free_decompressor(decoder);
             if (status != LIBDEFLATE_SUCCESS || consumed != zip.compressed) return;
+            profile::add(Stage::Deflate, consumed);
+            profile::add(Stage::Inflate, zip.size);
         }
         if (zng_crc32_z(0, buf.get(), zip.size) != zip.crc) return;
         owned = std::move(buf);
@@ -95,18 +121,23 @@ struct Entry {
     }
 };
 
+} // namespace
+
 struct AAssetManager {
     Mapping apk, cache;
     std::unordered_map<std::string_view, Entry> entries;
     std::vector<std::string_view> names;
 
     bool init(const char* path) {
+        profile::Scope scope(Stage::AssetIndex);
         if (!apk.load(path, 512u << 20)) return false;
         auto start = stain_directory(apk.data, apk.size);
         auto end = stain_directory_end(apk.data, apk.size);
         if (!start || end <= start || end + 22 > apk.size) return false;
-        // The EOCD count covers the entire archive, including non-assets.
+        // The EOCD count bounds the number of assets. Reserve buckets once
+        // without allocating an Entry for each non-asset.
         auto count = apk.data[end + 10] + (apk.data[end + 11] << 8);
+        entries.reserve(count);
         size_t offset = 0;
         for (auto pos = start; pos < end;) {
             if (!count--) return false;
@@ -116,7 +147,10 @@ struct AAssetManager {
             std::string_view name(reinterpret_cast<const char*>(apk.data + z.name), z.name_len);
             if (!name.starts_with(prefix) || name.ends_with('/')) continue;
             name.remove_prefix(prefix.size());
-            if (name.find('\0') != name.npos || !entries.try_emplace(name, z, offset).second)
+            const bool texture = name.starts_with("android/textures/") &&
+                                 (name.ends_with(".ktx") || name.ends_with(".tex"));
+            if (name.find('\0') != name.npos ||
+                !entries.try_emplace(name, z, offset, texture).second)
                 return false;
             names.push_back(name);
             if (z.method == 8) offset += z.size;
@@ -127,14 +161,26 @@ struct AAssetManager {
             filename.resize(filename.rfind('/') + 1);
             cache.load((filename + "deflated.bin").c_str(), offset);
         }
+        profile::add(Stage::AssetIndex, entries.size());
         return true;
     }
 
     Entry* view(std::string_view name, bool zip_only = false) {
         auto it = entries.find(name);
-        if (it == entries.end()) return nullptr;
+        if (it == entries.end()) {
+            profile::add(Stage::AssetMiss);
+            return nullptr;
+        }
         auto& entry = it->second;
-        std::call_once(entry.once, [&] { entry.load(apk, cache, zip_only); });
+        // Repeated lookups can skip the once callback machinery. Publish
+        // the complete result, including a failed decode, to later readers.
+        if (!entry.ready.load(std::memory_order_acquire)) {
+            std::call_once(entry.once, [&] {
+                entry.load(apk, cache, zip_only);
+                entry.ready.store(true, std::memory_order_release);
+            });
+        }
+        profile::add(entry.data ? Stage::AssetHit : Stage::AssetMiss);
         return entry.data ? &entry : nullptr;
     }
 
@@ -147,12 +193,14 @@ struct AAssetManager {
     }
 };
 
-std::unique_ptr<AAssetManager> manager;
-
 struct AAsset {
     const Entry* entry;
+    const uint8_t* data;
     off_t pos;
 };
+
+namespace {
+std::unique_ptr<AAssetManager> manager;
 
 struct AAssetDir {
     std::vector<std::string> files;
@@ -164,7 +212,7 @@ AAssetManager* AAssetManager_fromJava(void*, void*) { return manager.get(); }
 AAsset* AAssetManager_open(AAssetManager* mgr, const char* name, int mode) {
     if (!mgr || !name || mode < 0 || mode > 3) return nullptr;
     auto entry = mgr->view(name);
-    return entry ? new (std::nothrow) AAsset{entry, 0} : nullptr;
+    return entry ? new (std::nothrow) AAsset{entry, entry->guest_data(), 0} : nullptr;
 }
 
 AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* path) {
@@ -190,8 +238,10 @@ void AAssetDir_rewind(AAssetDir* dir) { if (dir) dir->pos = 0; }
 void AAssetDir_close(AAssetDir* dir) { delete dir; }
 void AAsset_close(AAsset* asset) { delete asset; }
 
-const void* AAsset_getBuffer(AAsset* asset) { return asset ? asset->entry->data : nullptr; }
-int AAsset_isAllocated(AAsset* asset) { return asset && asset->entry->owned; }
+const void* AAsset_getBuffer(AAsset* asset) { return asset ? asset->data : nullptr; }
+int AAsset_isAllocated(AAsset* asset) {
+    return asset && (asset->entry->owned || asset->data != asset->entry->data);
+}
 off_t AAsset_getLength(AAsset* asset) { return asset ? off_t(asset->entry->zip.size) : 0; }
 off_t AAsset_getRemainingLength(AAsset* asset) {
     return asset ? AAsset_getLength(asset) - asset->pos : 0;
@@ -200,7 +250,7 @@ off_t AAsset_getRemainingLength(AAsset* asset) {
 int AAsset_read(AAsset* asset, void* buf, size_t count) {
     if (!asset || (!buf && count)) return -1;
     count = std::min(count, size_t(AAsset_getRemainingLength(asset)));
-    if (count) std::memcpy(buf, asset->entry->data + asset->pos, count);
+    if (count) std::memcpy(buf, asset->data + asset->pos, count);
     asset->pos += count;
     return int(count);
 }
@@ -221,7 +271,8 @@ off_t AAsset_seek(AAsset* asset, off_t offset, int whence) {
 }
 
 int AAsset_openFileDescriptor(AAsset* asset, off_t* start, off_t* length) {
-    if (!asset || asset->entry->zip.method != 0 || !start || !length) return -1;
+    if (!asset || asset->entry->zip.method != 0 || asset->data != asset->entry->data ||
+        !start || !length) return -1;
     int fd = manager->open_apk();
     if (fd < 0) return -1;
     *start = asset->entry->zip.data;
@@ -279,7 +330,7 @@ bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
     if (!manager || !name || !data || !bytes) return false;
     auto entry = manager->view(name);
     if (!entry) return false;
-    *data = entry->data;
+    *data = entry->guest_data();
     *bytes = entry->zip.size;
     return true;
 }

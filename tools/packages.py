@@ -228,7 +228,7 @@ def latest_release():
 
 def asset_layout(archive):
     """Directory parents first, compressed entries in the APK's central-directory order."""
-    folders = {Path(), Path("content"), Path("android"), Path("ExtraContent")}
+    folders = {"", "content", "android", "ExtraContent"}
     compressed = []
     total = 0
     for info in archive.infolist():
@@ -237,14 +237,19 @@ def asset_layout(archive):
         parts = info.filename.split("/")[1:]
         if not parts or any(part in {"", ".", ".."} for part in parts):
             raise Error("Invalid asset path.")
-        folders.update(Path(*parts).parents)
+        # A known folder already has all its ancestors in the set.
+        folder = "/".join(parts[:-1])
+        while folder not in folders:
+            folders.add(folder)
+            folder = folder.rpartition("/")[0]
         if info.compress_type == zipfile.ZIP_STORED:
             continue
         total += info.file_size
         if info.compress_type != zipfile.ZIP_DEFLATED or total > MAX_APK:
             raise Error("Unsupported compressed asset layout.")
         compressed.append(info)
-    return sorted(folders), compressed
+    # Sort before Path turns the empty root into ".", which can follow "!intro".
+    return [Path(folder) for folder in sorted(folders)], compressed
 
 
 def assets_ready(directory, version):

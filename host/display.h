@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 union SDL_Event;
 
 // Main thread only. Pass requested dimensions (zero for default), receive
@@ -24,6 +26,8 @@ bool stain_display_focused();
 void stain_display_client_ready(bool ready);
 // Current monitor mode, in Hz. Returns zero if the refresh rate is unknown.
 float stain_display_refresh_rate();
+// Main thread only. Sorted rates reported for the window's current monitor.
+std::vector<float> stain_display_refresh_rates();
 // Meter readers accept matching even revisions around the size and rate reads.
 unsigned stain_display_revision();
 // Forward SDL coordinates unchanged. The input adapter converts to dp for
@@ -31,7 +35,8 @@ unsigned stain_display_revision();
 void stain_on_event(void (*handler)(const SDL_Event&));
 bool stain_pump();
 // True when the next activity tick is due, false on early SDL or looper input.
-// The optional frame timer remains eligible after an ordinary looper wake.
+// Drained sources may wake again within a tick. The optional frame timer
+// remains eligible when another descriptor keeps the looper readable.
 bool stain_display_wait(int looper_fd, int frame_fd = -1);
 void stain_display_close();
 

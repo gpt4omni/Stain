@@ -14,6 +14,25 @@ pub struct Summary {
     pub max_us: u32
 }
 
+// Find the smallest value with at most `above` larger samples. Counting
+// from the top ignores zero slots without copying or sorting the window.
+// Each pass halves the value range, so even a saturated stall takes at
+// most 32 passes per rank.
+priv fn rank(intervals: [u32], above: u64, lo: u32, hi: u32) -> u32 {
+    if above == 0 { return hi }
+    let lower = lo
+    let upper = hi
+    while lower < upper {
+        let mid = lower + (upper - lower) / 2
+        let bigger: u64 = 0
+        for us in intervals {
+            if us > mid { bigger += 1 }
+        }
+        if bigger > above { lower = mid + 1 } else { upper = mid }
+    }
+    lower
+}
+
 // Zero is an empty slot or a sub-microsecond interval. Keep long gaps,
 // including idle periods, so a real stall never silently disappears.
 pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
@@ -24,7 +43,9 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
     } else {
         0
     }
-    let samples = Vec.with_capacity<u32>(intervals.len())
+    let n: u64 = 0
+    let lo = std.u32.MAX
+    let hi: u32 = 0
     let elapsed: u64 = 0
     let within: u64 = 0
     for us in intervals {
@@ -33,10 +54,11 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
             if us <= budget {
                 within += 1
             }
-            samples.push(us)
+            n += 1
+            if us < lo { lo = us }
+            if us > hi { hi = us }
         }
     }
-    let n = samples.len()
     if n == 0 {
         return Summary {
             frames: 0, elapsed_us: 0, fps: 0.0, low_1pct_fps: 0.0
@@ -44,14 +66,16 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
             p50_us: 0, p99_us: 0, max_us: 0
         }
     }
-    samples.sort()
-    // Throughput over the longest ceil(n/100) intervals.
+    // Count from the top using n - ceil(0.99*n) == floor(n/100).
+    let median = rank(intervals, n / 2, lo, hi)
+    let p99 = rank(intervals, n / 100, median, hi)
+    // At most floor(n/100) samples exceed p99. Fill the slowest 1% with
+    // p99 first, then add each excess once to account for ties.
     let tail = (n - 1) / 100 + 1
-    let slow_us: u64 = 0
-    for i in (n - tail)..n {
-        slow_us += samples[i].to_u64()
+    let slow_us = tail * p99.to_u64()
+    for us in intervals {
+        if us > p99 { slow_us += (us - p99).to_u64() }
     }
-    // Nearest-rank percentiles. ceil(0.99*n)-1 == n-1-floor(n/100).
     Summary {
         frames: n
         elapsed_us: elapsed
@@ -59,8 +83,8 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
         low_1pct_fps: tail.to_f64() * 1000000.0 / slow_us.to_f64()
         within_budget_pct: within.to_f64() * 100.0 / n.to_f64()
         budget_us: budget
-        p50_us: samples[(n - 1) / 2]
-        p99_us: samples[n - 1 - n / 100]
-        max_us: samples[n - 1]
+        p50_us: median
+        p99_us: p99
+        max_us: hi
     }
 }

@@ -1,6 +1,12 @@
 namespace stain
 
 test "package directory and command validation" {
+    assert valid(["launcher"])
+    assert !valid(["launcher", "play"])
+    assert valid(["profile"])
+    assert valid(["analyze"])
+    assert valid(["analyze", "before.jsonl", "after.jsonl"])
+    assert !valid(["analyze", "a", "b", "c"])
     assert valid(["play"])
     assert valid(["meter"])
     assert !valid(["meter", "game"])
@@ -17,15 +23,15 @@ test "package directory and command validation" {
 }
 
 test "render scale accepts only whole percentages on launch commands" {
-    for command in ["play", "meter", "smoke"] {
-        for percent in 50..=100 {
+    for command in ["play", "meter", "profile", "smoke"] {
+        for percent in 25..=100 {
             assert valid([command.clone(), "--scale", "$percent"])
         }
         assert !valid([command.clone(), "--scale"])
         assert !valid([command.clone(), "--scale", "75", "--scale", "50"])
         assert !valid([command.clone(), "--other", "75"])
     }
-    for value in ["", "0", "49", "101", "-75", "+75", "075", "75.0", "75%", "75 ", " 75", "75\n", "18446744073709551691"] {
+    for value in ["", "0", "24", "101", "-75", "+75", "075", "75.0", "75%", "75 ", " 75", "75\n", "18446744073709551691"] {
         assert !valid(["play", "--scale", value.clone()])
     }
     assert !valid(["assets", "--scale", "75"])
@@ -111,4 +117,17 @@ test "a quick leave can precede the first gameplay interval" {
     assert meter_notice(left.replace("joining", "menu"), true).is_empty()
     assert meter_notice(left.replace("current\":false", "current\":true"), true).is_empty()
     assert meter_notice(left, false).is_empty()
+}
+
+test "frame targets and scale can be combined in either order" {
+    for command in ["play", "meter", "profile", "smoke"] {
+        assert valid([command.clone(), "--fps", "30"])
+        assert valid([command.clone(), "--fps", "2000", "--scale", "25"])
+        assert valid([command.clone(), "--scale", "85", "--fps", "400"])
+        assert !valid([command.clone(), "--fps", "60", "--fps", "120"])
+        assert !valid([command.clone(), "--fps", "60", "--scale"])
+        for value in ["", "0", "29", "2001", "060", "-60", "+60", "60.0", "60 ", "18446744073709551691"] {
+            assert !valid([command.clone(), "--fps", value.clone()])
+        }
+    }
 }

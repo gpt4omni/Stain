@@ -5,9 +5,11 @@
 #include "bionic.h"
 #include "configuration.h"
 #include "display.h"
+#include "framerate.h"
 #include "join.h"
 #include "loader.h"
 #include "looper.h"
+#include "preferences.h"
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -15,8 +17,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fcntl.h>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -25,6 +29,7 @@ namespace fs = std::filesystem;
 using namespace std::literals;
 fs::path data;
 std::string assets_root;
+stain::framerate::Preferences preferences;
 using Config = stain::android::Configuration;
 void language(Config*,char* buf){memcpy(buf,"en",2);}
 void country(Config*,char* buf){memcpy(buf,"US",2);}
@@ -32,17 +37,62 @@ int hidden(Config*){return 1;}
 int device_sdk(){return stain::android::sdk;}
 int config_sdk(Config*){return device_sdk();}
 
-// Android application data is separate from the user’s other clients.
-fs::path path_of(const char* name){
+// Borrow ordinary names for the duration of the syscall. Translated names
+// own their bytes without parsing every path component on each lookup.
+struct GuestPath {
+    const char* original;
+    std::string mapped;
+    const char* c_str() const { return original ? original : mapped.c_str(); }
+};
+
+GuestPath path_of(const char* name){
     std::string_view path(name);
+    auto translate = [](std::string_view suffix, std::string_view extra = {}) -> GuestPath {
+        // As with fs::path::operator/, an absolute suffix replaces the root.
+        if (suffix.starts_with('/')) return {suffix.data(), {}};
+        const auto& root = data.native();
+        std::string result;
+        result.reserve(root.size() + 1 + extra.size() + suffix.size());
+        result += root;
+        if (!root.empty() && root.back() != '/') result += '/';
+        result += extra;
+        result += suffix;
+        return {nullptr, std::move(result)};
+    };
     for (auto prefix : {"/data/user/0/com.roblox.client/"sv, "/data/data/com.roblox.client/"sv})
-        if(path.starts_with(prefix)) return data/path.substr(prefix.size());
-    if(path.starts_with("/sdcard/")) return data/"external"/path.substr(8);
-    if(path=="/system/etc/security/cacerts") return "/etc/ssl/certs";
-    return name;
+        if(path.starts_with(prefix)) return translate(path.substr(prefix.size()));
+    if(path.starts_with("/sdcard/")) return translate(path.substr(8), "external/");
+    if(path=="/system/etc/security/cacerts") return {"/etc/ssl/certs", {}};
+    return {name, {}};
 }
-bool view(const char* path,const void** base,size_t* n) {
+GuestPath settings_path(const char* name) {
+    std::string_view path(name);
+    if(path.starts_with("./")) path.remove_prefix(2);
+    if(path.starts_with("appData/GlobalBasicSettings_13.xml")) {
+        std::error_code error;
+        if(fs::equivalent(".",data/"files",error)) return {nullptr,(data/"files"/path).string()};
+    }
+    return path_of(name);
+}
+
+struct FileView {
+    const void* data;
+    size_t size;
+    std::shared_ptr<const std::string> settings;
+};
+
+bool view(const char* path,FileView& bytes) {
     std::string_view p(path);
+    if(preferences.active() && p.ends_with("GlobalBasicSettings_13.xml")) {
+        bytes.settings = preferences.view(settings_path(path).c_str());
+        if(bytes.settings) {
+            bytes.data = bytes.settings->data();
+            bytes.size = bytes.settings->size();
+            return true;
+        }
+    }
+    auto base = &bytes.data;
+    auto n = &bytes.size;
     // The runtime starts in files/. These exact names refer to one APK asset.
     if(p=="exe/cacert.pem" || p=="./exe/cacert.pem") {
         std::error_code error;
@@ -95,8 +145,8 @@ int guest_open(const char* path,int flags,...) {
         mode=va_arg(ap,int);
         va_end(ap);
     }
-    const void* base; size_t n;
-    if(!(flags&(O_WRONLY|O_RDWR|O_CREAT|O_DIRECTORY)) && view(path,&base,&n)) return asset_fd(base,n);
+    FileView bytes;
+    if(!(flags&(O_WRONLY|O_RDWR|O_CREAT|O_DIRECTORY)) && view(path,bytes)) return asset_fd(bytes.data,bytes.size);
     return open(path_of(path).c_str(),flags,mode);
 }
 int open2(const char* path,int flags){
@@ -104,9 +154,9 @@ int open2(const char* path,int flags){
     return guest_open(path,flags);
 }
 FILE* guest_fopen(const char* path,const char* mode) {
-    const void* base; size_t n;
-    if(*mode=='r' && !strchr(mode,'+') && view(path,&base,&n)) {
-        int fd=asset_fd(base,n);
+    FileView bytes;
+    if(*mode=='r' && !strchr(mode,'+') && view(path,bytes)) {
+        int fd=asset_fd(bytes.data,bytes.size);
         if(fd<0) return nullptr;
         auto f=fdopen(fd,mode);
         if(!f) close(fd);
@@ -115,9 +165,9 @@ FILE* guest_fopen(const char* path,const char* mode) {
     return fopen(path_of(path).c_str(),mode);
 }
 bool asset_stat(const char* p,struct stat* st) {
-    const void* base; size_t n;
-    if(!view(p,&base,&n)) return false;
-    *st={}; st->st_mode=S_IFREG|0444; st->st_size=n; st->st_nlink=1;
+    FileView bytes;
+    if(!view(p,bytes)) return false;
+    *st={}; st->st_mode=S_IFREG|0444; st->st_size=bytes.size; st->st_nlink=1;
     return true;
 }
 int guest_stat(const char* p,struct stat* st){
@@ -127,9 +177,12 @@ int guest_lstat(const char* p,struct stat* st){
     return asset_stat(p,st) ? 0 : lstat(path_of(p).c_str(),st);
 }
 int guest_mkdir(const char* p,mode_t m){return mkdir(path_of(p).c_str(),m);}
+int guest_rename(const char* from,const char* to){
+    return preferences.commit(settings_path(from).c_str(),settings_path(to).c_str());
+}
 int guest_access(const char* p,int mode){
-    const void* base; size_t n;
-    if(!(mode&(W_OK|X_OK)) && view(p,&base,&n))return 0;
+    FileView bytes;
+    if(!(mode&(W_OK|X_OK)) && view(p,bytes))return 0;
     return access(path_of(p).c_str(),mode);
 }
 ssize_t link_chk(const char* path,char* buf,size_t n,size_t cap){
@@ -170,6 +223,7 @@ void* media(std::string_view n){
 }
 void stain_configure(const char* files){
     data=fs::path(files).parent_path();
+    preferences.configure(files, stain::framerate::target());
     assets_root=(fs::path(getenv("STAIN_PACKAGE"))/"resources/").string();
 }
 void* stain_resolve(const char*,const char* name){
@@ -185,6 +239,7 @@ void* stain_resolve(const char*,const char* name){
     FN(AConfiguration_getSdkVersion,config_sdk); FN(android_get_device_api_level,device_sdk);
     FN(AConfiguration_getScreenSize,Config::size_class); FN(AConfiguration_getDensity,Config::density);
     FN(open,guest_open); FN(__open_2,open2); FN(fopen,guest_fopen);
+    if(preferences.active()) { FN(rename,guest_rename); }
     FN(mkdir,guest_mkdir); FN(access,guest_access); FN(stat,guest_stat);
     FN(lstat,guest_lstat); FN(__readlink_chk,link_chk);
 #undef FN
