@@ -92,7 +92,11 @@ void Preferences::configure(const std::filesystem::path& files, unsigned fps) {
 }
 
 std::shared_ptr<const std::string> Preferences::view(const std::filesystem::path& path) const {
-    if (!active() || path.native() != file) return {};
+    return view_native(path.native());
+}
+
+std::shared_ptr<const std::string> Preferences::view_native(std::string_view path) const {
+    if (!active() || path != file) return {};
     std::lock_guard guard(mutex);
     return xml;
 }

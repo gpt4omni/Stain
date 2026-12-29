@@ -65,14 +65,29 @@ GuestPath path_of(const char* name){
     if(path=="/system/etc/security/cacerts") return {"/etc/ssl/certs", {}};
     return {name, {}};
 }
+// Drop repeated separators and current-directory components only. Keep
+// ".." intact, since collapsing it can change the target across a symlink.
+fs::path preference_name(const fs::path& path) {
+    fs::path result;
+    for(const auto& part : path) if(!part.empty() && part!=".") result/=part;
+    return result;
+}
 GuestPath settings_path(const char* name) {
-    std::string_view path(name);
-    if(path.starts_with("./")) path.remove_prefix(2);
+    auto mapped=path_of(name);
+    if(!preferences.active()) return mapped;
+    std::string_view path(mapped.c_str());
+    auto slash=path.rfind('/');
+    if(slash==path.npos || !path.substr(slash+1).starts_with("GlobalBasicSettings_13.xml")) return mapped;
+    // Ordinary absolute names can go straight to the snapshot comparison.
+    if(path.starts_with("./") || path.find("//")!=path.npos || path.find("/./")!=path.npos) {
+        mapped={nullptr,preference_name(mapped.c_str()).string()};
+        path=mapped.c_str();
+    }
     if(path.starts_with("appData/GlobalBasicSettings_13.xml")) {
         std::error_code error;
         if(fs::equivalent(".",data/"files",error)) return {nullptr,(data/"files"/path).string()};
     }
-    return path_of(name);
+    return mapped;
 }
 
 struct FileView {
@@ -84,7 +99,7 @@ struct FileView {
 bool view(const char* path,FileView& bytes,bool metadata_only=false) {
     std::string_view p(path);
     if(preferences.active() && p.ends_with("GlobalBasicSettings_13.xml")) {
-        bytes.settings = preferences.view(settings_path(path).c_str());
+        bytes.settings = preferences.view_native(settings_path(path).c_str());
         if(bytes.settings) {
             bytes.data = bytes.settings->data();
             bytes.size = bytes.settings->size();
@@ -235,8 +250,9 @@ void* media(std::string_view n){
 }
 }
 void stain_configure(const char* files){
-    data=fs::path(files).parent_path();
-    preferences.configure(files, stain::framerate::target());
+    auto directory=preference_name(files);
+    data=directory.parent_path();
+    preferences.configure(directory, stain::framerate::target());
     assets_root=(fs::path(getenv("STAIN_PACKAGE"))/"resources/").string();
 }
 void* stain_resolve(const char*,const char* name){

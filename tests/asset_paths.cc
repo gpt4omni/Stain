@@ -68,7 +68,8 @@ int main() {
     auto original = fs::current_path();
     fs::current_path(files);
     assert(setenv("STAIN_FPS_TARGET", "144", 1) == 0);
-    stain_configure(files.c_str());
+    // A trailing separator belongs to the directory, not a child of files.
+    stain_configure((root / ".//files//").c_str());
 
     // Earlier readers retain the raw bytes when the renderer selects a GPU.
     constexpr auto sky = "android/textures/sky/test.tex";
@@ -170,7 +171,10 @@ int main() {
     };
     unsigned volume = 0;
     for (auto path : {files / relative, "/data/data/com.roblox.client/files" / relative,
-                      "/data/user/0/com.roblox.client/files" / relative, relative, "." / relative}) {
+                      "/data/user/0/com.roblox.client/files" / relative, relative, "." / relative,
+                      fs::path(".//./appData//GlobalBasicSettings_13.xml"),
+                      files / "appData/./GlobalBasicSettings_13.xml",
+                      fs::path("/data/data/com.roblox.client/files//appData/GlobalBasicSettings_13.xml")}) {
         auto pending = path.string() + ".RBX01234567";
         auto xml = settings("144", ++volume);
         int fd = open_file(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -185,6 +189,14 @@ int main() {
         assert(fd >= 0 && read(fd, bytes, sizeof bytes) == ssize_t(xml.size()) && close(fd) == 0);
         assert(std::string_view(bytes, xml.size()) == xml);
     }
+
+    // A parent component can refer to another directory through a symlink.
+    fs::create_directories(root / "alternate/appData");
+    fs::create_directory(root / "alternate/nested");
+    fs::create_directory_symlink(root / "alternate/nested", "via-link");
+    std::ofstream(root / "alternate" / relative) << "other";
+    assert(info("via-link/../appData//GlobalBasicSettings_13.xml", &mapped) == 0);
+    assert(mapped.st_size == 5);
 
     auto expect_asset = [&](const fs::path& path) {
         const auto p = path.c_str();
