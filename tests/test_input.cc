@@ -614,6 +614,7 @@ void game_keys() {
 
     // Disconnect one keyboard mid-chord. Keep the other keyboard's hold
     // and modifier state, even when a later key up has an aggregate ID.
+    e = {};
     e.key.which = 1;
     e.key.scancode = SDL_SCANCODE_LSHIFT;
     e.key.mod = SDL_KMOD_LSHIFT | SDL_KMOD_NUM;
@@ -635,6 +636,26 @@ void game_keys() {
     e.key.mod = 0;
     send(e, SDL_EVENT_KEY_UP, &api);
     CHECK(!held[SDL_SCANCODE_RCTRL]);
+
+    // Caps remapped to Ctrl and the real Ctrl can assert the same side.
+    // Their keyboard IDs still matter while editing consumes both keys.
+    e.key.which = 1;
+    e.key.scancode = SDL_SCANCODE_CAPSLOCK;
+    e.key.key = SDLK_LCTRL;
+    e.key.mod = SDL_KMOD_LCTRL | SDL_KMOD_NUM;
+    send(e, SDL_EVENT_KEY_DOWN, &api, true);
+    e.key.which = 2;
+    e.key.scancode = SDL_SCANCODE_LCTRL;
+    send(e, SDL_EVENT_KEY_DOWN, &api, true);
+    unplug.kdevice.which = 2;
+    send(unplug, SDL_EVENT_KEYBOARD_REMOVED, &api);
+    send(move, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(motion_meta == 0x203000);
+    unplug.kdevice.which = 1;
+    send(unplug, SDL_EVENT_KEYBOARD_REMOVED, &api);
+    send(move, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(motion_meta == 0x200000);
+    e = {};
 
     // A new device can use the key immediately after an editor's keyboard
     // disconnects without delivering its final up.

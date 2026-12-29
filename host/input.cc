@@ -116,15 +116,24 @@ KeyCode keycode(SDL_Scancode sc) {
 }
 
 constexpr struct {
-    SDL_Scancode scancode;
+    SDL_Keycode key;
     SDL_Keymod mask;
     jint meta;
 } modifier_keys[] = {
-    {SDL_SCANCODE_LSHIFT, SDL_KMOD_LSHIFT, 0x41}, {SDL_SCANCODE_RSHIFT, SDL_KMOD_RSHIFT, 0x81},
-    {SDL_SCANCODE_LALT, SDL_KMOD_LALT, 0x12}, {SDL_SCANCODE_RALT, SDL_KMOD_RALT, 0x22},
-    {SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, 0x3000}, {SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL, 0x5000},
-    {SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, 0x30000}, {SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, 0x50000},
+    {SDLK_LSHIFT, SDL_KMOD_LSHIFT, 0x41}, {SDLK_RSHIFT, SDL_KMOD_RSHIFT, 0x81},
+    {SDLK_LALT, SDL_KMOD_LALT, 0x12}, {SDLK_RALT, SDL_KMOD_RALT, 0x22},
+    {SDLK_LCTRL, SDL_KMOD_LCTRL, 0x3000}, {SDLK_RCTRL, SDL_KMOD_RCTRL, 0x5000},
+    {SDLK_LGUI, SDL_KMOD_LGUI, 0x30000}, {SDLK_RGUI, SDL_KMOD_RGUI, 0x50000},
 };
+
+SDL_Keymod key_modifier(const SDL_KeyboardEvent& e) {
+    // Modifier metadata follows the layout, even though gameplay uses
+    // physical keys. A remapped Caps Lock can be another left Ctrl.
+    auto key = e.key ? e.key : SDL_SCANCODE_TO_KEYCODE(e.scancode);
+    for (const auto& m : modifier_keys)
+        if (key == m.key) return m.mask;
+    return 0;
+}
 
 jint meta_state(SDL_Keymod mod) {
     jint meta = 0;
@@ -140,6 +149,7 @@ struct HeldKey {
     enum Route { Idle, Bootstrap, Fallback, Direct, Editor } route;
     SDL_KeyboardID keyboard;
     jint repeats;
+    SDL_Keymod modifier;
     jlong down;
 };
 struct Pointer {
@@ -266,7 +276,7 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
         auto route = HeldKey::Bootstrap;
         if (ime_consumed) route = HeldKey::Editor;
         else if (target.direct) route = target.direct->key ? HeldKey::Direct : HeldKey::Fallback;
-        key = {route, e.which, 0, target.time};
+        key = {route, e.which, 0, key_modifier(e), target.time};
     } else if (down) {
         // Gameplay needs a single press even if GameActivity handles it.
         // Bootstrap and the text editor still receive desktop repeats.
@@ -290,8 +300,12 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
 void cancel_keys(const Target& target, SDL_KeyboardID which = 0) {
     if (!which) modifiers = 0;
     else {
-        for (const auto& m : modifier_keys)
-            if (keys[m.scancode].keyboard == which) modifiers &= ~m.mask;
+        SDL_Keymod removed = 0, remaining = 0;
+        for (const auto& key : keys) {
+            if (key.keyboard == which) removed |= key.modifier;
+            else remaining |= key.modifier;
+        }
+        modifiers &= ~(removed & ~remaining);
     }
     for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) {
         auto& key = keys[i];
