@@ -128,13 +128,16 @@ error. Read them with `stain report`.
 | `asset_lookup_normalized` | True if a package asset lookup missed the literal path and succeeded after path normalization during the join. This includes metadata checks. `null` means no such success was observed. |
 | `join_duration_ms` | Whole milliseconds from the start callback to the first accepted load, leave, stop or error. Null before a result. A later exit preserves the initial duration. |
 | `join_outcome` | First result for the attempt. An accepted load gives `loaded`, a leave or stop gives `left`, and an error gives `failed`. It stays `null` until the first result. |
+| `join_saved` | True if the meter saved the latest gameplay window for this attempt to `game.json`. Remains true after an ordinary leave and resets on the next join. |
 
 For example, a load followed immediately by a leave gives `join_outcome`
 of `loaded` and `join_status` of `left`. These callbacks can occur before
 two successful presentations, in which case the attempt produced no
-gameplay sample. If the latest timing window still shows a stale `startup`
-or `joining` sample, `stain report game` warns before printing an older
-archive.
+gameplay sample. When `join_saved` is false after that leave,
+`stain report game` warns before printing an older archive. The live timing
+window may already show a new menu or still describe a previous game.
+A failed attempt to replace `game.json` also sets `join_saved` to false
+until a checkpoint saves the latest gameplay window.
 
 The observations contain no arguments, names, addresses or error codes.
 Other work in the same process can set them during a join. A null resource

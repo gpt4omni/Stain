@@ -67,6 +67,7 @@ struct Window {
     uint32_t peak_us{};
     Clock::time_point peak_end{};
     Phase phase{};
+    unsigned attempt{};
     Display display{};
 };
 
@@ -126,13 +127,14 @@ struct Report {
     StainFrameState last_status{};
     Sample last_sample{};
     Buffers last_buffers{};
+    bool last_saved{};
 
     void publish(const Window& window, stain::join::Snapshot snapshot, Sample sample,
-                 const Buffers& sizes = {}) {
+                 const Buffers& sizes = {}, bool join_saved = false) {
         const auto status = snapshot.status;
         if (path.empty() || !window.total ||
             (written == window.total && status == last_status && sample == last_sample &&
-             sizes == last_buffers)) return;
+             sizes == last_buffers && join_saved == last_saved)) return;
         const auto& d = window.display;
         // Both reports run on the UI thread. A completed window is immutable
         // until its total advances, even if join status or geometry changes.
@@ -152,9 +154,9 @@ struct Report {
         static constexpr char format[] =
             ",\"network_query\":%s,\"network_unsupported\":%s,\"resolver_called\":%s,\"resolver_failed\":%s"
             ",\"resources_unsupported\":%s,\"window_unsupported\":%s,\"asset_lookup_normalized\":%s"
-            ",\"join_duration_ms\":%s,\"join_outcome\":%s";
-        // Seven flags, a 20-digit uint64_t and a quoted outcome. sizeof includes the terminator.
-        char observations[sizeof format + 7 * 5 + 20 + 9]{};
+            ",\"join_duration_ms\":%s,\"join_outcome\":%s,\"join_saved\":%s";
+        // Eight flags, a 20-digit uint64_t and a quoted outcome. sizeof includes the terminator.
+        char observations[sizeof format + 8 * 5 + 20 + 9]{};
         if (sample != Sample::Archived && stain::join::enabled) {
             using namespace stain::join;
             auto seen = [&](Flag bit, const char* absent = "false") {
@@ -165,7 +167,7 @@ struct Report {
             snprintf(observations, sizeof observations, format,
                 seen(Network), seen(Unsupported), seen(Resolver), seen(Failed),
                 seen(Resources, "null"), seen(stain::join::Window, "null"), seen(AssetNormalized, "null"),
-                duration.c_str(), outcome.c_str());
+                duration.c_str(), outcome.c_str(), join_saved ? "true" : "false");
         }
         char geometry[256]{};
         if (sizes.target.render_width > 0 && sizes.target.render_height > 0) {
@@ -212,6 +214,7 @@ struct Report {
             last_status = status;
             last_sample = sample;
             last_buffers = sizes;
+            last_saved = join_saved;
         } else {
             unlink(tmp.c_str());
         }
@@ -309,6 +312,7 @@ unsigned long long stain_frames() {
     if (stain::profile::enabled()) stain::profile::interval(sample, now);
     window.intervals = ++intervals;
     window.phase = current.phase;
+    window.attempt = current.attempt;
     window.display = *display;
     window.total = total;
 }
@@ -336,8 +340,6 @@ void stain_present() {
         std::lock_guard guard(sampling);
         outside = other;
         inside = game;
-        snapshot = stain::join::snapshot();
-        checked_state = snapshot.status;
         last_present = previous;
         // A window can move to another monitor and back while presentation
         // is paused. Discard the old baseline if we observed the change.
@@ -350,6 +352,9 @@ void stain_present() {
             previous_display.reset();
             intervals = 0;
         }
+        auto checkpoint = stain::join::checkpoint(finish);
+        snapshot = checkpoint.snapshot;
+        checked_state = snapshot.status;
         // An attempt can start and load between presents. After the first
         // present in a new window, intervals stays zero until the second.
         // Match the live terminal during a pause. Keep the timing baseline
@@ -357,7 +362,7 @@ void stain_present() {
         current = intervals && previous_state.phase == snapshot.status.phase &&
                   previous_state.attempt == snapshot.status.attempt &&
                   (!stain_meter_present || now - last_present < std::chrono::seconds(1));
-        if (stain::profile::cut(finish)) {
+        if (checkpoint.profile_ready) {
             auto phase = snapshot.status.phase;
             trace = {stain_frames(), first_present_ms, sizes.target.render_width, sizes.target.render_height,
                      label(phase), phase == Phase::Game, join_status(phase), snapshot.duration_ms,
@@ -380,8 +385,12 @@ void stain_present() {
     // An exit can arrive after the last present. Preserve the measured phase
     // while reporting the current outcome, even if no further frames arrive.
     const auto& window = inside.total > outside.total ? inside : outside;
-    latest.publish(window, snapshot, current ? Sample::Current : Sample::Previous, sizes);
+    // Publish the archive first. A fast exit or failed replacement can
+    // leave an older game on disk even when the menu sample is fresh.
     gameplay.publish(inside, {{Phase::Game}, {}}, Sample::Archived);
+    const bool saved = inside.total && inside.attempt == snapshot.status.attempt &&
+                       gameplay.written == inside.total;
+    latest.publish(window, snapshot, current ? Sample::Current : Sample::Previous, sizes, saved);
     if (terminal) {
         bool fresh = current && latest.written == window.total;
         show_meter(snapshot.status.phase, sizes.target, fresh ? latest.fps : 0, finish);

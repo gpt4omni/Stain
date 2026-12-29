@@ -21,6 +21,7 @@ int render_width = 1280, output_width = 1920;
 unsigned display_reads;
 unsigned revision;
 bool change_during_read;
+bool load_during_read;
 
 void transition(StainFrameState next) {
     auto previous = state.load();
@@ -65,6 +66,7 @@ std::string check(const fs::path& path, const std::string& phase, int total, int
         assert(json.find("asset_lookup_normalized") == std::string::npos);
         assert(json.find("join_duration_ms") == std::string::npos);
         assert(json.find("join_outcome") == std::string::npos);
+        assert(json.find("join_saved") == std::string::npos);
     }
     assert(json.find("\"total_frames\":" + std::to_string(total) + ",") != std::string::npos);
     assert(json.find("\"frames\":" + std::to_string(intervals) + ",") != std::string::npos);
@@ -189,6 +191,8 @@ void check_reconnects(const fs::path& frames, const fs::path& game) {
             auto duration = number(latest, "join_duration_ms");
             assert(latest.find("\"join_status\":\"loaded\"") != std::string::npos);
             assert(latest.find("\"join_outcome\":\"loaded\"") != std::string::npos);
+            const char* sampled = loaded == 2 ? "\"join_saved\":true" : "\"join_saved\":false";
+            assert(latest.find(sampled) != std::string::npos);
             if (loaded == 2) archived = check(game, "game", total, 1);
             else assert(read_report(game) == archived);
 
@@ -202,6 +206,11 @@ void check_reconnects(const fs::path& frames, const fs::path& game) {
             assert(ended.find("\"join_status\":\"failed\"") != std::string::npos);
             assert(ended.find("\"join_outcome\":\"loaded\"") != std::string::npos);
             assert(number(ended, "join_duration_ms") == duration);
+            assert(ended.find(sampled) != std::string::npos);
+            present();
+            present();
+            stain_checkpoint(true);
+            assert(check(frames, "menu", stain_frames(), 1).find(sampled) != std::string::npos);
             assert(read_report(game) == archived);
 
             // Seed a measured game for the next rapid reconnect.
@@ -232,6 +241,10 @@ void stain_display_pixels(int* w, int* h) {
 void stain_display_output_pixels(int* w, int* h) {
     ++display_reads;
     if (change_during_read) revision += 2;
+    if (load_during_read) {
+        load_during_read = false;
+        transition({Phase::Game, 0, state.load().attempt});
+    }
     *w = output_width;
     *h = 1080;
 }
@@ -486,14 +499,37 @@ int main(int argc, char** argv) {
         stain_checkpoint(true);
         assert(number(check(game, "game", stain_frames(), 1), "run_game_over_100ms") >= prior_gaps + 1);
         check_reconnects(frames, game);
+        // Simulate an unsuccessful archive replacement. A retry without
+        // another present must refresh both the archive and the live flag.
+        auto saved = game.parent_path() / "previous-game.json";
+        fs::rename(game, saved);
+        assert(fs::create_directory(game));
+        present();
+        stain_checkpoint(true);
+        assert(read_report(frames).find("\"join_saved\":false") != std::string::npos);
+        assert(fs::remove(game));
+        fs::rename(saved, game);
+        stain_checkpoint(true);
+        assert(read_report(frames).find("\"join_saved\":true") != std::string::npos);
+        assert(number(read_report(game), "total_frames") == stain_frames());
         assert(number(read_report(game), "run_game_over_100ms") >= prior_gaps + 1);
         check_buffers(frames);
+        // A join can finish while the UI reads the display. Its outcome
+        // must accompany the completed profile span at this checkpoint.
+        transition({Phase::Joining, 0, state.load().attempt + 1});
+        present();
+        present();
+        load_during_read = true;
+        stain_checkpoint(true);
+        auto loaded = check(frames, "joining", stain_frames(), 1, false);
+        assert(loaded.find("\"join_status\":\"loaded\"") != std::string::npos);
         // A row may cover several transitions. Reporting still accounts for
         // every successful present and mismatched buffer exactly once.
         std::ifstream stream(trace);
-        std::string line;
+        std::string line, last;
         uint64_t total = 0, mismatches = 0, egl = 0;
         while (std::getline(stream, line)) {
+            last = line;
             total += number(line, "presents");
             assert(number(line, "presents") == number(line, "vulkan_presents") + number(line, "egl_presents"));
             egl += number(line, "egl_presents");
@@ -511,6 +547,8 @@ int main(int argc, char** argv) {
             assert(number(line, "first_present_ms") <= number(line, "elapsed_ms"));
         }
         assert(total == stain_frames() && mismatches == 1 && egl == 2);
+        assert(last.find("\"join_status\":\"loaded\"") != std::string::npos);
+        assert(last.find("\"join\":{\"count\":1,") != std::string::npos);
         fs::remove(trace);
         fs::remove(game);
     } else {

@@ -195,6 +195,23 @@ cmp output "$root/game.json"
 grep -q 'before a gameplay sample' message
 grep -q 'last confirmed gameplay sample' message
 
+# The latest game ended too quickly to replace an earlier game archive.
+# Keep the JSON output consumable and report the mismatched attempt on stderr.
+for saved in false true; do
+    printf '{"phase":"menu","game_loaded":false,"join_status":"left","join_outcome":"loaded","sample_current":true,"join_saved":%s}\n' "$saved" >"$root/frames.json"
+    ./stain report game >output 2>message
+    cmp output "$root/game.json"
+    if [[ $saved == true ]]; then
+        [[ ! -s message ]]
+    else
+        grep -q 'no up-to-date saved timing sample' message
+        grep -q 'last confirmed gameplay sample' message
+    fi
+    ./stain report >output 2>message
+    cmp output "$root/frames.json"
+    [[ ! -s message ]]
+done
+
 # Interrupt a new run before any interval completes. The old live report
 # disappears, and the archived sample is identified on stderr only.
 echo '{"phase":"game","game_loaded":true,"join_status":"loaded","sample_current":true}' >"$root/frames.json"

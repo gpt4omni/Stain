@@ -65,12 +65,26 @@ inline bool transition(StainFrameState& expected, StainFrameState next) {
     return true;
 }
 
-inline Snapshot snapshot() {
-    if (!enabled) return {state.load(), std::nullopt};
-    std::lock_guard guard(timing_mutex);
+inline Snapshot snapshot_locked() {
     auto current = state.load();
-    if (!current.attempt) return {current, std::nullopt};
+    if (!enabled || !current.attempt) return {current, std::nullopt};
     return {current, timing.duration_ms, timing.outcome};
+}
+
+inline Snapshot snapshot() {
+    std::lock_guard guard(timing_mutex);
+    return snapshot_locked();
+}
+
+// The meter holds its sampling lock. Capture a completed join and its
+// profile span in the same reporting interval, even on a worker callback.
+struct Checkpoint {
+    Snapshot snapshot;
+    bool profile_ready{};
+};
+inline Checkpoint checkpoint(bool finish) {
+    std::lock_guard guard(timing_mutex);
+    return {snapshot_locked(), profile::cut(finish)};
 }
 
 // Bind a possible failure to the attempt in which the call began. Never

@@ -47,6 +47,7 @@ priv struct MeterStatus {
     join_status: str,
     sample_current: Option<bool>,
     join_outcome: Option<str>,
+    join_saved: Option<bool>,
 }
 
 // frames.json can retain the last measured phase after a later exit callback.
@@ -69,8 +70,10 @@ priv fn meter_notice(latest: str, archived: bool) -> str {
         if loaded { return "The game loaded, then exited with an error (join_status=failed)." }
         return "The latest meter report records an exit with an error (join_status=failed)."
     }
-    // A menu window can follow ordinary play. A startup or joining window
-    // still visible after a load and leave predates that game's first interval.
+    if archived && loaded && sample.join_saved is .Some(false) {
+        return "The latest game has no up-to-date saved timing sample."
+    }
+    // On older meters only a stale joining or startup window is conclusive.
     if archived && loaded && sample.join_status == "left" && !sample.game_loaded &&
         (sample.phase == "joining" || sample.phase == "startup") && sample.sample_current is .Some(false) {
         return "The game loaded, then ended before a gameplay sample was recorded (join_status=left)."

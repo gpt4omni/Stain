@@ -119,6 +119,17 @@ test "a quick leave can precede the first gameplay interval" {
     assert meter_notice(left, false).is_empty()
 }
 
+test "a new load and leave can keep a prior game or return to a fresh menu" {
+    let game = "{\"phase\":\"game\",\"game_loaded\":true,\"join_status\":\"left\",\"join_outcome\":\"loaded\",\"sample_current\":false,\"join_saved\":false}"
+    let menu = "{\"phase\":\"menu\",\"game_loaded\":false,\"join_status\":\"left\",\"join_outcome\":\"loaded\",\"sample_current\":true,\"join_saved\":false}"
+    let playing = game.replace("left", "loaded").replace("current\":false", "current\":true")
+    for latest in [game, menu, playing] {
+        assert meter_notice(latest, true).contains("no up-to-date")
+        assert meter_notice(latest.replace("saved\":false", "saved\":true"), true).is_empty()
+        assert meter_notice(latest, false).is_empty()
+    }
+}
+
 test "frame targets and scale can be combined in either order" {
     for command in ["play", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--fps", "30"])
