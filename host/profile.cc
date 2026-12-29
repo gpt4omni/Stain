@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <locale>
 #include <mutex>
+#include <sched.h>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -63,6 +64,31 @@ struct BudgetTimes {
         beyond_twice_us += us - std::min(us, 2 * budget);
     }
 };
+struct Schedule {
+    const char* policy{};
+    int priority{};
+};
+
+// Sample the calling thread, which can differ from the one writing the report.
+// These queries are read-only and never store a thread ID.
+Schedule present_schedule() noexcept {
+    int policy = sched_getscheduler(0);
+    if (policy < 0) return {};
+    policy &= ~SCHED_RESET_ON_FORK;
+    switch (policy) {
+    case SCHED_OTHER: return {"other"};
+    case SCHED_BATCH: return {"batch"};
+    case SCHED_IDLE: return {"idle"};
+    case SCHED_FIFO:
+    case SCHED_RR: {
+        sched_param param{};
+        if (sched_getparam(0, &param) != 0 || param.sched_priority <= 0) return {};
+        return {policy == SCHED_FIFO ? "fifo" : "rr", param.sched_priority};
+    }
+    default: return {};
+    }
+}
+
 struct Frames {
     // At 4,000 FPS a late checkpoint can exhaust 4,096 entries in
     // 1.024 seconds. Keep two seconds of intervals before clipping ranks.
@@ -73,6 +99,7 @@ struct Frames {
     Clock::time_point max_end{};
     uint64_t overflow_over_target{}, overflow_over_60hz{};
     BudgetTimes overflow_times;
+    Schedule schedule;
 };
 Frames batches[2];
 Frames* current = &batches[0];
@@ -157,6 +184,7 @@ void start(const char* build_code) {
 void set_display(Backend system) { backend = system; }
 
 void interval(uint32_t us, Clock::time_point completion) noexcept {
+    if (!current->count) current->schedule = present_schedule();
     // Keep the first occurrence on ties and the true maximum on overflow.
     // Reuse the meter's completion timestamp. Never read another clock here.
     if (us > current->max_us) {
@@ -187,6 +215,7 @@ bool cut(bool finish) noexcept {
     stage_batch.store(current - batches, std::memory_order_relaxed);
     ready->untimed_polls = detail::untimed_polls.exchange(0, std::memory_order_relaxed);
     current->count = current->overflow = current->mismatches = 0;
+    current->schedule = {};
     current->max_us = 0;
     current->max_end = {};
     current->overflow_over_target = current->overflow_over_60hz = 0;
@@ -261,6 +290,9 @@ void publish(const Snapshot& snapshot) {
     if (hz > 0 && busy && last_busy && *busy >= *last_busy)
         json << (*busy - *last_busy) * 1000. / hz;
     else json << "null";
+    if (auto s = ready->schedule; s.policy)
+        json << ",\"present_policy\":\"" << s.policy << "\",\"present_priority\":" << s.priority;
+    else json << ",\"present_policy\":null,\"present_priority\":null";
     json << ",\"voluntary_cs\":" << usage.ru_nvcsw - last_usage.ru_nvcsw
          << ",\"involuntary_cs\":" << usage.ru_nivcsw - last_usage.ru_nivcsw
          << ",\"rss_mib\":";

@@ -199,6 +199,22 @@ class Analysis(unittest.TestCase):
         older = self.save("2.jsonl", sample(), first, sample(max_ms=1500))
         self.assertNotIn("Longest frame ended", self.output(older))
 
+    def test_presenter_scheduling_uses_recognized_gameplay_samples(self):
+        menu = sample(False, present_policy="batch", present_priority=0)
+        rt = sample(present_policy="fifo", present_priority=99)
+        normal = sample(present_policy="other", present_priority=0)
+        a = self.save("a.jsonl", menu, normal, rt, rt)
+        b = self.save("b.jsonl", normal, normal)
+        self.assertEqual(analyze.read(a).schedules, {("fifo", 99): 2})
+        self.assertIn("SCHED_FIFO 99 × 2", self.output(a))
+        self.assertIn("different scheduling policies", self.output(a, b))
+        self.assertNotIn("different scheduling policies", self.output(b, b))
+        for policy, priority in [("unknown", 0), ("fifo", 0), ("rr", 100), ("other", 2),
+                                 ("rr", True), ("rr", "2"), ([], 0), (None, None)]:
+            c = self.save("c.jsonl", normal, sample(present_policy=policy, present_priority=priority))
+            self.assertNotIn("Presenter scheduling", self.output(c))
+            self.assertNotIn("different scheduling policies", self.output(a, c))
+
     def test_presentations_by_graphics_api_are_gameplay_only(self):
         menu = sample(False, egl_presents=100)
         vk = sample(vulkan_presents=100, egl_presents=0)

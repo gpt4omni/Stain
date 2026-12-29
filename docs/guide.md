@@ -247,7 +247,11 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   busy on average, including Stain. Compare this with **Process** to spot
   competing workloads. The profiler reads no other process names or IDs.
   A comparison includes machine load only when both runs have complete
-  measurements. GPU activity is optional.
+  measurements. **Presenter scheduling samples** shows the Linux scheduling
+  policy and priority of the thread that completed the first measured frame
+  interval in each reporting period. The count after × is the number of
+  observations. Compare runs with the same policy when possible.
+  These observations never change scheduling. GPU activity is optional.
   A device-wide reading includes other applications. If GPU activity is high,
   try reducing the scale and check both frame times and readability.
 - Stage timings include waits and may overlap. For example, the activity tick

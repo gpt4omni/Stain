@@ -74,6 +74,7 @@ class Run:
     backends: set = field(default_factory=set)
     missing_backend: bool = False
     presenters: dict = field(default_factory=dict)
+    schedules: dict = field(default_factory=dict)
     times: dict = field(default_factory=lambda: {k: [] for k in ("p50_ms", "p95_ms", "p99_ms")})
     work: dict = field(default_factory=dict)
     total: dict = field(default_factory=dict)
@@ -129,6 +130,13 @@ class Run:
                 known += count
         if known > frames:
             raise ValueError("graphics API counts exceed the number of presentations")
+        policy, priority = row.get("present_policy"), row.get("present_priority")
+        if frames and type(priority) is int and (
+            (policy in ("other", "idle", "batch") and priority == 0)
+            or (policy in ("fifo", "rr") and 1 <= priority <= 99)
+        ):
+            key = (policy, priority)
+            self.schedules[key] = self.schedules.get(key, 0) + 1
         self.switches += number(row["involuntary_cs"])
         self.dropped += number(row["frame_overflow"])
         if "frames_over_60hz" in row:
@@ -288,6 +296,10 @@ def report(path, run):
         if unknown:
             counts["Unknown"] = unknown
         print("Game presents   " + "   ".join(f"{api} {n:,}" for api, n in counts.items()))
+    if run.schedules:
+        print("Presenter scheduling samples   " + "   ".join(
+            f"SCHED_{policy.upper()} {priority} × {n:,}"
+            for (policy, priority), n in sorted(run.schedules.items())))
     if run.work.get("display_resize", Stage()).calls:
         print("The window changed during gameplay. Sizes are snapshots. Timing can omit gaps across a resize.")
     print("Median interval percentiles   " + "   ".join(
@@ -358,6 +370,8 @@ def compare(before, after):
     if (before.presenters.keys() != after.presenters.keys() or len(before.presenters) != 1
             or any(sum(run.presenters.values()) != run.frames for run in (before, after))):
         print("Graphics APIs differ, changed during play or are unknown. Compare runs using the same API.")
+    if before.schedules and after.schedules and before.schedules.keys() != after.schedules.keys():
+        print("Presentation threads used different scheduling policies or priorities.")
     if before.target != after.target or before.target is None:
         print("Frame targets differ or are unknown. The cap can change measured FPS.")
     for metric, get in (("FPS", lambda r: r.fps),

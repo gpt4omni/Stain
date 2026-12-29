@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <sched.h>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -95,6 +96,7 @@ int main() {
     std::ifstream file(path);
     auto first = row(file);
     check_interval(first.get(), 0, 0);
+    assert(!field(first.get(), "present_policy") && !field(first.get(), "present_priority"));
     assert(!field(first.get(), "display_backend"));
     assert(!field(first.get(), "applied_scale_pct"));
     assert(!number(first.get(), "logical_width") && !number(first.get(), "output_height"));
@@ -152,6 +154,11 @@ int main() {
     auto game = row(file);
     assert(std::string(json_object_get_string(field(game.get(), "display_backend"))) == "wayland");
     check_interval(game.get(), 101, 101);
+    if (sched_getscheduler(0) == SCHED_OTHER) {
+        assert(json_object_is_type(field(game.get(), "present_policy"), json_type_string));
+        assert(std::string(json_object_get_string(field(game.get(), "present_policy"))) == "other");
+        assert(number(game.get(), "present_priority") == 0);
+    }
     assert(number(game.get(), "first_present_ms") == .25 && number(game.get(), "join_duration_ms") == 73);
     assert(number(game.get(), "render_width") == 1920 && number(game.get(), "render_height") == 1080);
     assert(number(game.get(), "logical_width") == 1280 && number(game.get(), "logical_height") == 720);
@@ -233,6 +240,7 @@ int main() {
     assert(cut(true));
     publish(snapshot);
     auto empty = row(file);
+    assert(!field(empty.get(), "present_policy") && !field(empty.get(), "present_priority"));
     assert(!field(empty.get(), "max_frame_end_ms") && number(empty.get(), "present_age_ms") >= 0);
     check_budget(empty.get(), 0, 0, 0);
     assert(file.peek() == EOF);
