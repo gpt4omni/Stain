@@ -52,6 +52,8 @@ class Run:
     rss: float | None = None
     wall: float = 0
     cpu: float = 0
+    machine_wall: float = 0
+    machine_cpu: float = 0
     ui_wall: float = 0
     ui_cpu: float = 0
     frames: int = 0
@@ -108,6 +110,9 @@ class Run:
             return
         self.wall += interval
         self.cpu += number(row["user_ms"]) + number(row["system_ms"])
+        if row.get("machine_busy_ms") is not None:
+            self.machine_wall += interval
+            self.machine_cpu += number(row["machine_busy_ms"])
         # Older profiles and failed thread samples have no usable CPU pair.
         if row.get("ui_user_ms") is not None and row.get("ui_system_ms") is not None:
             self.ui_wall += interval
@@ -171,6 +176,10 @@ class Run:
     @property
     def cores(self):
         return self.cpu / self.wall if self.wall else None
+
+    @property
+    def machine_cores(self):
+        return self.machine_cpu / self.machine_wall if self.machine_wall else None
 
     @property
     def ui_cores(self):
@@ -301,6 +310,9 @@ def report(path, run):
                       f"(includes {run.excess_twice_us/n:.2f} µs beyond twice the budget)   "
                       f"Mean spare time {run.spare_us/n:.2f} µs")
     print(f"Process   {run.cores:.2f} CPU cores   {run.switches*1000/run.wall:.0f} involuntary switches/s")
+    if run.machine_wall:
+        print(f"Whole machine   {run.machine_cores:.2f} busy CPU cores including Stain"
+              f"   {run.machine_wall/1000:.2f} s measured")
     if run.ui_wall:
         detail = ""
         if run.frames and run.ui_wall == run.wall:
@@ -352,6 +364,7 @@ def compare(before, after):
                         ("Median p99 ms", lambda r: r.typical("p99_ms")),
                         ("Present ms", lambda r: r.work.get("present", Stage()).mean_ms),
                         ("CPU cores", lambda r: r.cores),
+                        ("Machine cores", lambda r: r.machine_cores if r.machine_wall == r.wall else None),
                         ("Main CPU cores", lambda r: r.ui_cores if r.ui_wall == r.wall else None),
                         ("CPU ms/frame", lambda r: r.cpu / r.frames if r.frames else None)):
         a, b = get(before), get(after)

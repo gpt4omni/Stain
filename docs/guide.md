@@ -242,7 +242,12 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   A 400 µs frame offsets that with 100 µs to spare. A pause counts when
   the next successful presentation completes it. Use gameplay FPS for
   throughput because timing can omit intervals across transitions.
-  The main thread's CPU time is part of the process total. GPU activity is optional.
+  The main thread's CPU time is part of the process total. When Linux exposes
+  aggregate CPU counters, **Whole machine** shows how many CPU cores were
+  busy on average, including Stain. Compare this with **Process** to spot
+  competing workloads. The profiler reads no other process names or IDs.
+  A comparison includes machine load only when both runs have complete
+  measurements. GPU activity is optional.
   A device-wide reading includes other applications. If GPU activity is high,
   try reducing the scale and check both frame times and readability.
 - Stage timings include waits and may overlap. For example, the activity tick

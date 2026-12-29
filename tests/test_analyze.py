@@ -133,6 +133,22 @@ class Analysis(unittest.TestCase):
         self.assertNotIn("Mean present call", self.output(missing))
         self.assertNotIn("Present ms", self.output(second, missing))
 
+    def test_machine_load_uses_measured_intervals_including_stalls(self):
+        busy = sample(machine_busy_ms=4000)
+        stalled = sample(presents=0, interval_ms=2000, machine_busy_ms=17000)
+        full = self.save("1.jsonl", sample(machine_busy_ms=100), busy, stalled)
+        self.assertEqual(analyze.read(full).machine_cores, 7)
+        self.assertIn("Whole machine   7.00 busy CPU cores including Stain   3.00 s measured",
+                      self.output(full))
+        partial = self.save("2.jsonl", sample(), busy, sample(machine_busy_ms=None), sample())
+        self.assertEqual(analyze.read(partial).machine_cores, 4)
+        self.assertNotIn("Machine cores", self.output(partial, full))
+        old = self.save("3.jsonl", sample(), sample())
+        self.assertNotIn("Whole machine", self.output(old))
+        zero = self.save("4.jsonl", sample(), sample(machine_busy_ms=0))
+        line = next(s for s in self.output(zero, full).splitlines() if s.startswith("Machine cores"))
+        self.assertEqual(line.split(), ["Machine", "cores", "0.000", "→", "7.000"])
+
     def test_main_thread_cpu_uses_only_measured_gameplay_time(self):
         file = self.save("1.jsonl", sample(ui_user_ms=900, ui_system_ms=50),
                          sample(ui_user_ms=180, ui_system_ms=20),
@@ -299,7 +315,7 @@ class Analysis(unittest.TestCase):
             self.output()
         for row in (sample(schema=2), sample(interval_ms=-1), sample(interval_ms=0),
                     sample(False, interval_ms=0), sample(ui_user_ms=-1, ui_system_ms=1),
-                    sample(p99_ms=float("nan")), {}):
+                    sample(machine_busy_ms=-1), sample(p99_ms=float("nan")), {}):
             with self.assertRaises(SystemExit):
                 self.output(self.save("1.jsonl", sample(), row))
 

@@ -51,6 +51,7 @@ void check_interval(json_object* report, uint64_t presents, uint64_t total) {
     assert(number(report, "presents") == presents && number(report, "total_frames") == total);
     assert(std::abs(number(report, "fps") - presents * 1000. / wall) <= .000001);
     assert(number(report, "user_ms") >= 0 && number(report, "system_ms") >= 0);
+    if (field(report, "machine_busy_ms")) assert(number(report, "machine_busy_ms") >= 0);
     assert(number(report, "ui_user_ms") >= 0 && number(report, "ui_system_ms") >= 0);
     assert(number(report, "voluntary_cs") >= 0 && number(report, "involuntary_cs") >= 0);
     if (field(report, "rss_mib")) assert(number(report, "rss_mib") > 0);

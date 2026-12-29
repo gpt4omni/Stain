@@ -87,6 +87,20 @@ Clock::time_point origin, previous, end;
 uint64_t previous_total{};
 rusage last_usage{};
 std::optional<rusage> last_ui;
+std::optional<uint64_t> last_busy;
+
+// Read one aggregate CPU line per checkpoint. No process names or IDs.
+// User and nice already include guest time. Exclude idle, iowait and steal.
+std::optional<uint64_t> machine_busy_ticks() {
+    FILE* file = fopen("/proc/stat", "re");
+    if (!file) return {};
+    unsigned long long user, nice, system, idle, wait, irq, softirq;
+    int fields = fscanf(file, "cpu %llu %llu %llu %llu %llu %llu %llu",
+                        &user, &nice, &system, &idle, &wait, &irq, &softirq);
+    fclose(file);
+    if (fields != 7) return {};
+    return user + nice + system + irq + softirq;
+}
 
 std::optional<rusage> ui_usage() {
     rusage usage{};
@@ -135,6 +149,7 @@ void start(const char* build_code) {
     requested_scale_pct = requested_scale();
     getrusage(RUSAGE_SELF, &last_usage);
     last_ui = ui_usage();
+    last_busy = machine_busy_ticks();
     origin = previous = Clock::now();
     detail::active.store(true, std::memory_order_relaxed);
 }
@@ -216,6 +231,7 @@ void publish(const Snapshot& snapshot) {
     rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
     auto ui = ui_usage();
+    auto busy = machine_busy_ticks();
     std::array<Totals, std::size(names)> stages;
     const auto untimed_polls = ready->untimed_polls;
     for (size_t i = 0; i < stages.size(); ++i) {
@@ -240,6 +256,11 @@ void publish(const Snapshot& snapshot) {
         json << ",\"ui_user_ms\":" << cpu_ms(ui->ru_utime, last_ui->ru_utime)
              << ",\"ui_system_ms\":" << cpu_ms(ui->ru_stime, last_ui->ru_stime);
     else json << ",\"ui_user_ms\":null,\"ui_system_ms\":null";
+    static const long hz = sysconf(_SC_CLK_TCK);
+    json << ",\"machine_busy_ms\":";
+    if (hz > 0 && busy && last_busy && *busy >= *last_busy)
+        json << (*busy - *last_busy) * 1000. / hz;
+    else json << "null";
     json << ",\"voluntary_cs\":" << usage.ru_nvcsw - last_usage.ru_nvcsw
          << ",\"involuntary_cs\":" << usage.ru_nivcsw - last_usage.ru_nivcsw
          << ",\"rss_mib\":";
@@ -318,5 +339,6 @@ void publish(const Snapshot& snapshot) {
     previous_total = snapshot.total_frames;
     last_usage = usage;
     last_ui = ui;
+    last_busy = busy;
 }
 } // namespace stain::profile
