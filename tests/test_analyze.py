@@ -39,6 +39,21 @@ class Analysis(unittest.TestCase):
             analyze.main([str(self.root), *map(str, names)])
         return stream.getvalue()
 
+    def test_gameplay_rss_excludes_menu_join_and_unavailable_samples(self):
+        a = self.save("a.jsonl", sample(False, rss_mib=2000), sample(rss_mib=1800),
+                      sample(rss_mib=800), sample(rss_mib=None), sample(rss_mib=820),
+                      sample(rss_mib=1100, stages={"shutdown": {"count": 1, "ns": 1, "max_ns": 1, "units": 0}}))
+        b = self.save("b.jsonl", sample(), sample(rss_mib=729))
+        self.assertEqual(analyze.read(a).rss, 2000)
+        self.assertEqual(analyze.read(a).median_rss, 810)
+        self.assertIn("810.0 MiB median over 2 samples", self.output(a))
+        self.assertRegex(self.output(a, b), r"Game RSS MiB.*-10\.0%")
+        row = sample()
+        del row["rss_mib"]
+        old = self.save("old.jsonl", sample(), row, sample(rss_mib=None))
+        self.assertNotIn("Gameplay RSS", self.output(old))
+        self.assertNotIn("Game RSS MiB", self.output(old, a))
+
     def test_weighted_throughput_excludes_loading_and_incomplete_transitions(self):
         file = self.save("99.jsonl", sample(False, presents=3000), sample(presents=1900),
                          sample(), sample(interval_ms=2000, presents=100, p99_ms=30),

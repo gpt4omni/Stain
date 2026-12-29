@@ -43,13 +43,14 @@ class Stage:
 
 @dataclass
 class Run:
-    # Keep only aggregate counters and one set of percentiles per interval.
+    # Keep aggregate counters and one set of samples per interval.
     build: int | None = None
     target: int | None = None
     scale: int | None = None
     first: float | None = None
     join: float | None = None
     rss: float | None = None
+    game_rss: list = field(default_factory=list)
     wall: float = 0
     cpu: float = 0
     machine_wall: float = 0
@@ -99,7 +100,10 @@ class Run:
         if row.get("first_present_ms") is not None:
             self.first = number(row["first_present_ms"])
         if row.get("rss_mib") is not None:
-            self.rss = max(self.rss or 0, number(row["rss_mib"]))
+            rss = number(row["rss_mib"])
+            self.rss = max(self.rss or 0, rss)
+            if game:
+                self.game_rss.append(rss)
         self.mismatches += number(row["buffer_mismatches"])
         for name, data in row["stages"].items():
             if not name.isidentifier() or not name.isascii():
@@ -196,6 +200,10 @@ class Run:
     def typical(self, key):
         return median(self.times[key]) if self.times[key] else None
 
+    @property
+    def median_rss(self):
+        return median(self.game_rss) if self.game_rss else None
+
 
 def read(path):
     if not path.is_file():
@@ -283,6 +291,8 @@ def report(path, run):
         return
     sizes = ", ".join(f"{w}×{h}" for w, h in sorted(run.sizes))
     print(f"Game   {fmt(run.fps)} FPS   {run.frames:,} presents in {run.wall/1000:.2f} s   {sizes}")
+    if run.game_rss:
+        print(f"Gameplay RSS   {run.median_rss:,.1f} MiB median over {len(run.game_rss):,} samples")
     if len(run.geometry) > 1:
         print("Window dimensions or applied scale changed or were unavailable at some checkpoints.")
     elif run.geometry and None not in run.geometry:
@@ -378,6 +388,7 @@ def compare(before, after):
                         ("Median p99 ms", lambda r: r.typical("p99_ms")),
                         ("Present ms", lambda r: r.work.get("present", Stage()).mean_ms),
                         ("CPU cores", lambda r: r.cores),
+                        ("Game RSS MiB", lambda r: r.median_rss),
                         ("Machine cores", lambda r: r.machine_cores if r.machine_wall == r.wall else None),
                         ("Main CPU cores", lambda r: r.ui_cores if r.ui_wall == r.wall else None),
                         ("CPU ms/frame", lambda r: r.cpu / r.frames if r.frames else None)):
