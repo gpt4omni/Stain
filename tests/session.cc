@@ -4,11 +4,14 @@
 #include "loader.h"
 #include "session_data.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <poll.h>
 #include <thread>
+#include <unistd.h>
 
 namespace fs = std::filesystem;
 namespace session = stain::session;
@@ -46,6 +49,7 @@ void check_data() {
 
 std::map<string, string> items;
 bool fail_erase, drop_restore, logout_during_read;
+std::atomic<bool> fail_next_save{};
 string jar, restored_header, native_id;
 const auto main_thread = std::this_thread::get_id();
 
@@ -84,6 +88,27 @@ void stop() {
     session::close();
 }
 
+void login_while_locked(const fs::path& dir) {
+    start(dir);
+    // The writer reports failure under the session lock. Wait for that
+    // report so a switch cannot race ahead of the failed save.
+    int notice[2];
+    assert(pipe(notice) == 0);
+    auto saved = dup(STDERR_FILENO);
+    assert(saved >= 0 && dup2(notice[1], STDERR_FILENO) == STDERR_FILENO);
+    close(notice[1]);
+    fail_next_save = true;
+    jar = prefix + "synthetic-retry";
+    session::login(login_json);
+    session::poll(stain_env());
+    pollfd fd{notice[0], POLLIN, 0};
+    assert(poll(&fd, 1, 2500) == 1 && (fd.revents & POLLIN));
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO);
+    close(saved);
+    close(notice[0]);
+    assert(!fail_next_save);
+}
+
 void check_profile(const fs::path& dir) {
     for (auto& file : fs::recursive_directory_iterator(dir)) {
         if (!file.is_regular_file()) continue;
@@ -105,6 +130,7 @@ Result load(const string& key, string& result) {
 bool save(const string& key, const string& data) {
     assert(!key.empty() && key.find(player.username) == string::npos);
     assert(data.find("ignore") == string::npos);
+    if (fail_next_save.exchange(false)) return false;
     items[key] = data;
     return true;
 }
@@ -206,5 +232,22 @@ int main() {
     session::logout();
     stop();
     check_profile(profile);
+
+    // A failed save must not let the next account inherit this cookie.
+    login_while_locked(second);
+    session::login(R"({"userId":9,"username":"Next"})", true);
+    stop();
+    start(second);
+    assert(!session::user().id && restored_header.empty());
+    stop();
+
+    // Without a switch, the same cookie should be retried at shutdown.
+    login_while_locked(second);
+    stop();
+    start(second);
+    assert(session::user() == player && restored_header == ".ROBLOSECURITY=synthetic-retry");
+    session::logout();
+    stop();
+    check_profile(second);
     fs::remove_all(scratch);
 }

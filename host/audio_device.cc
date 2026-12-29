@@ -25,10 +25,14 @@ void report_error() {
 } // namespace
 
 bool init() {
+    if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+        report_error();
+        return false;
+    }
+    // Set this before opening the device, after discovery. Otherwise SDL
+    // caches the hint on PulseAudio's discovery thread until process exit.
     SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256", SDL_HINT_DEFAULT);
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO)) return true;
-    report_error();
-    return false;
+    return true;
 }
 
 SDL_AudioStream* open_stream(const SDL_AudioSpec& spec, SDL_AudioStreamCallback callback, void* data) {
@@ -36,6 +40,18 @@ SDL_AudioStream* open_stream(const SDL_AudioSpec& spec, SDL_AudioStreamCallback 
     auto stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, callback, data);
     if (!stream) report_error();
     return stream;
+}
+
+int PullPeriod::observe(int bytes, int bytes_per_second, Uint64 now_ns) {
+    // Treat pulls less than half a buffer apart as one burst. Keep the
+    // last complete burst while measuring its replacement.
+    if (now_ns >= next_ns) {
+        previous = current;
+        current = 0;
+    }
+    next_ns = now_ns + Uint64(bytes) * SDL_NS_PER_SECOND / (2 * bytes_per_second);
+    current += std::min(bytes, bytes_per_second - current);
+    return std::max(current, previous);
 }
 
 // SDL calls back under its own stream lock. Never take the writer mutex
@@ -72,12 +88,30 @@ bool Device::open(int rate, int channels, int frames, int count) {
         frames < 0 || count < 0 || frames > rate || count > rate ||
         int64_t(frames) * count > rate) return false;
 
+    // Keep the mixer's requested depth and enough input for the resampler
+    // to look ahead. A large opening period must not become a permanent
+    // queue minimum if the user switches to a lower-latency output.
+    frame_bytes = channels * sizeof(int16_t);
+    minimum = std::clamp(frames * (count ? count : 2), 32, rate) * frame_bytes;
+    maximum = rate * frame_bytes;
+
+    const char* driver = SDL_GetCurrentAudioDriver();
+    const bool pipewire = driver && SDL_strcmp(driver, "pipewire") == 0;
+    batch_pulls = pipewire || (driver && SDL_strcmp(driver, "pulseaudio") == 0);
+
     SDL_AudioSpec spec{SDL_AUDIO_S16LE, channels, rate};
     auto pull = [](void* user, SDL_AudioStream*, int, int total) {
         // A new default output can request a different period. SDL gives
         // the total in input bytes, accounting for resampling.
         auto& device = *static_cast<Device*>(user);
-        if (total > 0) device.period_bytes.store(total, std::memory_order_relaxed);
+        if (total > 0) {
+            // Queue one complete burst plus one SDL pull in reserve.
+            // For regular, evenly spaced pulls this is two periods.
+            const int chunk = std::min(total, device.maximum);
+            const int burst = device.batch_pulls
+                ? device.pulls.observe(chunk, device.maximum, SDL_GetTicksNS()) : chunk;
+            device.target_bytes.store(burst + chunk, std::memory_order_relaxed);
+        }
         device.wake();
     };
     stream = open_stream(spec, pull, this);
@@ -95,21 +129,16 @@ bool Device::open(int rate, int channels, int frames, int count) {
     // PipeWire can drop the first device period while linking the graph.
     // Let that first pull play silence before accepting the game's PCM.
     // A suspended route may never pull, so bound this one-time wait.
-    const char* driver = SDL_GetCurrentAudioDriver();
-    if (driver && SDL_strcmp(driver, "pipewire") == 0) {
+    if (pipewire) {
         timespec deadline{};
         wait(15, deadline);
     }
 
-    // Keep two device periods available even if the mixer submits smaller
-    // blocks. With tiny periods, keep enough input for SDL's resampler to
-    // look ahead. Otherwise it can wait for more samples in a full queue.
+    // A pull may already have reported the actual period during startup.
     const int64_t period = (int64_t(burst) * rate + output.freq - 1) / output.freq;
-    const int requested = frames * (count ? count : 2);
-    const auto limit = std::max<int64_t>({32, 2 * period, requested});
-    frame_bytes = channels * sizeof(int16_t);
-    minimum = int(std::min<int64_t>(rate, limit)) * frame_bytes;
-    maximum = rate * frame_bytes;
+    const int initial = int(std::clamp<int64_t>(period, 0, rate)) * frame_bytes;
+    int unset = 0;
+    target_bytes.compare_exchange_strong(unset, 2 * initial, std::memory_order_relaxed);
     return true;
 }
 
@@ -126,8 +155,8 @@ bool Device::write(const void* samples, int bytes) {
         if (queued < 0) return false;
         // Grow for larger pulls and return to the normal queue depth
         // when they stop. Keep the one-second cap even for large requests.
-        const int period = std::min(period_bytes.load(std::memory_order_relaxed), maximum);
-        const int capacity = std::clamp(2 * period, minimum, maximum);
+        const int target = target_bytes.load(std::memory_order_relaxed);
+        const int capacity = std::clamp(target, minimum, maximum);
         if (queued >= capacity) {
             // SDL calls back before it consumes input. Only restart the
             // deadline for real progress, including a larger old queue

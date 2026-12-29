@@ -48,13 +48,26 @@ void check_wake(ALooper* looper) {
     CHECK(std::chrono::steady_clock::now() - start >= 9ms);
 
     ALooper* retained;
+    int retained_fd;
     std::thread owner([&] {
+        // Run after the looper's thread-exit cleanup, while the main thread
+        // still owns a separate reference to the same looper.
+        struct Probe {
+            ~Probe() {
+                CHECK(!ALooper_forThread() && stain_looper_fd() == -1);
+                CHECK(!ALooper_prepare(0));
+            }
+        };
+        thread_local Probe probe;
         retained = ALooper_prepare(0);
+        retained_fd = stain_looper_fd();
         CHECK(retained);
         ALooper_acquire(retained);
     });
     owner.join();
     ALooper_wake(retained);
+    pollfd ready{retained_fd, POLLIN, 0};
+    CHECK(poll(&ready, 1, 0) == 1 && (ready.revents & POLLIN));
     ALooper_release(retained);
 }
 
@@ -148,6 +161,53 @@ void check_callbacks(ALooper* l) {
     CHECK(ALooper_removeFd(l, counter) == 0);
     close(counter);
 }
+
+void check_nested_poll(ALooper* l) {
+    int calls = 0;
+    auto drain = [](int fd, int mask, void* data) {
+        eventfd_t value;
+        CHECK(mask == ALOOPER_EVENT_INPUT && eventfd_read(fd, &value) == 0 && value == 1);
+        // The second descriptor stays registered after this nested poll.
+        // Its original readiness must not be replayed in the outer poll.
+        if (++*static_cast<int*>(data) == 1) CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK);
+        return 1;
+    };
+    int counters[] = {eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK),
+                      eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK)};
+    for (int fd : counters)
+        CHECK(fd >= 0 && ALooper_addFd(l, fd, 0, ALOOPER_EVENT_INPUT, drain, &calls) == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && calls == 2);
+    calls = 0;
+    for (int fd : counters) CHECK(eventfd_write(fd, 1) == 0);
+    stain_looper_dispatch_on_close();
+    CHECK(calls == 2 && poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    for (int fd : counters) {
+        CHECK(ALooper_removeFd(l, fd) == 1);
+        close(fd);
+    }
+}
+
+void check_queued_replacement(ALooper* l) {
+    int counters[] = {eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK),
+                      eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK)};
+    for (int fd : counters)
+        CHECK(fd >= 0 && ALooper_addFd(l, fd, 7, ALOOPER_EVENT_INPUT, nullptr, nullptr) == 1);
+    int first;
+    CHECK(ALooper_pollOnce(0, &first, nullptr, nullptr) == 7);
+    int second = first == counters[0] ? counters[1] : counters[0];
+    // Replace the still-queued identifier with a callback on the same fd.
+    CHECK(ALooper_removeFd(l, first) == 1);
+    auto once = [](int, int, void* data) {
+        ++*static_cast<int*>(data);
+        return 0;
+    };
+    int calls = 0;
+    CHECK(ALooper_addFd(l, second, 0, ALOOPER_EVENT_INPUT, once, &calls) == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && calls == 1);
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    for (int fd : counters) close(fd);
+}
+
 
 void check_close_callbacks(ALooper* l) {
     ALooper_wake(l);
@@ -275,6 +335,51 @@ void check_frames(int64_t expected) {
     CHECK(next_frame[1] >= next_frame[0] + period);
 }
 
+void check_refresh_cancellation() {
+    auto* c = AChoreographer_getInstance();
+    int order = 0;
+    auto refresh = [](int64_t, void* p) { CHECK(++*static_cast<int*>(p) == 2); };
+    AChoreographer_registerRefreshRateCallback(c, refresh, &order);
+    AChoreographer_postFrameCallback64(c, [](int64_t, void* p) {
+        CHECK(++*static_cast<int*>(p) == 1);
+    }, &order);
+    // A replacement cannot claim its predecessor's slot ahead of that frame.
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &order);
+    AChoreographer_registerRefreshRateCallback(c, refresh, &order);
+    while (order < 2) CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &order);
+
+    struct Change {
+        AChoreographer_refreshRateCallback callback;
+        int calls;
+    } change{[](int64_t, void* p) { ++static_cast<Change*>(p)->calls; }, 0};
+    // Replacing a listener during dispatch also requires a separate delivery.
+    AChoreographer_postFrameCallback64(c, [](int64_t, void* p) {
+        auto cb = static_cast<Change*>(p)->callback;
+        auto* clock = AChoreographer_getInstance();
+        AChoreographer_unregisterRefreshRateCallback(clock, cb, p);
+        AChoreographer_registerRefreshRateCallback(clock, cb, p);
+    }, &change);
+    AChoreographer_registerRefreshRateCallback(c, change.callback, &change);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && !change.calls);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && change.calls == 1);
+    AChoreographer_unregisterRefreshRateCallback(c, change.callback, &change);
+
+    // Removing the earliest notification must leave a later frame armed.
+    int frames = 0;
+    AChoreographer_registerRefreshRateCallback(c, refresh, &order);
+    AChoreographer_postFrameCallbackDelayed64(c, [](int64_t, void* p) {
+        ++*static_cast<int*>(p);
+    }, &frames, 30);
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &order);
+    CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK && frames == 1);
+
+    // Canceling the last pending request must disarm its timer.
+    AChoreographer_registerRefreshRateCallback(c, refresh, &order);
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &order);
+    CHECK(poll_once(25) == ALOOPER_POLL_TIMEOUT);
+}
+
 void check_mode_change() {
     auto* c = AChoreographer_getInstance();
     auto save = [](int64_t t, void* ptr) { *static_cast<int64_t*>(ptr) = t; };
@@ -320,9 +425,12 @@ int main() {
     check_ids(l);
     std::thread(check_activity_worker).join();
     check_callbacks(l);
+    check_nested_poll(l);
+    check_queued_replacement(l);
     check_close_callbacks(l);
     CHECK(stain_refresh_rate() == 60.0f);
     check_frames(16'666'667);
+    check_refresh_cancellation();
     check_mode_change();
     check_frames(10'000'000);
     std::thread new_owner([] {

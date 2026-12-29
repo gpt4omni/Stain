@@ -253,6 +253,23 @@ void test_stalled_pulls() {
     writer.join();
 }
 
+void test_pull_period() {
+    stain::audio::PullPeriod period;
+    constexpr int rate = 48000 * 4;
+    // A 4096-frame PipeWire quantum can arrive as sixteen 256-frame pulls.
+    for (int i = 1; i <= 16; ++i)
+        CHECK(period.observe(256 * 4, rate, i * 1000) == i * 256 * 4);
+    // Keep the complete burst for the next pull, then return to 256.
+    CHECK(period.observe(256 * 4, rate, 85'000'000) == 4096 * 4);
+    CHECK(period.observe(256 * 4, rate, 90'000'000) == 256 * 4);
+    // PulseAudio can split requests unevenly. A short final chunk
+    // must not erase the rest of a 1024-frame request.
+    CHECK(period.observe(768 * 4, rate, 95'000'000) == 768 * 4);
+    CHECK(period.observe(256 * 4, rate, 95'010'000) == 1024 * 4);
+    CHECK(period.observe(768 * 4, rate, 116'000'000) == 1024 * 4);
+    CHECK(period.observe(std::numeric_limits<int>::max(), rate, 116'010'000) == rate);
+}
+
 void test_period_change() {
     CHECK(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "256", SDL_HINT_OVERRIDE));
     stain::audio::Device device;
@@ -286,6 +303,16 @@ void test_period_change() {
     CHECK(device.write(pcm, 256 * 4));
     drainer.join();
     CHECK(SDL_GetAudioStreamQueued(stream) == 512 * 4);
+
+    // Move below the opening device's 256-frame period. Only two
+    // 128-frame blocks should now fit before the next pull.
+    CHECK(SDL_ClearAudioStream(stream));
+    CHECK(SDL_GetAudioStreamData(stream, converted, bytes / 8) == 0);
+    std::thread writer([&] { CHECK(!device.write(pcm, sizeof(pcm))); });
+    for (int i = 0; i < 200 && !SDL_GetAudioStreamQueued(stream); ++i) SDL_Delay(1);
+    CHECK(SDL_GetAudioStreamQueued(stream) == 256 * 4);
+    device.close();
+    writer.join();
 }
 
 void test_resampling() {
@@ -362,6 +389,7 @@ int main() {
     (*obj)->Destroy(obj);
     test_device(128, 2, 1024); // Smaller mixer blocks still need two SDL periods.
     test_stalled_pulls();
+    test_pull_period();
     test_period_change();
     test_resampling();
     SDL_Quit();

@@ -50,7 +50,7 @@ struct State {
     std::thread writer;
     std::condition_variable wake;
     std::optional<Record> pending;
-    bool erase{}, stopping{};
+    bool erase{}, stopping{}, retry_save{};
 } state;
 
 void warning() {
@@ -91,6 +91,7 @@ void forget_locked() {
     state.last.reset();
     state.startup.reset();
     state.pending.reset();
+    state.retry_save = false;
     state.publish_id = false;
     state.dirty = false;
 }
@@ -117,7 +118,10 @@ void write_pending() {
             lock.lock();
             if (generation == state.generation && (!saved || !remember())) {
                 warning();
-                if (state.last == record) state.last.reset();
+                // An account switch can arrive before the engine replaces
+                // its cookie. Keep the last observation for forget_locked(),
+                // even if the keyring was locked when we tried to save it.
+                if (!state.pending && state.last == record) state.retry_save = true;
             }
         } else return;
     }
@@ -259,7 +263,8 @@ void poll(JNIEnv* env, bool closing) {
     if (!cookie->expires && state.last && state.last->cookie.value == cookie->value)
         cookie->expires = state.last->cookie.expires;
     Record record{state.current, std::move(*cookie)};
-    if (state.last == record) return;
+    if (!state.retry_save && state.last == record) return;
+    state.retry_save = false;
     state.last = record;
     state.pending = std::move(record);
     state.wake.notify_one();
