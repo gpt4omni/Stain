@@ -2,7 +2,7 @@
 
 #include <sys/socket.h>
 
-// Android x86-64 libc/libm overrides. A null result means host passthrough.
+// Android LP64 libc/libm overrides. A null result means host passthrough.
 void* stain_bionic(const char* name);
 
 namespace stain::bionic {

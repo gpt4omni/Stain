@@ -4,8 +4,11 @@
 #include <array>
 #include <bit>
 #include <cstring>
-#include <emmintrin.h>
 #include <limits>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 namespace stain {
 namespace {
@@ -94,14 +97,15 @@ struct EtcPalette {
     Color operator[](int i) const { return {channels[0][i], channels[1][i], channels[2][i]}; }
 };
 
-// Use pairs of signed 16-bit differences. SSE2's multiply-add computes
-// R² + G² and B² + 0² for four source colors at a time.
 std::array<int, 8> distances(const EtcPalette& colors, Color c) {
+    std::array<int, 8> out;
+#if defined(__SSE2__)
+    // SSE2's multiply-add computes R² + G² and B² + 0² for four
+    // source colors at a time using pairs of signed 16-bit differences.
     auto load = [&](int i) { return _mm_loadu_si64(colors.channels[i]); };
     auto zero = _mm_setzero_si128();
     auto rg = _mm_unpacklo_epi8(load(0), load(1));
     auto b = _mm_unpacklo_epi8(load(2), zero);
-    std::array<int, 8> out;
     for (int j = 0; j < 2; ++j) {
         auto x = j ? _mm_unpackhi_epi8(rg, zero) : _mm_unpacklo_epi8(rg, zero);
         auto y = j ? _mm_unpackhi_epi16(b, zero) : _mm_unpacklo_epi16(b, zero);
@@ -110,6 +114,9 @@ std::array<int, 8> distances(const EtcPalette& colors, Color c) {
         auto d = _mm_add_epi32(_mm_madd_epi16(x, x), _mm_madd_epi16(y, y));
         std::memcpy(&out[4 * j], &d, sizeof d);
     }
+#else
+    for (int i = 0; i < 8; ++i) out[i] = distance2(colors[i], c);
+#endif
     return out;
 }
 
@@ -195,7 +202,7 @@ bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned he
 
     // Isolating the lowest set bit gives zero or an exact power of two
     // through 2^30. Its binary32 exponent counts trailing zeros. Keep
-    // this loop separate so Clang and GCC vectorize it with SSE2.
+    // this loop separate so Clang and GCC can vectorize it.
     static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
     int positions[8];
     for (int i = 0; i < 8; ++i) {

@@ -548,7 +548,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "nanoTime") return {.j = nanos(CLOCK_MONOTONIC)};
         if (name == "getProperty") {
             auto key = utf(env, arg());
-            if (key == "os.arch") return fixed("x86_64");
+            if (key == "os.arch") return fixed(stain::android::arch);
             if (key == "os.name") return fixed("Linux");
             if (key == "file.separator") return fixed("/");
             if (key == "path.separator") return fixed(":");
@@ -795,11 +795,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "RELEASE") return fixed(stain::android::release);
     }
     if (type == "android/os/Build") {
-        if (name == "CPU_ABI") return fixed("x86_64");
-        if (name == "MODEL" || name == "DEVICE") return fixed("Linux x86_64");
+        if (name == "CPU_ABI") return fixed(stain::android::abi);
+        if (name == "MODEL" || name == "DEVICE") return fixed(stain::android::device);
         if (name == "BRAND" || name == "MANUFACTURER" || name == "PRODUCT") return fixed("Stain");
         if (name == "SUPPORTED_ABIS" || name == "SUPPORTED_64_BIT_ABIS")
-            return ref(env->NewObjectArray(1, env->FindClass("java/lang/String"), fixed("x86_64").l));
+            return ref(env->NewObjectArray(1, env->FindClass("java/lang/String"), fixed(stain::android::abi).l));
         if (name == "SUPPORTED_32_BIT_ABIS")
             return ref(env->NewObjectArray(0, env->FindClass("java/lang/String"), nullptr));
     }
@@ -957,7 +957,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "appVersion") return text(app.version_name);
         if (name == "country") return ref(resource_locale(env).country);
         if (name == "manufacturer") return fixed("Stain");
-        if (name == "socModel") return fixed("x86_64");
+        if (name == "socModel") return fixed(stain::android::arch);
         if (name == "cpu64Bit") return boolean(true);
         if (name == "networkType") {
             auto transport = stain::default_link().transport;
@@ -973,7 +973,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "displayPhysicalHeightPixels") return integer(pixels.height);
         if (name == "memoryClass" || name == "largeMemoryClass") return integer(512);
         if (name.starts_with("lowMemoryKiller")) return none;
-        if (name == "deviceName") return fixed("Linux x86_64");
+        if (name == "deviceName") return fixed(stain::android::device);
         if (name == "deviceSku" || name == "testDeviceName") return ref(resource_locale(env).empty);
         if (name == "deviceTotalMemoryMB" || name == "isLowRamDevice") {
             auto pages = sysconf(_SC_PHYS_PAGES);

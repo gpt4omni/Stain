@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Cross-link the AppImage verifier using target JMODs and the matching host JDK.
+set -euo pipefail
+script=$(readlink -f -- "$0")
+cd -- "${script%/*}/.."
+umask 022
+export LC_ALL=C
+version=17.0.21.1+2
+jdk=${JAVA_HOME:-"$HOME/.local/share/mise/installs/java/17"}
+if [[ ! -x $jdk/bin/jlink ]] && jlink=$(command -v jlink); then
+    jlink=$(readlink -f -- "$jlink")
+    jdk=${jlink%/*/*}
+fi
+if [[ ! -x $jdk/bin/jlink || ! -x $jdk/bin/javac ]] ||
+        ! grep -Fxq "IMPLEMENTOR_VERSION=\"Temurin-$version\"" "$jdk/release"; then
+    echo "Set JAVA_HOME to the host Eclipse Temurin $version JDK." >&2
+    exit 1
+fi
+
+work=build/stain-arm64/java
+cache=$work/downloads
+mkdir -p "$cache"
+exec 8>"$work/.verifier.lock"
+flock 8
+tmp=$(mktemp -d "$work/verifier.XXXXXXXX")
+trap 'rm -r -- "$tmp"' EXIT
+fetch() {
+    if ! echo "$1  $cache/$2" | sha256sum --check --status; then
+        curl -fLsS --retry 3 --proto '=https' "$3" -o "$tmp/$2"
+        echo "$1  $tmp/$2" | sha256sum --check
+        mv "$tmp/$2" "$cache/$2"
+    fi
+}
+archive=OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.21.1_2.tar.gz
+fetch 1d808f4b558e9de63d8ba3ead21ffc8b9de204894eff3c19d52c1480aa17cc58 "$archive" \
+    "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/$archive"
+fetch 7ae2e5980c77d853e3513074ee7c822bbdcdcde1668889d17faa7fe8bc8aa821 apksig.jar \
+    https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/9.5.3/apksig-9.5.3.jar
+fetch cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 Apache-2.0.txt \
+    https://www.apache.org/licenses/LICENSE-2.0.txt
+target=jdk-$version
+tar -xzf "$cache/$archive" -C "$tmp" "$target"/{NOTICE,jmods/{java.base,jdk.crypto.ec}.jmod}
+
+# Keep the same modules and heap policy as bin/build-verifier. Host objcopy
+# may only support x86, so strip the target ELF files separately with LLVM.
+out=$tmp/verify-android
+"$jdk/bin/jlink" --module-path "$tmp/$target/jmods" --endian little \
+    --add-modules java.base,jdk.crypto.ec --strip-java-debug-attributes --no-header-files \
+    --no-man-pages --compress=1 --add-options="-Xms32m -XX:+UseSerialGC -XX:-UsePerfData" \
+    --output "$out"
+native=("$out"/bin/* "$out"/lib/{jexec,jspawnhelper,*.so,server/*.so})
+llvm-strip --strip-unneeded "${native[@]}"
+for elf in "${native[@]}"; do
+    readelf -h "$elf" | grep -E 'Machine: +AArch64$' >/dev/null || {
+        echo "Expected AArch64 ELF: $elf" >&2
+        exit 1
+    }
+done
+"$jdk/bin/javac" --release 17 -cp "$cache/apksig.jar" -d "$out" packaging/verifier/VerifyApk.java
+install -m644 "$cache/apksig.jar" "$cache/Apache-2.0.txt" "$tmp/$target/NOTICE" "$out/"
+if [[ -d $work/verify-android ]]; then
+    mv -T --exchange --no-copy "$out" "$work/verify-android"
+else
+    mv -T "$out" "$work/verify-android"
+fi

@@ -58,8 +58,15 @@ def settings_path():
 def needs_download():
     # Keep first-run and repair progress visible on native installs too.
     # This only controls feedback. The native launcher checks the receipt.
+    machine = os.uname().machine.lower()
+    if machine in ("aarch64", "arm64"):
+        packages = "packages-arm64"
+    elif machine in ("x86_64", "amd64"):
+        packages = "packages"
+    else:
+        raise ValueError(f"Unsupported architecture {machine!r}. Stain requires x86-64 or ARM64.")
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    current = data / "stain/packages/current"
+    current = data / "stain" / packages / "current"
     if not current.is_symlink():
         return True
     try:
@@ -373,7 +380,12 @@ def build_window(app, stain, player_env):
             error("Could not open Stain. Check the installation.")
 
     def start(*_):
-        if not needs_download():
+        try:
+            missing = needs_download()
+        except ValueError as exc:
+            error(str(exc))
+            return
+        if not missing:
             play()
             return
 

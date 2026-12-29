@@ -25,7 +25,7 @@
 
 extern "C" int __xpg_strerror_r(int, char*, size_t);
 
-#if !__HAVE_FLOAT128
+#if defined(__x86_64__) && !__HAVE_FLOAT128
 // Older glibc headers hide these binary128 declarations from Clang. Android
 // x86-64 long double still needs the binary128 ABI provided by libc and libm.
 extern "C" {
@@ -38,12 +38,51 @@ __float128 strtof128_l(const char*, char**, locale_t) noexcept;
 #endif
 
 namespace {
-// ABI constants follow AOSP bionic libc/include (LP64). All thread attributes
-// are opaque here and their host representations fit in the guest slots.
+// ABI constants follow AOSP bionic libc/include (LP64).
 static_assert(sizeof(void*) == 8 && sizeof(pthread_t) == 8);
-static_assert(sizeof(pthread_attr_t) <= 56 && sizeof(pthread_mutexattr_t) <= 8 &&
+static_assert(sizeof(pthread_mutexattr_t) <= 8 && sizeof(pthread_rwlockattr_t) <= 8 &&
               sizeof(pthread_condattr_t) <= 8 && sizeof(pthread_once_t) == 4);
 static_assert(PTHREAD_MUTEX_RECURSIVE == 1 && PTHREAD_MUTEX_ERRORCHECK == 2);
+
+#if defined(__aarch64__)
+// Bionic supplies 56 bytes for pthread_attr_t, whereas AArch64 glibc needs
+// 64. Keep the native object out of line for its entire init/destroy lifetime.
+struct ThreadAttr { pthread_attr_t* native; };
+
+template<auto Init, class... Args>
+int init_thread_attr(ThreadAttr* attr, Args... args) {
+    auto* native = new (std::nothrow) pthread_attr_t;
+    if (!native) return ENOMEM;
+    int rc = Init(args..., native);
+    if (rc) delete native;
+    else attr->native = native;
+    return rc;
+}
+
+int get_thread_attr(pthread_t thread, ThreadAttr* attr) {
+    return init_thread_attr<pthread_getattr_np>(attr, thread);
+}
+
+int destroy_thread_attr(ThreadAttr* attr) {
+    int rc = pthread_attr_destroy(attr->native);
+    if (!rc) {
+        delete attr->native;
+        attr->native = nullptr;
+    }
+    return rc;
+}
+
+template<auto Fn, class Attr, class... Args>
+auto attr_adapter(int (*)(Attr, Args...)) {
+    return +[](ThreadAttr* attr, Args... args) { return Fn(attr->native, args...); };
+}
+
+int create_thread(pthread_t* thread, const ThreadAttr* attr, void* (*start)(void*), void* arg) {
+    return pthread_create(thread, attr ? attr->native : nullptr, start, arg);
+}
+#else
+static_assert(sizeof(pthread_attr_t) <= 56);
+#endif
 
 // Mutexes, conditions, rwlocks, and semaphores have only 4-byte alignment
 // and at least 16 bytes each. Keep the initializer word intact and store an
@@ -230,7 +269,7 @@ int semaphore_monotonic(void* obj, const timespec* deadline) {
 }
 
 // Older NDK code addresses streams as &__sF[i]. sizeof(__sFILE) is 152
-// on Android x86-64. Regular fopen/fdopen handles are already native.
+// on Android LP64. Regular fopen/fdopen handles are already native.
 alignas(8) unsigned char streams[3][152];
 FILE* standard[] = {reinterpret_cast<FILE*>(streams[0]), reinterpret_cast<FILE*>(streams[1]),
                     reinterpret_cast<FILE*>(streams[2])};
@@ -529,8 +568,8 @@ int property(const char* key, char* out) {
     if (name == "ro.build.version.sdk") value = stain::android::sdk_text;
     else if (name == "ro.build.version.release") value = stain::android::release;
     else if (name == "ro.product.cpu.abi" || name == "ro.product.cpu.abilist" ||
-             name == "ro.product.cpu.abilist64") value = "x86_64";
-    else if (name == "ro.product.model" || name == "ro.product.device") value = "Linux x86_64";
+             name == "ro.product.cpu.abilist64") value = stain::android::abi;
+    else if (name == "ro.product.model" || name == "ro.product.device") value = stain::android::device;
     else if (name == "ro.product.brand" || name == "ro.product.manufacturer" ||
              name == "ro.product.name") value = "Stain";
     const size_t length = std::strlen(value);
@@ -570,6 +609,31 @@ void* stain_bionic(const char* name) {
     MAP(__assert, android_assert);
     MAP(sysconf, android_sysconf);
     MAP(mallinfo, mallinfo2);
+
+#if defined(__aarch64__)
+    MAP(pthread_create, create_thread);
+    MAP(pthread_getattr_np, get_thread_attr);
+    MAP(pthread_attr_init, init_thread_attr<pthread_attr_init>);
+    MAP(pthread_attr_destroy, destroy_thread_attr);
+#define ATTR(key) MAP(key, attr_adapter<key>(key))
+    ATTR(pthread_attr_getdetachstate);
+    ATTR(pthread_attr_setdetachstate);
+    ATTR(pthread_attr_getguardsize);
+    ATTR(pthread_attr_setguardsize);
+    ATTR(pthread_attr_getinheritsched);
+    ATTR(pthread_attr_setinheritsched);
+    ATTR(pthread_attr_getschedparam);
+    ATTR(pthread_attr_setschedparam);
+    ATTR(pthread_attr_getschedpolicy);
+    ATTR(pthread_attr_setschedpolicy);
+    ATTR(pthread_attr_getscope);
+    ATTR(pthread_attr_setscope);
+    ATTR(pthread_attr_getstack);
+    ATTR(pthread_attr_setstack);
+    ATTR(pthread_attr_getstacksize);
+    ATTR(pthread_attr_setstacksize);
+#undef ATTR
+#endif
 
     MAP(pthread_mutex_init, Mutex::init);
     MAP(pthread_mutex_destroy, Mutex::destroy);
@@ -662,12 +726,22 @@ void* stain_bionic(const char* name) {
     MAP(tcgetattr, get_term);
     MAP(tcsetattr, set_term);
 
-    // Android long double uses IEEE binary128.
+    // Both Android targets use IEEE binary128. AArch64 glibc already
+    // supplies the matching ABI under the ordinary long double names.
+#if defined(__aarch64__)
+    static_assert(std::numeric_limits<long double>::digits == 113);
+    MAP(fmal, fmal);
+    MAP(powl, powl);
+    MAP(roundl, roundl);
+    MAP(llroundl, llroundl);
+    MAP(strtold_l, strtold_l);
+#else
     MAP(fmal, fmaf128);
     MAP(powl, powf128);
     MAP(roundl, roundf128);
     MAP(llroundl, llroundf128);
     MAP(strtold_l, strtof128_l);
+#endif
 #undef MAP
     return nullptr;
 }

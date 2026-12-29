@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Experimental Linux AArch64 AppImage. All tools execute on the build host.
+set -euo pipefail
+cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
+umask 022
+: "${JAVA_HOME:?Select the host Temurin 17.0.21.1+2 installation}"
+work=$PWD/build/stain-arm64
+export STAIN_ARM64_DIR="$work"
+STAIN_ARM_LLD=$(command -v ld.lld)
+export STAIN_ARM_LLD
+mkdir -p "$work"/{sysroot/usr/lib,deb/pool}
+exec 7>"$work/.cross.lock"
+flock 7
+tmp=$(mktemp -d "$work/arm.XXXXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+
+# Extract target development files without installing packages or running
+# maintainer scripts. The SHA-256 pins come from Debian's trixie index.
+for name in lib lib64; do
+    [[ -L "$work/sysroot/$name" ]] || ln -s usr/lib "$work/sysroot/$name"
+done
+while read -r digest path; do
+    pkg="$work/deb/pool/${path##*/}"
+    if ! echo "$digest  $pkg" | sha256sum --check --status; then
+        curl -fsSL --retry 3 --proto '=https' "https://deb.debian.org/debian/$path" -o "$tmp/pkg"
+        echo "$digest  $tmp/pkg" | sha256sum --check --status
+        mv -T -- "$tmp/pkg" "$pkg"
+    fi
+    bsdtar -xOf "$pkg" 'data.tar.*' | bsdtar -xf - -C "$work/sysroot" \
+        --exclude ./usr/share/doc --exclude ./usr/share/man --no-same-owner --no-same-permissions
+done < packaging/arm64/debian-trixie.sha256
+install -m644 packaging/arm64/toolchain.cmake "$work/toolchain.cmake"
+bin/build-blood-arm64
+bin/build-arm64-sdl
+cmake -S . -B "$work/host" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$work/toolchain.cmake" -DCMAKE_SKIP_RPATH=ON \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF \
+    -DSTAIN_RUNTIME_DIR="$work/blood" \
+    -DSTAIN_JNI_INCLUDE_DIR="${STAIN_JNI_INCLUDE_DIR:-$JAVA_HOME/include}"
+cmake --build "$work/host" --target stain-runtime --parallel "${STAIN_JOBS:-4}"
+llvm-strip "$work/host/stain-runtime" -o "$work/stain-runtime"
+bin/build-verifier-arm64
+bin/stage-arm64-appdir "$tmp/Stain.AppDir"
+version=$(sed -n 's/^project(Stain VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
+bin/build-appimage-arm64 "$tmp/Stain.AppDir" "$PWD/dist/arm64-experimental/Stain-$version-aarch64.AppImage"

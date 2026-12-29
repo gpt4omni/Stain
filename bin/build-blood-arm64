@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Cross-build both Blood components using a Debian ARM64 sysroot and host LLVM.
+set -euo pipefail
+if (( $# > 2 )); then
+    echo "Usage: bin/build-blood-arm64 [SYSROOT [OUTPUT_DIR]]" >&2
+    exit 2
+fi
+script=$(readlink -f -- "$0")
+root=${script%/*/*}
+arm="$root/build/stain-arm64"
+sysroot=$(realpath -e -- "${1:-$arm/sysroot}")
+out=$(realpath -m -- "${2:-$arm/blood}")
+export PATH="$HOME/.blood/bin:$PATH"
+if ! lld=$(command -v ld.lld); then
+    echo "Add the host LLVM tools, including ld.lld, to PATH." >&2
+    exit 1
+fi
+
+# Keep the native workspace, compiler store and installed binaries untouched.
+mkdir -p -- "$out"
+work=$(mktemp -d "$out/.cross.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+cd -- "$work"
+cp "$root/workspace.blood" .
+for module in src runtime surface meter depot; do
+    mkdir "$module"
+    cp "$root/$module"/*.blood "$module/"
+done
+# Keep the architecture-specific payload separate from an existing x86-64 install.
+sed -i -e 's/Roblox for Linux x86-64/Roblox for Linux ARM64/' \
+       -e 's/signed x86-64 update/signed ARM64 update/' \
+       -e 's|"\$root/packages"|"$root/packages-arm64"|' src/main.blood
+
+# Blood passes the target triple. Only the executable link needs the target
+# startup objects, glibc and GCC support libraries from the sysroot.
+cat > cc <<'SH'
+#!/usr/bin/env bash
+set -eu
+for arg; do
+    if [[ $arg == -c ]]; then exec clang "$@"; fi
+done
+exec clang --ld-path="$STAIN_ARM_LLD" --sysroot="$BLOOD_SYSROOT" \
+    --gcc-toolchain="$BLOOD_SYSROOT/usr" "$@"
+SH
+chmod +x cc
+export STAIN_ARM_LLD="$lld" BLOOD_SYSROOT="$sysroot" BLOOD_CPU=generic
+export BLOOD_CC="$work/cc" BLOOD_RELEASE_CC="$work/cc"
+target=aarch64-unknown-linux-gnu
+blood build stain.main --target "$target" --release --opt z -o "$work/stain"
+blood build runtime --target "$target" --emit staticlib --release --opt 3 --rt-prefix stain \
+    -o "$work/libstain_runtime.a" --emit-header "$work/runtime.h"
+mv -f -- stain libstain_runtime.a runtime.h "$out/"

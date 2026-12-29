@@ -9,7 +9,14 @@ add_compile_options("-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
 include(CTest)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
-find_package(JNI REQUIRED)
+# Stain provides its own JNI implementation. A cross build can use the
+# Linux JDK headers without finding or linking a target JVM or AWT.
+set(STAIN_JNI_INCLUDE_DIR "" CACHE PATH "Linux JDK include directory containing jni.h")
+if(STAIN_JNI_INCLUDE_DIR)
+    set(JNI_INCLUDE_DIRS "${STAIN_JNI_INCLUDE_DIR}" "${STAIN_JNI_INCLUDE_DIR}/linux")
+else()
+    find_package(JNI REQUIRED)
+endif()
 pkg_check_modules(PLATFORM REQUIRED IMPORTED_TARGET sdl3 vulkan egl glesv2 libzip libdeflate)
 pkg_check_modules(WAYLAND_EGL REQUIRED IMPORTED_TARGET wayland-egl wayland-client)
 pkg_check_modules(SESSION REQUIRED IMPORTED_TARGET libsecret-1 json-c)
@@ -25,10 +32,12 @@ set_source_files_properties(
     host/connectivity.cc host/session.cc host/session_data.cc
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 include(host/audio.cmake)
+# Keep the generated header and archive together for each target ABI.
+set(STAIN_RUNTIME_DIR "${CMAKE_SOURCE_DIR}/build" CACHE PATH "Directory containing runtime.h and libstain_runtime.a")
 add_library(stain_blood STATIC IMPORTED)
 set_target_properties(stain_blood PROPERTIES
-    IMPORTED_LOCATION "${CMAKE_SOURCE_DIR}/build/libstain_runtime.a"
-    INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/build")
+    IMPORTED_LOCATION "${STAIN_RUNTIME_DIR}/libstain_runtime.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${STAIN_RUNTIME_DIR}")
 add_library(stain_profile STATIC host/profile.cc host/gpu_profile.cc)
 target_link_libraries(stain_profile PRIVATE ${CMAKE_DL_LIBS})
 target_compile_options(stain_profile PRIVATE -Wall -Wextra -ffunction-sections -fdata-sections)

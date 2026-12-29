@@ -21,7 +21,7 @@ import zipfile
 import zlib
 
 PACKAGE = "com.roblox.client"
-BASE, SPLIT = "base.apk", "split_config.x86_64.apk"
+BASE = "base.apk"
 ENGINE, RECEIPT = "libroblox.so", "verified.txt"
 VERIFIER = Path(__file__).resolve().with_name("verify-android")
 # SHA-256 of the Android signing certificates for com.roblox.client, independently
@@ -40,6 +40,30 @@ class Error(Exception):
     pass
 
 
+def android_target(machine):
+    """Return the Android ABI and ELF e_machine for the native Linux host."""
+    machine = machine.lower()
+    if machine in ("x86_64", "amd64"):
+        return "x86_64", 62  # EM_X86_64
+    if machine in ("aarch64", "arm64"):
+        return "arm64-v8a", 183  # EM_AARCH64
+    raise Error(f"Unsupported architecture {machine!r}. Stain requires x86-64 or ARM64.")
+
+
+HOST_MACHINE = os.uname().machine
+try:
+    ABI, ELF_MACHINE = android_target(HOST_MACHINE)
+except Error as exc:
+    if __name__ == "__main__":
+        sys.exit(str(exc))
+    raise
+
+# Android uses a hyphen in the library directory but an underscore in split IDs.
+SPLIT_ID = "config." + ABI.replace("-", "_")
+SPLIT = f"split_{SPLIT_ID}.apk"
+ENGINE_ENTRY = f"lib/{ABI}/{ENGINE}"
+
+
 def check_url(url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in HOSTS:
@@ -55,7 +79,8 @@ class Redirects(urllib.request.HTTPRedirectHandler):
 @contextlib.contextmanager
 def fetch(url, headers=None):
     check_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.1 (Linux; x86_64)", **(headers or {})})
+    headers = {"User-Agent": f"Stain/0.1 (Linux; {HOST_MACHINE})", **(headers or {})}
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.build_opener(Redirects()).open(req, timeout=45) as response:
         if response.status != 200 or response.headers.get_content_type() == "text/html":
             raise Error("APKPure did not provide a download. Import an APK instead.")
@@ -76,12 +101,12 @@ def latest(data):
             code, name = version.groups()
             records[int(code)] = (name.decode(), row)
     if not records:
-        raise Error("No x86_64 versions found in APKPure's response. Use import.")
+        raise Error(f"No {ABI} versions found in APKPure's response. Use import.")
     code = max(records)
     name, row = records[code]
     urls = re.findall(rb'https://download\.pureapk\.com/b/APK/[!-~]+', row)
     if len(urls) != 1:
-        raise Error("The newest listing lacks a single x86_64 APK. Import a base and split.")
+        raise Error(f"The newest listing lacks a single {ABI} APK. Import a base and split.")
     return code, name, urls[0].decode()
 
 
@@ -194,13 +219,13 @@ def verify(apk, split=False, *, runtime=None):
     # Bundle-generated splits can omit the display name. The numeric code is mandatory.
     if fields.get("name") != PACKAGE or not re.fullmatch(r"[1-9]\d{0,9}", code) or not (name or split):
         raise Error(f"{apk.name} is not a versioned {PACKAGE} APK.")
-    if fields.get("split") != ("config.x86_64" if split else None):
-        raise Error(f"{apk.name} is the wrong split. Supply the base first, then config.x86_64.")
+    if fields.get("split") != (SPLIT_ID if split else None):
+        raise Error(f"{apk.name} is the wrong split. Supply the base first, then {SPLIT_ID}.")
     return int(code), name, digests
 
 
 def verify_build(directory):
-    # Unpack once even when the base and the x86_64 split need separate checks.
+    # Unpack once even when the base and the ABI split need separate checks.
     with verification_runtime() as runtime:
         code, name, keys = verify(directory / BASE, runtime=runtime)
         split = directory / SPLIT
@@ -219,16 +244,17 @@ def verify_build(directory):
 def engine(directory, *, check_only=False):
     # Only the engine needs to exist outside the signed APK for the linker.
     with zipfile.ZipFile(directory / SPLIT) as apk:
-        entries = [e for e in apk.infolist() if e.filename == f"lib/x86_64/{ENGINE}"]
+        entries = [e for e in apk.infolist() if e.filename == ENGINE_ENTRY]
         if len(entries) != 1:
-            raise Error("Missing or duplicate lib/x86_64/libroblox.so. Provide the matching x86_64 split.")
+            raise Error(f"Missing or duplicate {ENGINE_ENTRY}. Provide the matching {ABI} split.")
         if entries[0].file_size > MAX_APK:
             raise Error("Native library exceeds the size limit.")
         with apk.open(entries[0]) as src:
-            # ELF64, little-endian, ET_DYN, EM_X86_64.
+            # ELF64, little-endian, ET_DYN and the selected machine.
             header = src.read(20)
-            if header[:6] != b"\x7fELF\x02\x01" or header[16:] != b"\x03\0\x3e\0":
-                raise Error(f"{ENGINE} is not an x86_64 shared library.")
+            expected = b"\x03\0" + ELF_MACHINE.to_bytes(2, "little")
+            if header[:6] != b"\x7fELF\x02\x01" or header[16:] != expected:
+                raise Error(f"{ENGINE} is not an {ABI} shared library.")
             src.seek(0)
             if check_only:
                 if hashlib.file_digest(src, "sha256").digest() != digest(directory / ENGINE):
@@ -289,9 +315,9 @@ def certify_existing(directory, tmp, version, *, staged=None):
 
 
 def latest_release():
-    print("Checking APKPure for an x86_64 Roblox build…", flush=True)
+    print(f"Checking APKPure for an {ABI} Roblox build…", flush=True)
     # Target ABI and Android API level only. No per-device or account identifiers.
-    with fetch(INDEX, {"x-abis": "x86_64", "x-sv": "36"}) as response:
+    with fetch(INDEX, {"x-abis": ABI, "x-sv": "36"}) as response:
         data = response.read(4 * 1024**2 + 1)
         if len(data) > 4 * 1024**2:
             raise Error("Oversized APKPure version listing. Use import.")
@@ -408,7 +434,7 @@ def install(root, files):
             live = root / "builds" / str(active)
             if offered == active and os.path.lexists(live):
                 certify_existing(live, Path(tmp), label)
-                print(f"Already using the newest listed x86_64 build ({active}).")
+                print(f"Already using the newest listed {ABI} build ({active}).")
                 return
             print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
             with fetch(url) as response:

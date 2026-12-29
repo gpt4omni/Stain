@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Assemble the native AArch64 payload without invoking any target binaries.
+set -euo pipefail
+cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
+umask 022
+work=$PWD/build/stain-arm64
+sys=$work/sysroot/usr
+app=${1:?Supply an empty output directory}
+mkdir -p -- "$app"
+if [[ -n $(ls -A -- "$app") ]]; then
+    echo "AppDir must be empty." >&2
+    exit 1
+fi
+bin=$app/usr/bin
+lib=$app/usr/lib/stain
+docs=$app/usr/share/doc/stain
+mkdir -p "$bin" "$lib" "$docs" "$app/usr/share/applications"
+install -m755 packaging/appimage/AppRun "$app/"
+install -m755 "$work/blood/stain" packaging/appimage/stain-runtime "$bin/"
+install -m644 tools/{launcher,packages,analyze}.py packaging/launcher.svg "$bin/"
+cp -a "$work/java/verify-android" "$bin/"
+install -m755 "$work/stain-runtime" "$lib/"
+touch -r "$lib/stain-runtime" "$bin/stain-runtime"
+for library in libSDL3.so.0 libelf.so.1 libdeflate.so.0 libzip.so.5 libbz2.so.1.0 \
+               libjson-c.so.5 libgcc_s.so.1 libstdc++.so.6 libsecret-1.so.0; do
+    install -m755 "$sys/lib/aarch64-linux-gnu/$library" "$lib/$library"
+done
+llvm-strip "$lib/libSDL3.so.0"
+ln -s libbz2.so.1.0 "$lib/libbz2.so.1"
+install -m644 LICENSE host/{NOTICE,THIRD-PARTY-NOTICES.md} "$docs/"
+install -m644 "$sys/share/licenses/SDL3/LICENSE.txt" "$docs/SDL3.txt"
+for p in libelf1t64 libdeflate0 libzip5 libbz2-1.0 libjson-c5 gcc-14-base libsecret-1-0; do
+    bsdtar -xOf "$work"/deb/pool/"$p"_*.deb 'data.tar.*' |
+        bsdtar -xOf - "./usr/share/doc/$p/copyright" > "$docs/$p.txt"
+done
+sed -e 's/"@STAIN@"/stain/g' -e 's/xdg-terminal-exec --hold -- //' \
+    packaging/stain.desktop > "$app/usr/share/applications/stain.desktop"
+install -Dm644 packaging/stain.svg "$app/usr/share/icons/hicolor/scalable/apps/stain.svg"
+ln -s usr/share/applications/stain.desktop "$app/stain.desktop"
+ln -s usr/share/icons/hicolor/scalable/apps/stain.svg "$app/stain.svg"
+ln -s stain.svg "$app/.DirIcon"
+

@@ -3,6 +3,7 @@
 #include <gelf.h>
 #include <mcpelauncher/linker.h>
 
+#include <bit>
 #include <cstdio>
 #include <memory>
 #include <stdexcept>
@@ -12,6 +13,18 @@
 #include <utility>
 
 namespace {
+// The Android linker runs guest code directly, so match the compiler target.
+static_assert(sizeof(void*) == 8 && std::endian::native == std::endian::little);
+#if defined(__aarch64__)
+constexpr auto guest_machine = EM_AARCH64;
+constexpr auto expected_object = "expected an AArch64 ELF shared object";
+#elif defined(__x86_64__)
+constexpr auto guest_machine = EM_X86_64;
+constexpr auto expected_object = "expected an x86-64 ELF shared object";
+#else
+#error "Stain requires an AArch64 or x86-64 target"
+#endif
+
 using Symbols = std::unordered_map<std::string, void*>;
 using Libraries = std::unordered_map<std::string, Symbols>;
 using Resolver = void* (*)(const char*, const char*);
@@ -54,9 +67,9 @@ const char* str(Elf* elf, size_t section, size_t offset) {
 Libraries imports(Elf* elf, Resolver resolve, Libraries libraries) {
     GElf_Ehdr header{};
     if (!elf || !gelf_getehdr(elf, &header) || header.e_type != ET_DYN ||
-        header.e_machine != EM_X86_64 || header.e_ident[EI_CLASS] != ELFCLASS64 ||
+        header.e_machine != guest_machine || header.e_ident[EI_CLASS] != ELFCLASS64 ||
         header.e_ident[EI_DATA] != ELFDATA2LSB)
-        throw std::runtime_error("expected an x86-64 ELF shared object");
+        throw std::runtime_error(expected_object);
 
     std::unordered_map<unsigned, const char*> providers;
     Elf_Data *symbols = nullptr, *versions = nullptr;

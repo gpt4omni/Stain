@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Bundle a staged Linux ARM64 AppDir without executing any target binaries.
+set -euo pipefail
+export LC_ALL=C
+umask 022
+if (( $# < 1 || $# > 2 )); then
+    echo "Usage: bin/build-appimage-arm64 APPDIR [OUTPUT.AppImage]" >&2
+    exit 2
+fi
+script=$(readlink -f -- "$0")
+root=${script%/*/*}
+version=$(sed -n 's/^project(Stain VERSION \([0-9.]*\) .*/\1/p' "$root/CMakeLists.txt")
+app=$(realpath -e -- "$1")
+if [[ -z $version || ! -x $app/AppRun || ! -x $app/usr/bin/stain ||
+      ! -x $app/usr/lib/stain/stain-runtime ]]; then
+    echo "Expected a staged Stain AppDir and a version in CMakeLists.txt." >&2
+    exit 1
+fi
+image=Stain-$version-aarch64.AppImage
+out=${2:-"$root/dist/$image"}
+parent=$(realpath -m -- "$(dirname -- "$out")")
+if [[ $parent == "$app" || $parent == "$app/"* ]]; then
+    echo "Choose an output directory outside the staged AppDir." >&2
+    exit 1
+fi
+
+# The packaging tool runs on the build host. The embedded runtime is always ARM64.
+host=$(uname -m)
+case "$host" in
+    x86_64) tool_hash=ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 ;;
+    aarch64) tool_hash=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
+    *) echo "Unsupported AppImage build host: $host" >&2; exit 1 ;;
+esac
+cache=$root/build/stain-arm64/format
+mkdir -p -- "$cache" "$parent"
+exec 9>"$cache/.lock"
+flock 9
+tmp=$(mktemp -d "$parent/.stain-arm64.XXXXXXXX")
+trap 'rm -r -- "$tmp"' EXIT
+fetch() {
+    local name=${2##*/}
+    if ! echo "$1  $cache/$name" | sha256sum --check --status; then
+        curl -fLsS --retry 3 --proto '=https' "$2" -o "$tmp/$name"
+        echo "$1  $tmp/$name" | sha256sum --check
+        mv -T -- "$tmp/$name" "$cache/$name"
+    fi
+}
+tool=appimagetool-$host.AppImage
+fetch "$tool_hash" "https://github.com/AppImage/appimagetool/releases/download/1.9.1/$tool"
+fetch 00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444 \
+    https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-aarch64
+chmod +x "$cache/$tool"
+(cd "$tmp" && "$cache/$tool" --appimage-extract >/dev/null)
+ARCH=aarch64 VERSION=$version "$tmp/squashfs-root/AppRun" \
+    --no-appstream --runtime-file "$cache/runtime-aarch64" \
+    --mksquashfs-opt=-Xcompression-level --mksquashfs-opt=19 \
+    --mksquashfs-opt=-processors --mksquashfs-opt="${STAIN_JOBS:-8}" "$app" "$tmp/$image"
+mv -T -- "$tmp/$image" "$out"
+sha256sum -- "$out"
