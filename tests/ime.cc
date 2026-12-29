@@ -305,6 +305,18 @@ int main() {
     key(SDL_SCANCODE_BACKSPACE);
     assert(position == 8191 && length == 8191);
 
+    // Walk across all UTF-8 widths at the end of a full buffer. Only the
+    // four-byte character uses two UTF-16 positions.
+    focus(std::string(8182, 'x') + "a\u00a2\u20ac\U0001F311");
+    for (int expected : {8185, 8184, 8183, 8182}) {
+        key(SDL_SCANCODE_LEFT);
+        assert(position == expected && length == 8187);
+    }
+    for (int expected : {8183, 8184, 8185, 8187}) {
+        key(SDL_SCANCODE_RIGHT);
+        assert(position == expected && length == 8187);
+    }
+
     // A field that cannot fit must survive navigation and Enter. Allow
     // a replacement only after an explicit select-all.
     for (auto& s : {std::string(8193, 'x'), std::string("a\xf0\x9f")}) {

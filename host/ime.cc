@@ -194,8 +194,12 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
     const auto id = e.id;
     // SDL uses UTF-8 byte positions. Android cursors count UTF-16 code units.
     int position = 0;
-    for (int i = 0; i < e.cursor; i = e.step(i, 1))
-        position += static_cast<unsigned char>(e.bytes[i]) >= 240 ? 2 : 1;
+    // Validated UTF-8 has one lead byte per scalar. Supplementary
+    // scalars occupy an additional UTF-16 code unit.
+    for (int i = 0; i < e.cursor; ++i) {
+        const auto c = static_cast<unsigned char>(e.bytes[i]);
+        position += ((c & 0xc0) != 0x80) + (c >= 0xf0);
+    }
     auto value = env->NewStringUTF(e.bytes);
     // The callback may synchronously focus a different editor.
     lock.unlock();
