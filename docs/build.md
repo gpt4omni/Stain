@@ -43,10 +43,16 @@ The commands in the player guide assume `~/.local/bin` is on `PATH`.
 
 ## Build the release packages
 
-These commands target an Arch Linux x86-64 build machine. Use a JDK 17
-installation with `jlink` and `javac`. The release builds use Eclipse
-Temurin 17.0.21.1+2. The verifier builder fetches a pinned Android apksig
-library and creates a small Java image for it. The AppImage runs Java
+These commands target an Arch Linux x86-64 build machine. For 0.5.0
+we built the native host with Clang 23.1.3, GNU ld 2.47 and the JNI
+headers from Eclipse Temurin 21.0.12.1+1. JDK 17 headers also pass the
+test suite, but produce a different binary. CMake caches its choice of
+headers. To match the release, use a clean source directory and set
+`JAVA_HOME` to the JDK 21 installation before running `bin/build`.
+
+For `bin/build-verifier`, set `JAVA_HOME` to Eclipse Temurin 17.0.21.1+2
+with `jlink` and `javac`. The verifier builder fetches a pinned Android
+apksig library and creates a small Java image for it. The AppImage runs Java
 from its compressed filesystem. The Flatpak unpacks Java into a private
 temporary directory for package verification and removes it afterward.
 Allow about 34 MiB of temporary space during this check. Neither package
