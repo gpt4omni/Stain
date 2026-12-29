@@ -1,7 +1,6 @@
-<p align="center">
-  <img src="packaging/stain.svg" width="88" alt="">
-</p>
-<h1 align="center">Stain</h1>
+<h1 align="center">
+  <img src="packaging/launcher.svg" width="448" alt="Stain">
+</h1>
 <p align="center"><strong>Stupidly fast. Lightweight. Written in Blood.</strong></p>
 <p align="center">
   <a href="https://github.com/gpt4omni/Stain/releases/download/v0.4.0/Stain-0.4.0-x86_64.flatpak"><strong>Download Flatpak</strong></a>
@@ -21,8 +20,8 @@ asset index, display calculations and frame meter. Native C and C++ adapters
 connect the player to Linux. GTK 4 and Python provide the desktop controls.
 
 <p align="center">
-  <img src="docs/launcher.png" width="48%" alt="Stain launcher with Open and Settings">
-  <img src="docs/settings.png" width="48%" alt="Settings with a 2,000 FPS target, native resolution and detailed profiling">
+  <img src="docs/rift-launcher.png" width="48%" alt="Stain’s Rift launcher with Open and Settings">
+  <img src="docs/rift-settings.png" width="48%" alt="Settings with a 2,000 FPS target, native resolution and detailed profiling">
 </p>
 
 ## Install
