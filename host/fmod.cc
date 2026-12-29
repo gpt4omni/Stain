@@ -30,7 +30,14 @@ bool init(jobject obj, const jvalue* args) {
         previous = std::move(stream.active);
         stream.opening = device.get();
     }
-    if (previous) previous->close();
+    if (previous) {
+        previous->close();
+        // Teardown can block. Skip the next backend open if a close,
+        // shutdown or newer init cancelled this request in the meantime.
+        std::lock_guard lock(devices_mutex);
+        auto it = devices.find(obj);
+        if (it == devices.end() || it->second.opening != device.get()) return false;
+    }
     // AudioDevice.init takes channels first, then sample rate, frames
     // per mixer block and the requested number of blocks.
     const bool opened = device->open(args[1].i, args[0].i, args[2].i, args[3].i);

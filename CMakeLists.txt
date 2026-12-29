@@ -81,7 +81,7 @@ if(BUILD_TESTING)
     stain_test(java_adapter tests/java.cc host/java.cc host/jni_vm.cc host/ime.cc
         host/fmod.cc host/audio_device.cc)
     target_link_options(java_adapter PRIVATE -Wl,--wrap=SDL_PutAudioStreamData
-        -Wl,--wrap=SDL_OpenAudioDeviceStream)
+        -Wl,--wrap=SDL_OpenAudioDeviceStream -Wl,--wrap=SDL_DestroyAudioStream)
     target_link_libraries(java_adapter PRIVATE stain_session stain_blood)
     stain_test(session tests/session.cc host/jni_vm.cc)
     target_link_libraries(session PRIVATE stain_session)

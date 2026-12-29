@@ -42,16 +42,27 @@ extern "C" bool __wrap_SDL_PutAudioStreamData(SDL_AudioStream* stream, const voi
     return __real_SDL_PutAudioStreamData(stream, data, size);
 }
 
-static std::atomic<bool> hold_open;
-static std::latch opening(1), release_open(1);
+static std::atomic<unsigned> open_attempts;
+static std::atomic<bool> hold_open, hold_destroy;
+static std::latch opening(1), release_open(1), destroying(1), release_destroy(1);
 extern "C" decltype(SDL_OpenAudioDeviceStream) __real_SDL_OpenAudioDeviceStream;
 extern "C" SDL_AudioStream* __wrap_SDL_OpenAudioDeviceStream(
     SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* data) {
+    ++open_attempts;
     if (hold_open.exchange(false)) {
         opening.count_down();
         release_open.wait();
     }
     return __real_SDL_OpenAudioDeviceStream(device, spec, callback, data);
+}
+
+extern "C" decltype(SDL_DestroyAudioStream) __real_SDL_DestroyAudioStream;
+extern "C" void __wrap_SDL_DestroyAudioStream(SDL_AudioStream* stream) {
+    if (hold_destroy.exchange(false)) {
+        destroying.count_down();
+        release_destroy.wait();
+    }
+    __real_SDL_DestroyAudioStream(stream);
 }
 
 namespace {
@@ -173,8 +184,18 @@ void check_fmod(jobject activity) {
     opener.join();
     env->CallVoidMethodA(device, write, block);
     assert(writes == 4);
+
+    // Shutdown while replacing the old stream must cancel the next
+    // backend open, even if destroying the old stream is still blocked.
+    const auto before = open_attempts.load();
+    hold_destroy = true;
+    std::thread replacing([&] { assert(!stain_env()->CallBooleanMethodA(device, init, params)); });
+    destroying.wait();
     env->CallStaticVoidMethod(fmod, env->GetStaticMethodID(fmod, "close", "()V"));
     assert(!flag("checkInit") && !env->CallStaticObjectMethod(fmod, assets));
+    release_destroy.count_down();
+    replacing.join();
+    assert(open_attempts == before);
     env->CallVoidMethodA(device, write, block);
     env->CallVoidMethodA(second, write, block);
     assert(writes == 4 && !env->CallBooleanMethodA(device, init, params));
