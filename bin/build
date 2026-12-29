@@ -9,10 +9,6 @@ mkdir -p build
 out="$root/build"
 exec 8>"$out/.build.lock"
 flock 8
-if ! pkg-config --exists zlib-ng; then
-    echo "Install zlib-ng with its native API and development files." >&2
-    exit 1
-fi
 
 blood build stain.main --release --opt z -o "$out/stain"
 install -m 644 tools/{packages,launcher,analyze}.py "$out/"

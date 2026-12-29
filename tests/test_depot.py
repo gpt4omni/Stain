@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 RUNNER = Path(__file__).resolve().parents[1] / "build/stain-runtime"
 DEFLATE = zipfile.ZIP_DEFLATED
@@ -36,6 +37,8 @@ class Depot(unittest.TestCase):
         self.assertTrue(row["verified"])
         self.assertEqual(row["assets"], 5)
         self.assertEqual(row["bytes"], 2 * len(self.large) + len(self.small))
+        # The cumulative checksum must survive empty entries and cache fallbacks.
+        self.assertEqual(row["crc32"], zlib.crc32(self.small + self.large + self.large))
         self.assertEqual(row["mapped_bytes"], mapped)
         self.assertGreater(row["first_us"], 0)
         self.assertGreater(row["repeat64_us"], 0)

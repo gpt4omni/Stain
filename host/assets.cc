@@ -5,7 +5,6 @@
 
 #include <libdeflate.h>
 #include <zip.h>
-#include <zlib-ng.h>
 
 #include <algorithm>
 #include <chrono>
@@ -27,6 +26,19 @@ namespace {
 namespace profile = stain::profile;
 using profile::Stage;
 constexpr std::string_view prefix = "assets/";
+
+// Drop pages touched only during indexing or conversion from read-only file
+// mappings. Existing views stay valid. Leave partial pages to their neighbors.
+void release_pages(const uint8_t* data, size_t length) {
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return;
+    const auto offset = reinterpret_cast<uintptr_t>(data) % page;
+    const size_t first = offset ? page - offset : 0;
+    if (first >= length) return;
+    length -= first;
+    length -= length % page;
+    if (length) madvise(const_cast<uint8_t*>(data + first), length, MADV_DONTNEED);
+}
 
 struct Mapping {
     int fd = -1;
@@ -57,18 +69,23 @@ struct Mapping {
 };
 
 struct Entry {
-    depot_Entry zip;
-    size_t cache_offset;
+    // Only payload metadata survives indexing. The depot bounds individual
+    // sizes and APK offsets to 512 MiB. Keep the cumulative cache offset wide.
+    struct {
+        uint32_t data, size, compressed, crc, method;
+    } zip;
     std::once_flag once;
-    std::atomic<bool> ready{};
+    size_t cache_offset;
     std::unique_ptr<uint8_t[]> owned;
     const uint8_t* data = nullptr;
-    std::once_flag converted;
-    const bool texture;
     std::unique_ptr<uint8_t[]> bc1;
+    std::once_flag converted;
+    std::atomic<bool> ready{};
+    const bool texture;
 
-    Entry(depot_Entry z, size_t offset, bool eligible)
-        : zip(z), cache_offset(offset), texture(eligible) {}
+    Entry(const depot_Entry& z, size_t offset, bool eligible)
+        : zip{uint32_t(z.data), uint32_t(z.size), uint32_t(z.compressed), z.crc, z.method},
+          cache_offset(offset), texture(eligible) {}
 
     // Keep the mapped bytes for existing readers and verification. A texture
     // may have been opened already when the renderer selects its device.
@@ -78,6 +95,7 @@ struct Entry {
             profile::Scope scope(Stage::Convert);
             bc1 = stain::etc1_to_bc1({data, zip.size});
             if (bc1) profile::add(Stage::Convert, zip.size);
+            if (bc1 && !owned) release_pages(data, zip.size);
         });
         return bc1 ? bc1.get() : data;
     }
@@ -94,7 +112,7 @@ struct Entry {
             }
             if (cache.data && cache_offset + zip.size <= cache.size) {
                 auto p = cache.data + cache_offset;
-                if (zng_crc32_z(0, p, zip.size) == zip.crc) {
+                if (libdeflate_crc32(0, p, zip.size) == zip.crc) {
                     data = p;
                     profile::add(Stage::Mapped, zip.size);
                     return;
@@ -120,7 +138,7 @@ struct Entry {
             profile::add(Stage::Deflate, consumed);
             profile::add(Stage::Inflate, zip.size);
         }
-        if (zng_crc32_z(0, buf.get(), zip.size) != zip.crc) return;
+        if (libdeflate_crc32(0, buf.get(), zip.size) != zip.crc) return;
         owned = std::move(buf);
         data = owned.get();
     }
@@ -169,6 +187,9 @@ struct AAssetManager {
             // The optional cache mapping keeps its bytes after close().
             cache.close_file();
         }
+        // Validation looked at every local header, including non-assets.
+        // Only the central directory holds the names we keep.
+        release_pages(apk.data, start);
         profile::add(Stage::AssetIndex, entries.size());
         return true;
     }
@@ -360,7 +381,7 @@ int stain_assets_benchmark(bool zip_only) {
     uint32_t crc = 0;
     for (auto name : manager->names) {
         auto entry = manager->view(name, zip_only);
-        crc = zng_crc32_z(crc, entry->data, entry->zip.size);
+        crc = libdeflate_crc32(crc, entry->data, entry->zip.size);
     }
     auto consumed = Clock::now();
     for (int i = 0; i < 64; ++i) if (!pass()) return 1;

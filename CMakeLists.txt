@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Stain VERSION 0.4.0 LANGUAGES C CXX)
+project(Stain VERSION 0.5.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -10,13 +10,20 @@ include(CTest)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(JNI REQUIRED)
-pkg_check_modules(PLATFORM REQUIRED IMPORTED_TARGET sdl3 vulkan egl glesv2 libzip zlib-ng libdeflate)
+pkg_check_modules(PLATFORM REQUIRED IMPORTED_TARGET sdl3 vulkan egl glesv2 libzip libdeflate)
 pkg_check_modules(WAYLAND_EGL REQUIRED IMPORTED_TARGET wayland-egl wayland-client)
 pkg_check_modules(SESSION REQUIRED IMPORTED_TARGET libsecret-1 json-c)
 include(host/linker.cmake)
-# Let --gc-sections discard unused Android linker code within each object file.
-target_compile_options(linker PRIVATE -ffunction-sections -fdata-sections $<$<CONFIG:Release>:-Os>)
-set_source_files_properties(host/activity.cc host/loader.cc PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
+# The linker can also come from an out-of-tree FetchContent cache.
+target_compile_options(linker PRIVATE
+    "-ffile-prefix-map=${stain_linker_SOURCE_DIR}=./_deps/stain_linker-src"
+    -ffunction-sections -fdata-sections $<$<CONFIG:Release>:-Os>)
+# Optimize startup and configuration for size. Keep the frame, audio and JNI
+# paths at the normal Release optimization level.
+set_source_files_properties(
+    host/activity.cc host/loader.cc host/main.cc host/preferences.cc
+    host/connectivity.cc host/session.cc host/session_data.cc
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 include(host/audio.cmake)
 add_library(stain_blood STATIC IMPORTED)
 set_target_properties(stain_blood PROPERTIES
@@ -39,6 +46,21 @@ add_executable(stain-runtime host/main.cc host/platform.cc host/preferences.cc h
     host/activity.cc host/audio.cc host/audio_device.cc host/bionic.cc host/looper.cc host/jni_vm.cc host/ime.cc host/java.cc
     host/input.cc host/frames.cc host/connectivity.cc host/fmod.cc)
 target_link_libraries(stain-runtime PRIVATE platform stain_loader stain_display stain_session stain_blood)
+# Compress relative relocations only when the target glibc and linker support DT_RELR.
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LINK_OPTIONS "-Wl,-z,pack-relative-relocs")
+check_cxx_source_compiles("
+    #include <features.h>
+    #if !__GLIBC_PREREQ(2, 36)
+    #error DT_RELR requires glibc 2.36
+    #endif
+    int main() { return 0; }" STAIN_HAVE_RELR FAIL_REGEX "pack-relative-relocs.*ignored")
+cmake_pop_check_state()
+if(STAIN_HAVE_RELR)
+    target_link_options(stain-runtime PRIVATE -Wl,-z,pack-relative-relocs)
+endif()
 if(BUILD_TESTING)
     # Run explicitly on an idle machine. Timing is never a CTest gate.
     add_executable(stain-latency EXCLUDE_FROM_ALL tests/latency.cc host/looper.cc)

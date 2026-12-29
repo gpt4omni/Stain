@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
@@ -47,11 +48,17 @@ int main() {
     for (auto name : {"assets/ssl/cacert.pem", "assets/content/nested/file.txt",
                       "assets/android/b.bin", "assets/ExtraContent/c.bin"}) {
         auto source = zip_source_buffer(zip, "fixture", 7, 0);
-        assert(source && zip_file_add(zip, name, source, 0) >= 0);
+        assert(source);
+        auto index = zip_file_add(zip, name, source, 0);
+        assert(index >= 0 && zip_set_file_compression(zip, index, ZIP_CM_STORE, 0) == 0);
     }
-    // KTX1 header followed by a 4x4 ETC1 block, stored directly in the ZIP.
-    const uint32_t texture[] = {0x58544bab, 0xbb313120, 0x0a1a0a0d, 0x04030201, 0, 1, 0,
-                                0x8d64, 0x1907, 4, 4, 0, 0, 1, 1, 0, 8, 0xffffff, 0};
+    // A page-spanning KTX1 image exposes accidental changes inside a mapped
+    // or heap-backed view even when its header is on an untouched page.
+    constexpr uint32_t edge = 256, image_bytes = edge * edge / 2;
+    uint32_t texture[17 + image_bytes / 4] = {
+        0x58544bab, 0xbb313120, 0x0a1a0a0d, 0x04030201, 0, 1, 0,
+        0x8d64, 0x1907, edge, edge, 0, 0, 1, 1, 0, image_bytes};
+    for (size_t i = 17; i < std::size(texture); i += 2) texture[i] = 0xffffff;
     auto add_texture = [&](const char* path, int method) {
         auto source = zip_source_buffer(zip, texture, sizeof(texture), 0);
         assert(source);
@@ -59,10 +66,13 @@ int main() {
         assert(index >= 0 && zip_set_file_compression(zip, index, method, 0) == 0);
     };
     add_texture("assets/android/textures/sky/test.tex", ZIP_CM_STORE);
+    add_texture("assets/android/textures/cache/test.tex", ZIP_CM_DEFLATE);
     add_texture("assets/android/textures/water/test.ktx", ZIP_CM_DEFLATE);
     add_texture("assets/android/textures/test.bin", ZIP_CM_STORE);
     add_texture("assets/content/test.ktx", ZIP_CM_STORE);
     assert(zip_close(zip) == 0);
+    // The cache contains only the first deflated file. The second has to inflate.
+    std::ofstream(root / "deflated.bin").write(reinterpret_cast<const char*>(texture), sizeof(texture));
     assert(stain_assets_init(apk.c_str()));
     assert(setenv("STAIN_PACKAGE", root.c_str(), 1) == 0);
     auto original = fs::current_path();
@@ -77,8 +87,11 @@ int main() {
     auto open_asset = lookup<AAsset*(AAssetManager*, const char*, int)>("AAssetManager_open");
     auto close_asset = lookup<void(AAsset*)>("AAsset_close");
     auto buffer = lookup<const void*(AAsset*)>("AAsset_getBuffer");
+    auto allocated = lookup<int(AAsset*)>("AAsset_isAllocated");
+    auto cached = open_asset(manager, "android/textures/cache/test.tex", 3);
     auto raw = open_asset(manager, sky, 3);
-    assert(raw && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
+    assert(cached && !allocated(cached));
+    assert(raw && !allocated(raw) && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
     stain_assets_set_etc1_fallback(true);
     size_t n = 0;
     assert(stain_asset_view(sky, nullptr, &n) && n == sizeof(texture));
@@ -87,6 +100,8 @@ int main() {
     assert(stain_asset_view(sky, &data, &n) && n == sizeof(texture));
     assert(converted && buffer(converted) == data && buffer(raw) != data);
     assert(static_cast<const uint8_t*>(data)[28] == 0xf0);
+    assert(stain_asset_view("android/textures/cache/test.tex", &data, &n));
+    assert(n == sizeof(texture) && !std::memcmp(data, buffer(converted), n));
     off_t offset, length;
     assert(lookup<int(AAsset*, off_t*, off_t*)>("AAsset_openFileDescriptor")(
         converted, &offset, &length) == -1);
@@ -116,8 +131,13 @@ int main() {
     auto read_asset = lookup<int(AAsset*, void*, size_t)>("AAsset_read");
     assert(read_asset(converted, bytes, sizeof bytes) == sizeof bytes);
     assert(bytes[7] == 0x83f0 && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
+    auto heap = open_asset(manager, "android/textures/water/test.ktx", 3);
+    assert(heap && allocated(heap));
+    for (auto asset : {raw, cached, heap}) {
+        assert(!std::memcmp(buffer(asset), texture, sizeof(texture)));
+        close_asset(asset);
+    }
     close_asset(converted);
-    close_asset(raw);
 
     auto open_file = lookup<int(const char*, int, ...)>("open");
     auto stream = lookup<FILE*(const char*, const char*)>("fopen");
