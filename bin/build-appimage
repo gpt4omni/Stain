@@ -45,12 +45,20 @@ fetch 949c5428cd3427486ac6c4dfc6d9400ce786c504c02334acc903c873aa52d14f \
     https://deb.debian.org/debian/pool/main/libs/libsecret/libsecret-1-0_0.21.7-1_amd64.deb
 ar p "$cache/libsecret-1-0_0.21.7-1_amd64.deb" data.tar.xz | tar -xJf - -C "$tmp"
 
+# Keep SDL's Vulkan surface, window, input, GLES and software IME renderers.
+# The player submits directly to Vulkan or EGL and never uses SDL's GPU API.
+# Pack relative relocations like the other bundled Arch libraries.
 # Load the desktop's video and audio backends dynamically. Use SDL's double
 # precision fallbacks for float math entry points versioned GLIBC_2.43.
 tar -xzf "$cache/SDL3-3.4.22.tar.gz" -C "$cache"
 cmake -G Ninja -S "$cache/SDL3-3.4.22" -B "$cache/sdl3" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_C_FLAGS=-fno-math-errno \
+    -DCMAKE_C_FLAGS_RELEASE="-Os -DNDEBUG" \
+    -DCMAKE_SHARED_LINKER_FLAGS_RELEASE="-Wl,-z,pack-relative-relocs" \
     -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_INSTALL=OFF \
+    -DSDL_GPU=OFF -DSDL_RENDER_VULKAN=OFF -DSDL_CAMERA=OFF -DSDL_KMSDRM=OFF \
+    -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_HIDAPI=OFF -DSDL_SENSOR=OFF \
+    -DSDL_POWER=OFF -DSDL_TRAY=OFF -DSDL_DIALOG=OFF \
     -DSDL_DEPS_SHARED=ON -DLIBC_HAS_ACOSF=OFF -DLIBC_HAS_ASINF=OFF \
     -DLIBC_HAS_ATAN2F=OFF -DLIBC_HAS_LOG10F=OFF -DLIBC_HAS_SQRTF=OFF >"$cache/sdl3.log"
 grep -E 'Video drivers:|Audio drivers:' "$cache/sdl3.log"
@@ -59,6 +67,11 @@ for driver in wayland x11; do
         echo "Missing SDL $driver development dependencies. See $cache/sdl3.log" >&2; exit 1
     }
 done
+if ! grep -Eq 'SDL_VULKAN .*: ON$' "$cache/sdl3.log" ||
+   ! grep -q 'Render drivers:.*ogl_es2' "$cache/sdl3.log"; then
+    echo "Missing SDL Vulkan surface or GLES2 renderer support. See $cache/sdl3.log" >&2
+    exit 1
+fi
 if ! grep -Eq 'Audio drivers:.*(pulseaudio|pipewire|alsa)' "$cache/sdl3.log"; then
     echo "Missing SDL audio development dependencies. See $cache/sdl3.log" >&2
     exit 1
@@ -75,17 +88,18 @@ install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} "$app/usr/
 cp -a build/verify-android "$app/usr/bin/"
 install -m755 build/stain-runtime "$lib/"
 touch -r build/stain-runtime "$app/usr/bin/stain-runtime"
-install -m755 "$cache/sdl3/libSDL3.so.0" "$tmp/usr/lib/x86_64-linux-gnu/libsecret-1.so.0" "$lib/"
+install -s -m755 "$cache/sdl3/libSDL3.so.0" "$lib/"
+install -m755 "$tmp/usr/lib/x86_64-linux-gnu/libsecret-1.so.0" "$lib/"
 install -m644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} "$doc/"
 install -m644 "$cache/SDL3-3.4.22/LICENSE.txt" "$doc/SDL3.txt"
 install -m644 "$tmp/usr/share/doc/libsecret-1-0/copyright" "$doc/libsecret.txt"
 
 # Keep the graphics drivers, GLib, system crypto and glibc from the desktop.
-# Copy the actual SONAME even on systems that use a different libzip ABI.
+# libzip also needs the build system's bzip2 SONAME, which varies by distro.
 ldd build/stain-runtime > "$tmp/deps"
 while read -r soname arrow path; do
     case "$soname" in
-        libelf.so.*|libdeflate.so.*|libzip.so.*|libz-ng.so.*|libjson-c.so.*|libgcc_s.so.*|libstdc++.so.*)
+        libelf.so.*|libdeflate.so.*|libzip.so.*|libbz2.so.*|libjson-c.so.*|libgcc_s.so.*|libstdc++.so.*)
             # Drop the load address, preserving spaces in the resolved path.
             path=${path% \(0x*\)}
             if [[ $arrow != '=>' || ! -f $path ]]; then
@@ -95,13 +109,13 @@ while read -r soname arrow path; do
             install -m755 -- "$path" "$lib/$soname" ;;
     esac
 done < "$tmp/deps"
-for pkg in libdeflate libzip zlib-ng json-c gcc; do
+for pkg in libdeflate libzip bzip2 json-c gcc; do
     if [[ -d /usr/share/licenses/$pkg ]]; then
         cp -rL "/usr/share/licenses/$pkg" "$doc/"
     fi
 done
 for file in /usr/share/licenses/spdx/LGPL-{2.1,3.0}-only.txt /usr/share/common-licenses/LGPL-{2.1,3} \
-            /usr/share/doc/{libdeflate0,libzip[0-9]*,libjson-c5,libstdc++6,libelf1*,libz-ng*}/copyright; do
+            /usr/share/doc/{libdeflate0,libzip[0-9]*,libbz2-1.0,libjson-c5,libstdc++6,libelf1*}/copyright; do
     if [[ -f $file ]]; then install -Dm644 "$file" "$doc/${file#/usr/share/}"; fi
 done
 
@@ -127,9 +141,13 @@ fi
 image=Stain-$version-x86_64.AppImage
 tool=$cache/appimagetool-x86_64.AppImage
 chmod +x "$tool"
-ARCH=x86_64 VERSION=$version "$tool" --appimage-extract-and-run \
-    --no-appstream --runtime-file "$cache/runtime-x86_64" "$app" "$tmp/$image"
-env -i PATH=/usr/bin:/bin HOME="$tmp" "$tmp/$image" --appimage-extract-and-run --help > "$tmp/help"
+# Keep the default 128 KiB blocks to bound the runtime's decompression cache.
+# Keep both temporary AppImage extractions inside the build's cleanup scope.
+TMPDIR="$tmp" ARCH=x86_64 VERSION=$version "$tool" --appimage-extract-and-run \
+    --no-appstream --runtime-file "$cache/runtime-x86_64" \
+    --mksquashfs-opt=-Xcompression-level --mksquashfs-opt=19 \
+    --mksquashfs-opt=-processors --mksquashfs-opt="${STAIN_JOBS:-8}" "$app" "$tmp/$image"
+env -i PATH=/usr/bin:/bin HOME="$tmp" TMPDIR="$tmp" "$tmp/$image" --appimage-extract-and-run --help > "$tmp/help"
 grep -F "Stain $version " "$tmp/help"
 mv -T "$tmp/$image" "dist/$image"
 sha256sum "dist/$image"

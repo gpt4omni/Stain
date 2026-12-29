@@ -129,16 +129,53 @@ def sdk_identity(apk):
     return digests, fields
 
 
-def bundled_identity(apk):
+@contextlib.contextmanager
+def verification_runtime():
+    """Use a direct JRE in AppImage, or unpack Flatpak's JRE for this check."""
+    archive = VERIFIER / "runtime.tar.xz"
+    if not archive.is_file():
+        yield VERIFIER
+        return
+
+    import lzma
+    import tarfile
+
+    # Flatpak supplies private tmpfs directories. Ignore caller-provided TMPDIR.
+    for directory in ("/tmp", f"/run/user/{os.getuid()}"):
+        try:
+            if os.statvfs(directory).f_flag & (os.ST_NOEXEC | os.ST_RDONLY):
+                continue
+            scratch = tempfile.TemporaryDirectory(prefix="stain-verify-", dir=directory)
+            break
+        except OSError:
+            continue
+    else:
+        raise Error("Stain needs executable temporary space for APK verification.")
+
+    with scratch as runtime:
+        try:
+            with lzma.open(archive) as stream, tarfile.open(fileobj=stream, mode="r:") as image:
+                image.extractall(runtime, filter="data")
+                # tar ends before the XZ footer. Check the entire stream before exec.
+                while stream.read(65536):
+                    pass
+        except (EOFError, lzma.LZMAError, tarfile.TarError) as exc:
+            raise Error("Stain's packaged Java runtime is damaged. Reinstall Stain.") from exc
+        yield Path(runtime)
+
+
+def bundled_identity(apk, runtime=None):
     # The release bundles supply a private Java runtime and Android apksig.
     # Never resolve a verifier from the game's data directory or PATH.
     env = os.environ.copy()
     for key in ("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "CLASSPATH"):
         env.pop(key, None)
-    result = subprocess.run(
-        [VERIFIER / "bin/java", "-cp", ".:apksig.jar", "VerifyApk", apk.absolute()],
-        cwd=VERIFIER, env=env, capture_output=True, timeout=90,
-    )
+    jre = verification_runtime() if runtime is None else contextlib.nullcontext(runtime)
+    with jre as root:
+        result = subprocess.run(
+            [root / "bin/java", "-cp", ".:apksig.jar", "VerifyApk", apk.absolute()],
+            cwd=VERIFIER, env=env, capture_output=True, timeout=90,
+        )
     lines = result.stdout.decode("ascii", errors="replace").splitlines()
     if result.returncode or len(lines) != 5:
         raise Error(f"{apk.name} failed Android APK verification. Use an unmodified official build.")
@@ -149,8 +186,8 @@ def bundled_identity(apk):
     return frozenset(pins.split(",")), fields
 
 
-def verify(apk, split=False):
-    digests, fields = bundled_identity(apk) if VERIFIER.is_dir() else sdk_identity(apk)
+def verify(apk, split=False, *, runtime=None):
+    digests, fields = bundled_identity(apk, runtime) if VERIFIER.is_dir() else sdk_identity(apk)
     if not digests or not digests <= SIGNERS:
         raise Error(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
     code, name = fields.get("versionCode", ""), fields.get("versionName", "")
@@ -163,14 +200,16 @@ def verify(apk, split=False):
 
 
 def verify_build(directory):
-    code, name, keys = verify(directory / BASE)
-    split = directory / SPLIT
-    if not split.is_symlink():
-        scode, sname, skeys = verify(split, True)
-        if scode != code or (sname and sname != name) or skeys != keys:
-            raise Error("Base and split must share the same version and signing certificates.")
-    elif split.readlink() != Path(BASE):
-        raise Error(f"Unexpected split link in {directory}.")
+    # Unpack once even when the base and the x86_64 split need separate checks.
+    with verification_runtime() as runtime:
+        code, name, keys = verify(directory / BASE, runtime=runtime)
+        split = directory / SPLIT
+        if not split.is_symlink():
+            scode, sname, skeys = verify(split, True, runtime=runtime)
+            if scode != code or (sname and sname != name) or skeys != keys:
+                raise Error("Base and split must share the same version and signing certificates.")
+        elif split.readlink() != Path(BASE):
+            raise Error(f"Unexpected split link in {directory}.")
     with zipfile.ZipFile(directory / BASE) as base:
         if not any(p.startswith("assets/") for p in base.namelist()):
             raise Error("The base APK has no Roblox assets.")

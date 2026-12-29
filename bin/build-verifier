@@ -3,6 +3,8 @@
 set -euo pipefail
 script=$(readlink -f -- "$0")
 cd -- "${script%/*}/.."
+# Package modes must be stable and readable outside the build account.
+umask 022
 jdk=${JAVA_HOME:-"$HOME/.local/share/mise/installs/java/17"}
 if [[ ! -x $jdk/bin/jlink || ! -x $jdk/bin/javac ]] && jlink=$(command -v jlink); then
     jlink=$(readlink -f -- "$jlink")
@@ -30,8 +32,14 @@ fetch 7ae2e5980c77d853e3513074ee7c822bbdcdcde1668889d17faa7fe8bc8aa821 apksig.ja
 fetch cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30 Apache-2.0.txt \
     https://www.apache.org/licenses/LICENSE-2.0.txt
 out=$tmp/verify-android
+# Share class constants and let the outer package compress the image as a whole.
+# The verifier is a short, single-use process. Start with a small heap that can
+# still grow for large APKs and avoid leaving JVM performance files in /tmp.
 "$jdk/bin/jlink" --add-modules java.base,jdk.crypto.ec --strip-debug --no-header-files \
-    --no-man-pages --compress=2 --output "$out"
+    --no-man-pages --compress=1 --add-options="-Xms32m -XX:+UseSerialGC -XX:-UsePerfData" \
+    --output "$out"
+# jlink strips debug info but leaves the static symbol tables in the JVM.
+find "$out/lib" -type f -name '*.so' -exec strip --strip-unneeded {} +
 "$jdk/bin/javac" --release 17 -cp "$cache/apksig.jar" -d "$out" packaging/verifier/VerifyApk.java
 install -m644 "$cache/apksig.jar" "$cache/Apache-2.0.txt" "$out/"
 if [[ -f "$jdk/NOTICE" ]]; then install -m644 "$jdk/NOTICE" "$out/NOTICE"; fi

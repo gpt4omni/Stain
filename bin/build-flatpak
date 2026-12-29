@@ -38,12 +38,12 @@ bundle=Stain-$version-x86_64.flatpak
 flatpak build-init --arch=x86_64 "$build" "$id" "$platform" "$platform" "$branch"
 install -Dm755 build/{stain,stain-runtime} -t "$app/bin"
 install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} -t "$app/bin"
-cp -a build/verify-android "$app/bin/"
+bin/pack-verifier "$app/bin/verify-android"
 install -Dm644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} -t "$app/share/licenses/stain"
 
 # Extra SONAMEs required by the Arch build, including libzip's bzip2 dependency.
-install -Dm755 /usr/lib/{libzip.so.5,libbz2.so.1.0,libz-ng.so.2,libdeflate.so.0,libjson-c.so.5} -t "$app/lib"
-cp -a /usr/share/licenses/{libzip,bzip2,zlib-ng,libdeflate,json-c} "$app/share/licenses/"
+install -Dm755 /usr/lib/{libzip.so.5,libbz2.so.1.0,libdeflate.so.0,libjson-c.so.5} -t "$app/lib"
+cp -a /usr/share/licenses/{libzip,bzip2,libdeflate,json-c} "$app/share/licenses/"
 
 # Catch incompatible host libraries and missing launcher dependencies before export.
 flatpak build --runtime --readonly "$build" sh -eu -c '
@@ -51,9 +51,20 @@ flatpak build --runtime --readonly "$build" sh -eu -c '
     status=0
     message=$(LD_BIND_NOW=1 stain-runtime 2>&1) || status=$?
     if test "$status" != 2; then echo "$message" >&2; exit 1; fi
-    python3 -I -c "import gi, ssl; gi.require_version(\"Gtk\", \"4.0\"); from gi.repository import Gtk"
-    /app/bin/verify-android/bin/java -version
 ' sh "$version"
+flatpak build --runtime --readonly "$build" python3 -I - <<'PY'
+import gi
+import runpy
+import ssl
+import subprocess
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk
+
+packages = runpy.run_path("/app/bin/packages.py")
+with packages["verification_runtime"]() as runtime:
+    subprocess.run([runtime / "bin/java", "-version"], check=True)
+PY
 
 install -Dm644 packaging/stain.svg "$app/share/icons/hicolor/scalable/apps/$id.svg"
 install -Dm644 "$metainfo" -t "$app/share/metainfo"

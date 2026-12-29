@@ -1,0 +1,36 @@
+#!/usr/bin/python3 -I
+"""Stage the offline Java verifier for the Flatpak's read-only app tree."""
+
+import lzma
+from pathlib import Path
+import shutil
+import sys
+import tarfile
+
+
+def normalize(entry):
+    # Keep a reproducible archive. The legal notice links stay outside it.
+    if not (entry.isfile() or entry.isdir()):
+        raise ValueError(f"Unexpected runtime entry: {entry.name}")
+    entry.uid = entry.gid = entry.mtime = 0
+    entry.uname = entry.gname = ""
+    return entry
+
+
+if len(sys.argv) != 2:
+    raise SystemExit("Usage: bin/pack-verifier NEW_DIRECTORY")
+
+root = Path(__file__).resolve().parents[1]
+source = root / "build/verify-android"
+dest = Path(sys.argv[1])
+runtime = ("bin", "conf", "lib", "release")
+# Leave the pinned JAR, verifier class, licenses and notices directly accessible.
+shutil.copytree(source, dest, symlinks=True,
+                ignore=lambda directory, names: runtime if Path(directory) == source else ())
+
+# The x86 filter helps compress the large native HotSpot library.
+filters = [{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2, "preset": 6}]
+with lzma.open(dest / "runtime.tar.xz", "xb", filters=filters) as compressed:
+    with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.GNU_FORMAT) as image:
+        for part in runtime:
+            image.add(source / part, arcname=part, filter=normalize)
