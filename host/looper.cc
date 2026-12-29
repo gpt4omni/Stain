@@ -103,9 +103,12 @@ struct AChoreographer {
         std::lock_guard lock(mutex);
         auto it = std::upper_bound(frames.begin(), frames.end(), earliest,
                                    [](int64_t t, const Frame& f) { return t < f.earliest; });
-        bool first = it == frames.begin();
+        // The pending timer already covers an earlier request in the same
+        // display interval. An empty queue always needs a fresh one-shot.
+        const bool rearm = it == frames.begin() &&
+                           (frames.empty() || earliest < next_tick - period);
         frames.insert(it, Frame{earliest, data, frame, vsync});
-        if (first) arm();
+        if (rearm) arm();
     }
 
     void set_period(int64_t next) {
@@ -389,7 +392,8 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
 
 int ALooper_pollAll(int timeout_ms, int* fd, int* events, void** data) {
     using namespace std::chrono;
-    const auto deadline = steady_clock::now() + milliseconds(timeout_ms);
+    const auto deadline = timeout_ms > 0 ? steady_clock::now() + milliseconds(timeout_ms)
+                                         : steady_clock::time_point{};
     for (;;) {
         int result = ALooper_pollOnce(timeout_ms, fd, events, data);
         if (result != ALOOPER_POLL_CALLBACK) return result;

@@ -1,5 +1,6 @@
 #include "looper.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -241,6 +242,20 @@ void check_frames(int64_t expected) {
     CHECK(delayed >= start.tv_sec * 1'000'000'000 + start.tv_nsec + 40'000'000);
     AChoreographer_unregisterRefreshRateCallback(c, refresh, &period);
     CHECK(poll_once(25) == ALOOPER_POLL_TIMEOUT);
+
+    // Earlier requests may share the armed display tick. Cross a tick
+    // boundary too, then check that every callback kept its own deadline.
+    int64_t times[32]{};
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+    for (int i = 31; i >= 0; --i)
+        AChoreographer_postFrameCallbackDelayed64(c, refresh, &times[i], i);
+    while (std::ranges::find(times, 0) != std::end(times))
+        CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+    for (int i = 0; i < 32; ++i) {
+        CHECK(times[i] >= start.tv_sec * 1'000'000'000 + start.tv_nsec + i * 1'000'000);
+        CHECK(times[i] % expected == 0);
+    }
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
 
     int64_t next_frame[2]{};
     std::thread worker([&] {
