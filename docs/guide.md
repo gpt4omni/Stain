@@ -3,7 +3,7 @@
 For the quick install, see the [README](../README.md#install).
 
 Replace `stain` in these examples with `flatpak run io.github.gpt4omni.Stain`
-or `./Stain-0.4.0-x86_64.AppImage` for the corresponding release package.
+or `./Stain-0.5.0-x86_64.AppImage` for the corresponding release package.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
 ```sh
@@ -41,8 +41,8 @@ then open **Stain** or run `stain` in a terminal.
 The launch screen saves preferences in `$XDG_CONFIG_HOME/stain/launcher.json`
 (normally `~/.config/stain/launcher.json`). The **Open** button applies
 them on every launch. Direct commands and desktop shortcuts use their own
-arguments. You can pass `--fps N` and `--scale N` in either order to
-`play`, `meter`, `profile` or `smoke`.
+arguments. You can pass `--fps N`, `--scale N` and `--arrows camera|game`
+in any order to `play`, `meter`, `profile` or `smoke`. Use each option at most once.
 
 With no valid installation, starting the player triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
@@ -109,6 +109,12 @@ return the pointer to the start of the drag. In first person and Shift
 Lock, Stain follows the game's request to keep the pointer centered.
 Switching away from the game releases the pointer.
 
+By default, **←** and **→** turn the camera at a speed that follows
+your in-game **Camera Sensitivity**. To use the keys for steering or
+other game controls, choose **Settings → Left/right arrows → Game keys**
+in Stain and save. For one launch, use `stain play --arrows game`.
+The up and down arrows keep their usual behavior.
+
 In a game, press **Esc** and open **Settings → Display & Graphics**.
 Scroll past **Reduce motion** to **Maximum Frame Rate**. On build 24086
 you can select **Default** or a limit from 60 to 240 FPS. Stain asks the
@@ -124,9 +130,17 @@ save unless you change it in the game. Select **In-game** to use your saved
 in-game limit on future launches. Higher targets can increase heat and
 power consumption. A target of 2,000 FPS allows 0.5 ms per frame.
 
-The OpenGL ES fallback can otherwise wait for one display refresh on
-every frame. For targets above 240 FPS, Stain asks EGL to skip that wait
-when the window is first bound. The driver can enforce a
+At targets above 500 FPS, the avatar can stay visible in first person
+or turn transparent after zooming out. Stain briefly limits rendering
+to 240 FPS so the fade can finish. The limit lasts 0.55 seconds after
+scrolling into first person or using the vertical wheel with the pointer
+centered, including Shift Lock. Each qualifying scroll restarts the timer.
+Your saved frame rate stays the same.
+
+The OpenGL ES fallback normally waits one display refresh per frame.
+When your target exceeds the display's reported refresh rate, Stain asks
+EGL to skip that wait on the first window bind. Targets above 240 FPS
+always request this, even if the refresh rate is unknown. The driver can enforce a
 [minimum swap interval](https://github.com/KhronosGroup/EGL-Registry/blob/main/sdk/docs/man/eglSwapInterval.xml).
 Stain leaves subsequent in-game changes alone. Vulkan uses its own
 presentation settings.
@@ -219,6 +233,10 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   Each raw row records when its longest interval ended (`max_frame_end_ms`)
   and how long ago the last frame arrived (`present_age_ms`). A pause can
   span several rows before the next frame completes the interval.
+- **Gameplay RSS** is the median resident memory reported at the end of
+  complete gameplay intervals. **Peak RSS** includes the menu and loading
+  screens. Both figures include shared memory and file-backed pages.
+  Compare the same scene after a similar warmup to measure changes.
 - **Game presents** shows how many frames the client submitted successfully
   through Vulkan and EGL during gameplay. The monitor can display fewer frames.
   A menu can use a different graphics API from the game. Check this line

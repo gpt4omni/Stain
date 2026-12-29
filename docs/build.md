@@ -14,8 +14,7 @@ drivers. Install the following tools and development files.
 - The desktop launch screen uses PyGObject and GTK 4 (`python-gobject`
   and `gtk4` on Arch Linux). Direct launches work without GTK.
 - SDL3, Vulkan, EGL, OpenGL ES 2, `wayland-egl`, libelf, libzip, libdeflate,
-  libsecret, json-c, zlib and zlib-ng with its native API. The build requires `wayland-egl`
-  even if you use X11.
+  libsecret and json-c. The build requires `wayland-egl` even if you use X11.
 - JDK 17+ with JNI headers. Set `JAVA_HOME` if CMake cannot find the JDK.
   Package verification uses `aapt` and `apksigner` from Android SDK Build
   Tools. Set `ANDROID_HOME` to the SDK, use `~/Android/Sdk`, or put both
@@ -47,8 +46,11 @@ The commands in the player guide assume `~/.local/bin` is on `PATH`.
 These commands target an Arch Linux x86-64 build machine. Use a JDK 17
 installation with `jlink` and `javac`. The release builds use Eclipse
 Temurin 17.0.21.1+2. The verifier builder fetches a pinned Android apksig
-library and creates a small Java image for it. The packages run without
-a system JDK or Android SDK.
+library and creates a small Java image for it. The AppImage runs Java
+from its compressed filesystem. The Flatpak unpacks Java into a private
+temporary directory for package verification and removes it afterward.
+Allow about 34 MiB of temporary space during this check. Neither package
+requires a system JDK or Android SDK.
 
 Install Flatpak, GNOME Platform 51, desktop-file-utils and AppStream with
 `appstreamcli compose` for the Flatpak. For the AppImage, install curl,
@@ -61,7 +63,7 @@ bin/test
 bin/build-verifier
 bin/build-flatpak
 bin/build-appimage --no-build
-(cd dist && sha256sum Stain-*.flatpak Stain-*.AppImage > SHA256SUMS)
+(cd dist && sha256sum Stain-0.5.0-x86_64.{AppImage,flatpak} > SHA256SUMS)
 ```
 
 The builders write to `dist/`. Run `bin/build-appimage` without arguments
@@ -94,9 +96,28 @@ ctest --test-dir build/standalone --output-on-failure -R '^(input|ime|audio|java
 ```
 
 The input tests hold E while moving, inject keyboard repeats and check
-release on focus loss. The audio tests feed synthetic samples through
+release on focus loss. They also time arrow turns at different polling
+rates and check short taps, opposing keys and text entry.
+The audio tests feed synthetic samples through
 the Java and OpenSL ES adapters and verify SDL mixing, including mute and
 shutdown while a writer is blocked. They use a dummy output device.
+
+### Check first-person zoom
+
+Run `ctest --test-dir build/standalone -R '^(input|display)$' --output-on-failure`
+to check the wheel trigger and frame timing. At very high frame rates the
+avatar can stay opaque in first person or transparent after zooming out.
+For explicit targets above 500 FPS, Stain briefly paces successful Vulkan
+and EGL window presents at up to 240 FPS. The window ends 550 ms after the
+last qualifying zoom action. Slower frames incur no extra wait.
+
+To verify in a loaded game, zoom all the way in and back out, then repeat
+with Shift Lock. A free pointer must enter center lock within 300 ms of a
+zoom-in. With the pointer already centered, either wheel direction qualifies
+because Shift Lock can keep the pointer centered through the entire gesture.
+Check that the avatar fades both ways and normal pacing resumes. Ordinary
+free-pointer scrolling, the **In-game** setting and targets of 500 FPS or
+less should leave pacing unchanged.
 
 ### Test rendering without a client
 
@@ -125,9 +146,10 @@ It needs GPU acceleration and `highp` fragment shader support.
 
 To check EGL pacing, repeat a run at a fixed scale with
 `STAIN_FPS_TARGET=2000` in the benchmark environment. Compare it with the
-same run at `STAIN_FPS_TARGET=240` and with the variable unset. The GPU
-test binds its context through Stain's EGL adapter, so the first run also
-exercises the high-target swap interval request.
+same run at `STAIN_FPS_TARGET=240` and with the variable unset. To exercise
+the refresh-rate check, use `--refresh-rate=60000` and compare targets of
+60 and 120. The GPU test binds through Stain's EGL adapter but runs without
+the game's frame limiter. Its swap rate can exceed the requested target.
 
 Check that `output` stays at 1920×1080 and `extent` shrinks. This example
 requests a virtual 240 Hz display and 12 draws per frame. Each full-screen
@@ -160,6 +182,10 @@ and the APK index into the host through [one C interface](../runtime/abi.blood).
 The [input adapter](../host/input.cc) maps each physical SDL key to a Linux
 scan code and an Android key code. The engine expects those two codes in
 that order for gameplay. Text entry uses the active keyboard layout.
+In a loaded game, unmodified left and right arrows send horizontal pan
+events so the player applies its current camera sensitivity. Stain uses
+SDL timestamps to measure each hold. With `--arrows game` or a player
+without pan support, Stain sends the original key events.
 
 The [Blood APK index](../depot/lib.blood) locates ZIP entries in a read-only
 mapping. The [asset reader](../host/assets.cc) returns views of stored entries
@@ -181,14 +207,14 @@ both paths, then alternates their order across 11 pairs of fresh processes.
 Each run checks all bytes against a separate libzip decode. The timers
 exclude installation, process startup, indexing and verification.
 
-One warm-cache run covered 605 assets totaling 94,194,517 bytes. All bytes
+A warm-cache run with Stain 0.5.0 covered 605 assets totaling 94,194,517 bytes. All bytes
 used mapped storage on the mapped path. Median elapsed times were as follows.
 
 | Workload | ZIP reader | Mapped reader |
 | --- | ---: | ---: |
-| Obtain a view of every asset | 43.511 ms | 1.131 ms |
-| Obtain views and read every byte for CRC32 | 47.567 ms | 6.581 ms |
-| Repeat cached lookups 64 times | 0.612 ms | 0.612 ms |
+| Obtain a view of every asset | 33.585 ms | 1.215 ms |
+| Obtain views and read every byte for CRC32 | 36.440 ms | 5.654 ms |
+| Repeat cached lookups 64 times | 0.611 ms | 0.597 ms |
 
 The second row includes the first pass. Requesting a view alone can defer
 page faults. These timings describe local asset access only. They provide
