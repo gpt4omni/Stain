@@ -356,7 +356,8 @@ static void test_buffer_meter() {
     static int count;
     static unsigned width, height;
     CHECK(!stain_meter_present);
-    stain_meter_present = [](unsigned version, unsigned w, unsigned h) {
+    stain_meter_present = [](unsigned version, unsigned w, unsigned h, StainPresenter api) {
+        CHECK(api == StainPresenter::Vulkan);
         CHECK(version == stain_display_revision());
         ++count;
         width = w;
@@ -462,6 +463,8 @@ static void test_egl(void* window, SDL_Window* main) {
     auto destroy = lookup<decltype(&eglDestroySurface)>("eglDestroySurface");
     auto get = lookup<decltype(&eglGetProcAddress)>("eglGetProcAddress");
     CHECK(reinterpret_cast<decltype(query)>(get("eglQuerySurface")) == query);
+    auto bind = lookup<decltype(&eglMakeCurrent)>("eglMakeCurrent");
+    CHECK(reinterpret_cast<decltype(bind)>(get("eglMakeCurrent")) == bind);
     auto swap = reinterpret_cast<decltype(&eglSwapBuffers)>(get("eglSwapBuffers"));
     CHECK(swap);
     int before = frames;
@@ -488,10 +491,10 @@ static void test_egl(void* window, SDL_Window* main) {
         CHECK(pbuffer && query(display, pbuffer, EGL_WIDTH, &value) && value == 17);
         CHECK(query(display, pbuffer, EGL_HEIGHT, &value) && value == 11);
         auto offscreen_context = eglCreateContext(display, pbuffer_config, nullptr, version);
-        CHECK(offscreen_context && eglMakeCurrent(display, pbuffer, pbuffer, offscreen_context));
+        CHECK(offscreen_context && bind(display, pbuffer, pbuffer, offscreen_context));
         CHECK(swap(display, pbuffer) && frames == before);
         CHECK(!stain_meter_present);
-        stain_meter_present = [](unsigned, unsigned, unsigned) { ++samples; };
+        stain_meter_present = [](unsigned, unsigned, unsigned, StainPresenter) { ++samples; };
         CHECK(swap(display, pbuffer) && samples == previous_samples && frames == before);
         stain_meter_present = nullptr;
         CHECK(eglMakeCurrent(display, nullptr, nullptr, nullptr));
@@ -499,7 +502,7 @@ static void test_egl(void* window, SDL_Window* main) {
         CHECK(destroy(display, pbuffer));
     }
     auto context = eglCreateContext(display, config, nullptr, version);
-    CHECK(context && eglMakeCurrent(display, surface, surface, context));
+    CHECK(context && bind(display, surface, surface, context));
     lookup<decltype(&glClearColor)>("glClearColor")(1, 0, 0, 1);
     lookup<decltype(&glClear)>("glClear")(GL_COLOR_BUFFER_BIT);
     GLubyte pixel[4]{};
@@ -508,7 +511,8 @@ static void test_egl(void* window, SDL_Window* main) {
     CHECK(swap(display, surface) && frames == before + 1);
     CHECK(!swap(display, EGL_NO_SURFACE) && frames == before + 1);
     eglGetError();
-    stain_meter_present = [](unsigned revision, unsigned width, unsigned height) {
+    stain_meter_present = [](unsigned revision, unsigned width, unsigned height, StainPresenter api) {
+        CHECK(api == StainPresenter::EGL);
         CHECK(revision == stain_display_revision());
         if (!std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
             const auto size = stain_window_size();
@@ -663,6 +667,48 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(!SDL_CursorVisible());
 }
 
+static void test_key_repeat(SDL_WindowID id) {
+    static std::string received;
+    received.clear();
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_KEY_DOWN) received += e.key.repeat ? 'r' : 'd';
+        if (e.type == SDL_EVENT_KEY_UP) received += 'u';
+    });
+    auto push = [id](bool down, Uint64 ms, SDL_KeyboardID keyboard = 1,
+                     SDL_Scancode sc = SDL_SCANCODE_F) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.windowID = id;
+        e.key.down = down;
+        e.key.timestamp = SDL_MS_TO_NS(ms);
+        e.key.scancode = sc;
+        e.key.which = keyboard;
+        CHECK(SDL_PushEvent(&e));
+    };
+    stain_display_client_ready(true);
+    push(true, 1);
+    for (int i = 0; i < 26; ++i) {
+        push(false, 211 + i * 45);
+        push(true, 211 + i * 45);
+        CHECK(stain_pump());
+    }
+    push(false, 1400);
+    CHECK(stain_pump() && received == "d" + std::string(26, 'r') + "u");
+    // Distinct taps, devices and keys must retain their original edges.
+    received.clear();
+    push(true, 1500);
+    push(false, 1520);
+    push(true, 1521);
+    push(false, 1540);
+    push(true, 1540, 2);
+    push(false, 1560, 2);
+    push(true, 1560, 2, SDL_SCANCODE_E);
+    push(false, 1580, 2, SDL_SCANCODE_E);
+    CHECK(stain_pump() && received == "dudududu");
+    stain_display_client_ready(false);
+    stain_on_event(nullptr);
+}
+
 static void test_drag_batch(SDL_WindowID id) {
     // Use SDL's real dummy driver. Switching relative mode in the button
     // callback flushes mouse motion still in SDL's queue.
@@ -673,6 +719,10 @@ static void test_drag_batch(SDL_WindowID id) {
             auto* window = SDL_GetWindowFromID(e.button.windowID);
             CHECK(window && SDL_SetWindowRelativeMouseMode(window, down));
             received.push_back(down ? 1 : 2);
+        } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+            auto* window = SDL_GetWindowFromID(e.window.windowID);
+            CHECK(window && SDL_SetWindowRelativeMouseMode(window, false));
+            received.push_back(4);
         } else if (e.type == SDL_EVENT_MOUSE_MOTION) {
             received.push_back(int(e.motion.xrel));
         } else if (e.type == SDL_EVENT_KEY_DOWN) {
@@ -685,7 +735,8 @@ static void test_drag_batch(SDL_WindowID id) {
         e.button.windowID = id;
         if (type == SDL_EVENT_MOUSE_MOTION) e.motion.xrel = delta;
         else if (type == SDL_EVENT_KEY_DOWN) e.key.scancode = SDL_SCANCODE_W;
-        else e.button.button = SDL_BUTTON_RIGHT;
+        else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN || type == SDL_EVENT_MOUSE_BUTTON_UP)
+            e.button.button = SDL_BUTTON_RIGHT;
         CHECK(SDL_PushEvent(&e));
     };
     push(SDL_EVENT_MOUSE_BUTTON_DOWN);
@@ -696,18 +747,30 @@ static void test_drag_batch(SDL_WindowID id) {
     push(SDL_EVENT_MOUSE_MOTION, 7);
     CHECK(stain_pump());
     CHECK(received == std::vector<int>({1, 401, 3, -1500, 2, 7}));
+    // A drag held from the previous pump ends on focus loss. Preserve
+    // motion queued after the window has already regained focus.
+    push(SDL_EVENT_MOUSE_BUTTON_DOWN);
+    CHECK(stain_pump());
+    received.clear();
+    push(SDL_EVENT_WINDOW_FOCUS_LOST);
+    push(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    push(SDL_EVENT_MOUSE_MOTION, 93);
+    CHECK(stain_pump() && received == std::vector<int>({4, 93}));
     stain_on_event(nullptr);
 }
 
 static void test_wait() {
     using stain::framerate::tick_ns;
-    static_assert(tick_ns(0, true, false) == 1'000'000);
-    static_assert(tick_ns(240, true, false) == 1'000'000);
-    static_assert(tick_ns(400, true, false) == 625'000);
-    static_assert(tick_ns(500, true, false) == 500'000);
-    static_assert(tick_ns(2000, true, false) == 500'000);
-    static_assert(tick_ns(2000, false, true) == 1'000'000);
-    static_assert(tick_ns(2000, true, true) == 4'000'000);
+    static_assert(tick_ns(0, true, false, true) == 1'000'000);
+    static_assert(tick_ns(240, true, false, true) == 1'000'000);
+    static_assert(tick_ns(400, true, false, true) == 625'000);
+    static_assert(tick_ns(500, true, false, true) == 500'000);
+    static_assert(tick_ns(1000, true, false, true) == 250'000);
+    static_assert(tick_ns(2000, true, false, true) == 125'000);
+    static_assert(tick_ns(4000, true, false, true) == 125'000);
+    static_assert(tick_ns(2000, true, false, false) == 500'000);
+    static_assert(tick_ns(2000, false, true, true) == 1'000'000);
+    static_assert(tick_ns(2000, true, true, true) == 4'000'000);
     // A continuously readable source can trigger at most one early wake
     // before the scheduled guest tick. Waiting must leave the event intact.
     int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -801,6 +864,13 @@ static void test_cached_egl_size() {
     egl.created(&window);
     egl.created(EGL_NO_SURFACE); // Failed creation must not forget the window.
     CHECK(egl.current(&window) && !egl.current(&other) && !egl.current(EGL_NO_SURFACE));
+    CHECK(!egl.first_bind(&other) && !egl.first_bind(EGL_NO_SURFACE));
+    CHECK(egl.first_bind(&window) && !egl.first_bind(&window));
+    egl.created(&other);
+    egl.destroyed(&other);
+    CHECK(!egl.first_bind(&other));
+    egl.created(&window); // Handle reused after recreation.
+    CHECK(egl.first_bind(&window));
     EGLint width = 637, height = 496;
     CHECK(!egl.resolve(EGL_FALSE, &window, EGL_WIDTH, &width, target) && width == 637);
     CHECK(egl.resolve(EGL_TRUE, &other, EGL_WIDTH, &width, target) && width == 637);
@@ -815,7 +885,7 @@ static void test_cached_egl_size() {
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_WIDTH, &width, target) && width == 17);
     egl.created(&window);
     egl.clear(); // eglTerminate implicitly destroys the window.
-    CHECK(!egl.current(&window));
+    CHECK(!egl.current(&window) && !egl.first_bind(&window));
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_WIDTH, &width, target) && width == 17);
 }
 
@@ -849,12 +919,16 @@ static void test_resize_during_focus() {
         if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_FINGER_MOTION ||
             e.type == SDL_EVENT_MOUSE_WHEEL || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
             auto size = stain_window_size();
-            CHECK(size.pixel_width == 1100 && size.pixel_height == 716);
-            CHECK(size.scale_x == 1 && size.scale_y == 1 && resizes == 1);
+            CHECK(size.scale_x == 1 && size.scale_y == 1);
+            if (!pointers) CHECK(size.pixel_width == 637 && size.pixel_height == 496 && !resizes);
+            else CHECK(size.pixel_width == 1100 && size.pixel_height == 716 && resizes == 1);
             ++pointers;
         }
     });
     SDL_Event e{};
+    e.type = SDL_EVENT_MOUSE_MOTION;
+    e.motion.windowID = main_id;
+    CHECK(SDL_PushEvent(&e));
     e.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
     e.window.windowID = main_id;
     CHECK(SDL_PushEvent(&e));
@@ -869,10 +943,36 @@ static void test_resize_during_focus() {
     e.tfinger.windowID = UINT32_MAX;
     CHECK(SDL_PushEvent(&e));
     CHECK(stain_pump() && stain_pump());
-    CHECK(resizes == 1 && pointers == 1);
+    CHECK(resizes == 1 && pointers == 2);
     CHECK(stain_display_revision() == before + 2);
     stain_display_output_pixels(&w, &h);
     CHECK(w == 1100 && h == 716);
+
+    // SDL can expose or change the scale after a reentrant configure,
+    // before either a size notification or the next pointer event.
+    static int requested = 1100, seen;
+    static Uint32 refresh;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
+            auto main = SDL_GetWindowFromID(e.window.windowID);
+            CHECK(SDL_SetWindowSize(main, requested, 716) && SDL_SyncWindow(main));
+        }
+        if (e.type == refresh) {
+            CHECK(stain_window_size().pixel_width == requested);
+            seen = requested;
+        }
+    });
+    for (auto type : {SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED}) {
+        ++requested;
+        refresh = type;
+        SDL_Event focus{};
+        focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        focus.window.windowID = main_id;
+        CHECK(SDL_PushEvent(&focus));
+        focus.type = type;
+        CHECK(SDL_PushEvent(&focus));
+        CHECK(stain_pump() && seen == requested);
+    }
     stain_display_close();
     stain_display_output_pixels(&w, &h);
     CHECK(w == 0 && h == 0 && stain_window_size().pixel_width == 0);
@@ -923,6 +1023,7 @@ int main(int argc, char** argv) {
     CHECK(stain_pump());
     if (argc == 1) {
         test_wait();
+        test_key_repeat(main_id);
         test_drag_batch(main_id);
     }
     int expected_scale = 0;

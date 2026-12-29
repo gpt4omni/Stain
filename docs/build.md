@@ -75,6 +75,29 @@ For a synthetic event-loop test, run
 `cmake --build build/standalone --target stain-latency`, then
 `SDL_VIDEO_DRIVER=dummy build/standalone/stain-latency --stress`.
 
+To measure how long a queued message waits for the main thread, compare
+two FPS targets on an idle machine.
+
+```sh
+STAIN_FPS_TARGET=500 build/standalone/stain-latency --dispatch
+STAIN_FPS_TARGET=2000 build/standalone/stain-latency --dispatch
+```
+
+The test simulates foreground gameplay with and without a blocking callback.
+It measures dispatch latency and CPU time. Use a loaded game and
+`stain profile` to measure rendering performance.
+
+### Test key holds and playback
+
+```sh
+ctest --test-dir build/standalone --output-on-failure -R '^(input|ime|audio|java_adapter)$'
+```
+
+The input tests hold E while moving, inject keyboard repeats and check
+release on focus loss. The audio tests feed synthetic samples through
+the Java and OpenSL ES adapters and verify SDL mixing, including mute and
+shutdown while a writer is blocked. They use a dummy output device.
+
 ### Test rendering without a client
 
 After `bin/build`, run `tests/test_display_wayland.sh` to check EGL resizing
@@ -99,6 +122,12 @@ It needs GPU acceleration and `highp` fragment shader support.
   done
 )
 ```
+
+To check EGL pacing, repeat a run at a fixed scale with
+`STAIN_FPS_TARGET=2000` in the benchmark environment. Compare it with the
+same run at `STAIN_FPS_TARGET=240` and with the variable unset. The GPU
+test binds its context through Stain's EGL adapter, so the first run also
+exercises the high-target swap interval request.
 
 Check that `output` stays at 1920×1080 and `extent` shrinks. This example
 requests a virtual 240 Hz display and 12 draws per frame. Each full-screen

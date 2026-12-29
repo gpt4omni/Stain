@@ -134,9 +134,10 @@ int main(int argc, char** argv) {
     auto surface = reinterpret_cast<EGLSurface(*)(EGLDisplay, EGLConfig, void*, const EGLint*)>(
         stain_graphics("eglCreateWindowSurface"));
     auto swap = reinterpret_cast<PFNEGLSWAPBUFFERSPROC>(stain_graphics("eglSwapBuffers"));
+    auto bind = reinterpret_cast<PFNEGLMAKECURRENTPROC>(stain_graphics("eglMakeCurrent"));
     auto query = reinterpret_cast<PFNEGLQUERYSURFACEPROC>(stain_graphics("eglQuerySurface"));
     auto destroy = reinterpret_cast<PFNEGLDESTROYSURFACEPROC>(stain_graphics("eglDestroySurface"));
-    check(display && surface && swap && query && destroy, "missing EGL entry point");
+    check(display && surface && swap && bind && query && destroy, "missing EGL entry point");
     auto d = display(nullptr);
     check(eglInitialize(d, nullptr, nullptr), "EGL initialization failed");
     EGLConfig config;
@@ -147,7 +148,7 @@ int main(int argc, char** argv) {
     auto target = surface(d, config, window, nullptr);
     const EGLint version[]{EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     auto context = eglCreateContext(d, config, EGL_NO_CONTEXT, version);
-    check(target && context && eglMakeCurrent(d, target, target, context), "EGL context failed");
+    check(target && context && bind(d, target, target, context), "EGL context failed");
     EGLint width = 0, height = 0;
     // Verify both the guest's view and the driver's actual drawable.
     auto check_size = [&] {

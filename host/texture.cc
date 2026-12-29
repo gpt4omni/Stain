@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstring>
 #include <emmintrin.h>
+#include <limits>
 
 namespace stain {
 namespace {
@@ -17,8 +18,16 @@ int distance2(Color a, Color b) {
 }
 
 uint16_t rgb565(Color c) {
-    return ((c[0] * 31 + 127) / 255 << 11) | ((c[1] * 63 + 127) / 255 << 5) |
-           ((c[2] * 31 + 127) / 255);
+    // Quantize each byte independently. Both tables together take 512 bytes.
+    static constexpr auto bits = [] {
+        std::array<std::array<uint8_t, 256>, 2> table{};
+        for (int i = 0; i < 256; ++i) {
+            table[0][i] = (i * 31 + 127) / 255;
+            table[1][i] = (i * 63 + 127) / 255;
+        }
+        return table;
+    }();
+    return (bits[0][c[0]] << 11) | (bits[1][c[1]] << 5) | bits[0][c[2]];
 }
 
 constexpr int expand5(int n) { return (n << 3) | (n >> 2); }
@@ -42,17 +51,22 @@ uint32_t indices(const uint8_t* p, unsigned width, unsigned height) {
     }();
     auto plane = [](const uint8_t* ptr) { return columns[ptr[1]] | (columns[ptr[0]] << 4); };
     uint32_t values = (plane(p) << 1) | plane(p + 2);
-    if (width >= 4 && height >= 4) return values;
-
-    // Replicate visible edges to keep padding out of the endpoint search.
-    uint32_t padded = 0;
-    for (unsigned y = 0; y < 4; ++y) {
-        for (unsigned x = 0; x < 4; ++x) {
-            unsigned i = 4 * std::min(y, height - 1) + std::min(x, width - 1);
-            padded |= ((values >> (2 * i)) & 3) << (2 * (4 * y + x));
-        }
+    // Repeat the last visible 2-bit selector within each row, then
+    // repeat the last visible 8-bit row. Each product fits in one lane.
+    constexpr uint32_t rows = 0x01010101;
+    if (width < 4) {
+        unsigned shift = 2 * (width - 1);
+        uint32_t keep = (rows << shift) - rows;
+        uint32_t last = (values >> shift) & (3 * rows);
+        values = (values & keep) | ((last * 0x55) & ~keep);
     }
-    return padded;
+    if (height < 4) {
+        unsigned shift = 8 * (height - 1);
+        uint32_t keep = (1u << shift) - 1;
+        uint32_t last = (values >> shift) & 0xff;
+        values = (values & keep) | ((last * rows) & ~keep);
+    }
+    return values;
 }
 
 // For each channel and modifier table, ETC1 has 16 possible individual
@@ -165,8 +179,8 @@ bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned he
     unsigned origin = bits & 3, opposite = bits >> 30;
 
     // Solid halves need only two colors. They are already the farthest pair.
-    if (second && bits == (origin * first | opposite * second)) {
-        Color pair[] = {colors[origin], colors[4 + opposite]};
+    if (bits == (origin * first | opposite * second)) {
+        Color pair[] = {colors[origin], colors[second ? 4 + opposite : origin]};
         uint32_t masks[] = {first, second};
         return encode(pair, masks, pair[0], pair[1], dst);
     }
@@ -174,14 +188,26 @@ bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned he
     // Each half has at most four colors. A texel belongs to a color's mask
     // when both selector bits match and the texel is in the correct half.
     uint32_t masks[8];
-    int order[8];
     for (int i = 0; i < 8; ++i) {
         uint32_t mismatch = bits ^ ((i % 4) * all_texels);
         masks[i] = (i < 4 ? first : second) & ~(mismatch | (mismatch >> 1));
-        // Pack the tie breakers below the distance. Missing colors must
-        // stay negative even at the maximum squared distance (3 * 255²).
-        order[i] = masks[i] ? 8 * (31 - std::countr_zero(masks[i])) + i : INT32_MIN;
     }
+
+    // Isolating the lowest set bit gives zero or an exact power of two
+    // through 2^30. Its binary32 exponent counts trailing zeros. Keep
+    // this loop separate so Clang and GCC vectorize it with SSE2.
+    static_assert(std::numeric_limits<float>::is_iec559 && sizeof(float) == 4);
+    int positions[8];
+    for (int i = 0; i < 8; ++i) {
+        int bit = int(masks[i] & -masks[i]);
+        positions[i] = (std::bit_cast<int>(float(bit)) >> 23) - 127;
+    }
+
+    // Pack the tie breakers below the distance. Missing colors ignore
+    // their exponent and stay negative even at the maximum distance.
+    int order[8];
+    for (int i = 0; i < 8; ++i)
+        order[i] = masks[i] ? 8 * (31 - positions[i]) + i : INT32_MIN;
     auto farthest = [&](Color from) {
         // Rank by squared RGB distance, then by earliest row-major texel.
         // The low three bits recover the chosen palette index.

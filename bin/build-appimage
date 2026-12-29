@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build a Type 2 AppImage without mounting FUSE or using an installed client.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script=$(readlink -f -- "$0")
+cd -- "${script%/*}/.."
 export LC_ALL=C
 umask 022
 case "$*" in
@@ -82,10 +83,16 @@ install -m644 "$tmp/usr/share/doc/libsecret-1-0/copyright" "$doc/libsecret.txt"
 # Keep the graphics drivers, GLib, system crypto and glibc from the desktop.
 # Copy the actual SONAME even on systems that use a different libzip ABI.
 ldd build/stain-runtime > "$tmp/deps"
-while read -r soname arrow path rest; do
+while read -r soname arrow path; do
     case "$soname" in
         libelf.so.*|libdeflate.so.*|libzip.so.*|libz-ng.so.*|libjson-c.so.*|libgcc_s.so.*|libstdc++.so.*)
-            install -m755 "$path" "$lib/$soname" ;;
+            # Drop the load address, preserving spaces in the resolved path.
+            path=${path% \(0x*\)}
+            if [[ $arrow != '=>' || ! -f $path ]]; then
+                echo "Cannot locate $soname in the runtime dependencies." >&2
+                exit 1
+            fi
+            install -m755 -- "$path" "$lib/$soname" ;;
     esac
 done < "$tmp/deps"
 for pkg in libdeflate libzip zlib-ng json-c gcc; do
@@ -124,5 +131,5 @@ ARCH=x86_64 VERSION=$version "$tool" --appimage-extract-and-run \
     --no-appstream --runtime-file "$cache/runtime-x86_64" "$app" "$tmp/$image"
 env -i PATH=/usr/bin:/bin HOME="$tmp" "$tmp/$image" --appimage-extract-and-run --help > "$tmp/help"
 grep -F "Stain $version " "$tmp/help"
-mv "$tmp/$image" "dist/$image"
+mv -T "$tmp/$image" "dist/$image"
 sha256sum "dist/$image"

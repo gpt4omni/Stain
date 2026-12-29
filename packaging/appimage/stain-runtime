@@ -2,5 +2,6 @@
 set -eu
 # Only the player needs these libraries. Keep them out of Python, GTK and Java.
 lib=${0%/*}/../lib/stain
-export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Let glibc expand the player's directory after parsing path separators.
+export LD_LIBRARY_PATH="\$ORIGIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$lib/stain-runtime" "$@"

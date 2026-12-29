@@ -63,12 +63,16 @@ struct Window {
     std::array<uint32_t, 1024> us{};
     uint64_t intervals{};
     uint64_t total{}; // Successful presentations through the last measured interval.
+    uint64_t over_100_ms{};
+    uint32_t peak_us{};
+    Clock::time_point peak_end{};
     Phase phase{};
     Display display{};
 };
 
 std::atomic<uint64_t> presents{};
 std::mutex sampling;
+uint64_t vulkan_presents{}, egl_presents{};
 Clock::time_point recording_started, previous;
 double first_present_ms{};
 StainFrameState previous_state;
@@ -174,6 +178,15 @@ struct Report {
                 known ? std::to_string(sizes.height).c_str() : "null",
                 sizes.count, sizes.mismatches, sizes.unknown);
         }
+        // Retain hitches that roll out of the 1,024 samples between reports.
+        // Only the archived game report spans all measured gameplay this run.
+        char run[192]{};
+        if (sample == Sample::Archived)
+            snprintf(run, sizeof run,
+                ",\"run_game_max_ms\":%.3f,\"run_game_max_end_ms\":%.3f,\"run_game_over_100ms\":%" PRIu64,
+                window.peak_us / 1000.,
+                std::chrono::duration<double, std::milli>(window.peak_end - recording_started).count(),
+                window.over_100_ms);
         const char* freshness = "";
         if (sample == Sample::Current) freshness = ",\"sample_current\":true";
         if (sample == Sample::Previous) freshness = ",\"sample_current\":false";
@@ -187,12 +200,12 @@ struct Report {
             "{\"phase\":\"%s\",\"game_loaded\":%s,\"join_status\":\"%s\",\"total_frames\":%" PRIu64 ",\"frames\":%" PRIu64
             ",\"build_code\":%s,\"first_present_ms\":%.3f,\"fps\":%.6f,\"p50_ms\":%.3f,\"p99_ms\":%.3f,\"max_ms\":%.3f"
             ",\"elapsed_ms\":%.3f,\"low_1pct_fps\":%.6f,\"render_width\":%d,\"render_height\":%d"
-            ",\"output_width\":%d,\"output_height\":%d,%s%s%s%s}\n",
+            ",\"output_width\":%d,\"output_height\":%d,%s%s%s%s%s}\n",
             label(window.phase), window.phase == Phase::Game ? "true" : "false",
             join_status(status.phase), window.total, s.frames, build_code.c_str(), first_present_ms, s.fps,
             s.p50_us / 1000., s.p99_us / 1000., s.max_us / 1000.,
             s.elapsed_us / 1000., s.low_1pct_fps, d.render_width, d.render_height,
-            d.output_width, d.output_height, budget, freshness, observations, geometry) > 0;
+            d.output_width, d.output_height, budget, freshness, observations, geometry, run) > 0;
         if (close(fd) == 0 && ok && rename(tmp.c_str(), path.c_str()) == 0) {
             written = window.total;
             fps = s.fps;
@@ -230,7 +243,7 @@ void show_meter(Phase phase, const Display& target, double fps, bool finish) {
 }
 } // namespace
 
-static void sample_present(unsigned revision, unsigned width, unsigned height);
+static void sample_present(unsigned revision, unsigned width, unsigned height, StainPresenter api);
 
 void stain_record(const char* path, bool save_game) {
     if (!path || path[0] != '/') return;
@@ -251,7 +264,8 @@ unsigned long long stain_frames() {
 }
 
 // Keep the sampling stack frame and display reads off the normal play path.
-[[gnu::noinline]] static void sample_present(unsigned revision, unsigned width, unsigned height) {
+[[gnu::noinline]] static void sample_present(unsigned revision, unsigned width, unsigned height,
+                                             StainPresenter api) {
     std::lock_guard guard(sampling);
     const auto now = Clock::now();
     const auto current = stain_frame_state();
@@ -262,6 +276,10 @@ unsigned long long stain_frames() {
         buffers.select(*display);
         buffers.add(width, height);
     }
+    // Include the first presentation after every transition, even when
+    // there is no previous timestamp for a frame-time sample.
+    if (api == StainPresenter::Vulkan) ++vulkan_presents;
+    if (api == StainPresenter::EGL) ++egl_presents;
     const auto total = presents.fetch_add(1, std::memory_order_relaxed) + 1;
     const auto elapsed = now - previous;
     previous = now;
@@ -281,7 +299,14 @@ unsigned long long stain_frames() {
     const auto us = std::chrono::round<std::chrono::microseconds>(elapsed).count();
     const uint32_t sample = std::clamp<int64_t>(us, 1, UINT32_MAX);
     window.us[intervals % window.us.size()] = sample;
-    if (stain::profile::enabled()) stain::profile::interval(sample);
+    if (current.phase == Phase::Game) {
+        window.over_100_ms += sample > 100'000;
+        if (sample > window.peak_us) {
+            window.peak_us = sample;
+            window.peak_end = now;
+        }
+    }
+    if (stain::profile::enabled()) stain::profile::interval(sample, now);
     window.intervals = ++intervals;
     window.phase = current.phase;
     window.display = *display;
@@ -293,7 +318,7 @@ void stain_present() {
     if (latest.path.empty())
         presents.fetch_add(1, std::memory_order_relaxed);
     else
-        sample_present(stain_display_revision(), 0, 0);
+        sample_present(stain_display_revision(), 0, 0, StainPresenter::Unknown);
 }
 
 // Avoid reserving two timing windows on every event-loop tick.
@@ -327,15 +352,30 @@ void stain_present() {
         }
         // An attempt can start and load between presents. After the first
         // present in a new window, intervals stays zero until the second.
+        // Match the live terminal during a pause. Keep the timing baseline
+        // so the full gap counts when the next presentation finally arrives.
         current = intervals && previous_state.phase == snapshot.status.phase &&
-                  previous_state.attempt == snapshot.status.attempt;
+                  previous_state.attempt == snapshot.status.attempt &&
+                  (!stain_meter_present || now - last_present < std::chrono::seconds(1));
         if (stain::profile::cut(finish)) {
             auto phase = snapshot.status.phase;
             trace = {stain_frames(), first_present_ms, sizes.target.render_width, sizes.target.render_height,
-                     label(phase), phase == Phase::Game, join_status(phase), snapshot.duration_ms};
+                     label(phase), phase == Phase::Game, join_status(phase), snapshot.duration_ms,
+                     vulkan_presents, egl_presents, last_present};
+            vulkan_presents = egl_presents = 0;
         }
     }
-    if (trace) stain::profile::publish(*trace);
+    if (trace) {
+        // The UI thread owns window changes. Read the extra geometry only
+        // for a settled display checkpoint, outside the presentation lock.
+        if (trace->render_width && trace->render_height) {
+            trace->output_width = sizes.target.output_width;
+            trace->output_height = sizes.target.output_height;
+            stain_display_logical_size(&trace->logical_width, &trace->logical_height);
+            trace->applied_scale_pct = stain_render_percent();
+        }
+        stain::profile::publish(*trace);
+    }
     if (stain::profile::enabled()) next = std::min(next, stain::profile::deadline());
     // An exit can arrive after the last present. Preserve the measured phase
     // while reporting the current outcome, even if no further frames arrive.
@@ -343,7 +383,7 @@ void stain_present() {
     latest.publish(window, snapshot, current ? Sample::Current : Sample::Previous, sizes);
     gameplay.publish(inside, {{Phase::Game}, {}}, Sample::Archived);
     if (terminal) {
-        bool fresh = current && latest.written == window.total && now - last_present < std::chrono::seconds(1);
+        bool fresh = current && latest.written == window.total;
         show_meter(snapshot.status.phase, sizes.target, fresh ? latest.fps : 0, finish);
     }
 }

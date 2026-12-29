@@ -5,17 +5,19 @@
 #include <cassert>
 #include <cstring>
 #include <initializer_list>
+#include <string>
 
 namespace {
 SDL_Surface* surface;
-int updates, edits, position, renderer_attempts, borrowed;
+int updates, edits, position, length, renderer_attempts, borrowed;
 bool direct;
 bool fail_update, fail_move;
 int logical_w = 1280, logical_h = 720, popup_y, moves;
 
-void edit(JNIEnv*, jclass, jlong, jstring, jboolean, jint cursor) {
+void edit(JNIEnv* env, jclass, jlong, jstring value, jboolean, jint cursor) {
     ++edits;
     position = cursor;
+    length = env->GetStringLength(value);
 }
 
 void send(SDL_Event e) {
@@ -123,6 +125,23 @@ int main() {
     key(SDL_SCANCODE_B, false);
     assert(updates == 6);
 
+    // A transient failure after the final edit should recover on the
+    // next tick, even if there are no more keyboard events.
+    int start = updates;
+    fail_update = true;
+    insert("x");
+    fail_update = false;
+    stain_ime_present(true);
+    assert(updates == start + 2);
+    // A persistent failure must not turn into work on every idle tick.
+    fail_update = true;
+    key(SDL_SCANCODE_BACKSPACE);
+    for (int i = 0; i < 10; ++i) stain_ime_present(true);
+    assert(updates == start + 4);
+    fail_update = false;
+    key(SDL_SCANCODE_B, false);
+    assert(updates == start + 5);
+
     // A configure may replace the target even when the indicator did not
     // change. The old surface must never be used for the next paint.
     for (auto width : {464, 232, 232}) {
@@ -162,7 +181,7 @@ int main() {
     resize(200, 496, 75);
     assert(!surface);
     resize(637, 496, 75);
-    assert(surface && edits == 5 && position == 1);
+    assert(surface && edits == 7 && position == 1);
     stain_ime_blur();
     stain_ime_present(true);
     assert(!surface && renderer_attempts > 0);
@@ -192,5 +211,118 @@ int main() {
         assert(SDL_ResetHint(hint));
     }
     assert(updates == old_updates + 2);
+    // Padding in an initial byte array must not reappear after replacing
+    // its NUL terminator with the first character typed.
+    auto env = stain_env();
+    constexpr jbyte bytes[] = {'a', 0, 'b', 'c'};
+    auto initial = env->NewByteArray(sizeof(bytes));
+    env->SetByteArrayRegion(initial, 0, sizeof(bytes), bytes);
+    stain_ime_focus(env, 0, initial);
+    insert("x");
+    assert(position == 2 && length == 2);
+
+    // A plain arrow collapses a selection to its edge, regardless of where
+    // the caret was when the user selected all.
+    insert("\U0001F311");
+    key(SDL_SCANCODE_A);
+    key(SDL_SCANCODE_LEFT);
+    assert(position == 0 && length == 4);
+    key(SDL_SCANCODE_A);
+    key(SDL_SCANCODE_RIGHT);
+    assert(position == 4 && length == 4);
+
+    // AZERTY swaps the physical A and Q positions. Ctrl+Alt can be AltGr.
+    SDL_Event chord{};
+    chord.type = SDL_EVENT_KEY_DOWN;
+    chord.key.mod = SDL_KMOD_CTRL;
+    chord.key.scancode = SDL_SCANCODE_A;
+    chord.key.key = SDLK_Q;
+    send(chord);
+    insert("b");
+    assert(position == 5 && length == 5);
+    chord.key.scancode = SDL_SCANCODE_Q;
+    chord.key.key = SDLK_A;
+    send(chord);
+    insert("c");
+    assert(position == 1 && length == 1);
+    chord.key.scancode = SDL_SCANCODE_A;
+    chord.key.mod |= SDL_KMOD_ALT;
+    send(chord);
+    insert("d");
+    assert(position == 2 && length == 2);
+
+    // Some backends still send key-down events for an active composition.
+    SDL_Event preedit{};
+    preedit.type = SDL_EVENT_TEXT_EDITING;
+    preedit.edit.text = "ni";
+    send(preedit);
+    before = edits;
+    for (auto code : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_LEFT, SDL_SCANCODE_A,
+                      SDL_SCANCODE_ESCAPE, SDL_SCANCODE_RETURN})
+        key(code);
+    assert(edits == before);
+    insert("\u4f60");
+    assert(edits == before + 1 && position == 3 && length == 3);
+    key(SDL_SCANCODE_RETURN);
+    SDL_Event held{};
+    held.type = SDL_EVENT_KEY_DOWN;
+    held.key.scancode = SDL_SCANCODE_RETURN;
+    held.key.repeat = true;
+    send(held);
+    assert(edits == before + 2);
+
+    // Cancellation and a lost focus both end pre-edit without a commit.
+    send(preedit);
+    preedit.edit.text = "";
+    send(preedit);
+    key(SDL_SCANCODE_LEFT);
+    assert(position == 2);
+    preedit.edit.text = "ni";
+    send(preedit);
+    assert(!stain_ime_event(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST}, env, nullptr, edit));
+    key(SDL_SCANCODE_RIGHT);
+    assert(position == 3);
+
+    // Rejected edits are atomic, including when text is selected.
+    key(SDL_SCANCODE_A);
+    before = edits;
+    for (auto text : {"", "\xf0\x9f", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80"})
+        insert(text);
+    insert(std::string(8193, 'x').c_str());
+    assert(edits == before);
+    insert("\ufffd\U00020000\U0010ffff");
+    assert(edits == before + 1 && length == 5 && position == 5);
+
+    auto focus = [env](const std::string& s) {
+        auto a = env->NewByteArray(s.size());
+        env->SetByteArrayRegion(a, 0, s.size(), reinterpret_cast<const jbyte*>(s.data()));
+        stain_ime_focus(env, 0, a);
+    };
+    focus(std::string(8192, 'x') + '\0');
+    before = edits;
+    insert("x");
+    assert(edits == before);
+    key(SDL_SCANCODE_BACKSPACE);
+    assert(position == 8191 && length == 8191);
+
+    // A field that cannot fit must survive navigation and Enter. Allow
+    // a replacement only after an explicit select-all.
+    for (auto& s : {std::string(8193, 'x'), std::string("a\xf0\x9f")}) {
+        focus(s);
+        before = edits;
+        insert("x");
+        key(SDL_SCANCODE_BACKSPACE);
+        key(SDL_SCANCODE_HOME);
+        key(SDL_SCANCODE_RETURN);
+        key(SDL_SCANCODE_A);
+        key(SDL_SCANCODE_LEFT);
+        insert("x");
+        assert(edits == before);
+        key(SDL_SCANCODE_A);
+        insert("x");
+        assert(edits == before + 1 && position == 1 && length == 1);
+    }
+    stain_ime_blur();
+    stain_ime_present(false);
     stain_ime_shutdown();
 }

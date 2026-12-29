@@ -6,7 +6,7 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.3.0 · Roblox for Linux x86-64
+Stain 0.4.0 · Roblox for Linux x86-64
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain meter [options]         Start Roblox and record frame statistics
@@ -22,7 +22,7 @@ Stain 0.3.0 · Roblox for Linux x86-64
 
   Meter reports persist after exit. Ordinary play leaves them unchanged.
 
-  --fps N     Request 30 to 2000 FPS for this launch (default in-game setting).
+  --fps N     Request 30 to 4000 FPS for this launch (default in-game setting).
   --scale N   Wayland render scale for one launch, 25 to 100% (default 100%).
               Lower values render fewer pixels and may soften the image.
 """
@@ -100,7 +100,7 @@ priv fn valid_option(flag: str, value: str) -> bool {
     if value != "$n" { return false }
     match flag {
         "--scale" => n >= 25 && n <= 100,
-        "--fps" => n >= 30 && n <= 2000,
+        "--fps" => n >= 30 && n <= 4000,
         _ => false,
     }
 }
@@ -279,7 +279,7 @@ priv fn run(args: Vec<str>) -> u8
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
         if args.contains("--scale") || args.contains("--fps") {
-            std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 2000.")
+            std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 4000.")
             std.sys.Stdio.eprintln("Try stain play --scale 75 --fps 240.")
         } else {
             std.sys.Stdio.eprintln(help())

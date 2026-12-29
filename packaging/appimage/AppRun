@@ -1,5 +1,5 @@
 #!/bin/sh
 set -eu
-# Keep the caller's working directory for relative import and analysis paths.
-appdir=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
-exec "$appdir/usr/bin/stain" "$@"
+# Resolve links to an extracted AppDir without changing the caller's directory.
+entry=$(readlink -f -- "$0")
+exec "${entry%/*}/usr/bin/stain" "$@"

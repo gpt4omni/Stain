@@ -3,7 +3,7 @@
 For the quick install, see the [README](../README.md#install).
 
 Replace `stain` in these examples with `flatpak run io.github.gpt4omni.Stain`
-or `./Stain-0.3.0-x86_64.AppImage` for the corresponding release package.
+or `./Stain-0.4.0-x86_64.AppImage` for the corresponding release package.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
 ```sh
@@ -89,6 +89,19 @@ Stain uses its own keyring entries. The keyring integration test runs on
 a temporary D-Bus session when `dbus-run-session`, `gdbus` and
 `gnome-keyring-daemon` are installed.
 
+## Keyboard and sound
+
+In a game, hold the interaction key until the prompt completes. Stain
+sends a single press for the duration of a hold and releases held keys
+when the window loses focus or the keyboard disconnects. Text fields still
+use desktop key repeat.
+
+Game audio follows the default desktop output. If a game is quiet, check
+the Roblox volume and the Stain stream in your desktop mixer while the
+game is running. For a one-time test on a system with PulseAudio support,
+run `SDL_AUDIO_DRIVER=pulseaudio stain play`. If the audio server itself
+restarts, reopen Stain to reconnect to it.
+
 ## Camera and frame rate
 
 Hold the right mouse button to turn past the window edge. Release it to
@@ -102,14 +115,21 @@ you can select **Default** or a limit from 60 to 240 FPS. Stain asks the
 player to leave a loaded game on normal window close so it can save your
 camera sensitivity and frame limit. A crash or forced exit can lose changes.
 
-For a higher limit, choose **Settings → FPS target** in the launcher or
-run `stain play --fps 2000`. A direct request accepts 30–2000 FPS for
-one launch. Stain supplies the requested value through the player's
+For a higher limit, choose **Settings → FPS target** in the launcher.
+The launcher remembers your selection, including the optional 3,000 and
+4,000 FPS targets. For one launch, run `stain play --fps 2000` with any
+whole number from 30 to 4000. Stain supplies the request through the player's
 `FramerateCap` preference and preserves the previous in-game limit on
 save unless you change it in the game. Select **In-game** to use your saved
-in-game limit on future launches. Higher
-targets can increase heat and power consumption. A target of 2,000 FPS
-requires each frame to finish in 0.5 ms.
+in-game limit on future launches. Higher targets can increase heat and
+power consumption. A target of 2,000 FPS allows 0.5 ms per frame.
+
+The OpenGL ES fallback can otherwise wait for one display refresh on
+every frame. For targets above 240 FPS, Stain asks EGL to skip that wait
+when the window is first bound. The driver can enforce a
+[minimum swap interval](https://github.com/KhronosGroup/EGL-Registry/blob/main/sdk/docs/man/eglSwapInterval.xml).
+Stain leaves subsequent in-game changes alone. Vulkan uses its own
+presentation settings.
 
 ## Try a lower render resolution
 
@@ -167,8 +187,10 @@ The meter cannot identify an error code or verify that the game was playable.
 
 The [meter](../meter/README.md) measures intervals between successful presentation
 calls. It cannot measure scanout or the engine's internal rendering resolution.
-At 2,000 FPS its 1,024 intervals cover only 0.512 seconds. Use a detailed
-profile to measure sustained throughput and catch stalls outside this window.
+At 2,000 FPS its 1,024 intervals cover only 0.512 seconds. The game report
+also keeps the longest gameplay interval (`run_game_max_ms`) and the count
+over 100 ms (`run_game_over_100ms`) across all games in that run. Use a
+detailed profile to measure sustained throughput and locate stalls.
 
 ## Profile a game
 
@@ -193,8 +215,33 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   that start and end in a loaded game. The launch, menu and join still
   appear in the raw data. Frame-time percentiles are medians of individual
   intervals' percentiles. Lower p99 means fewer long gaps in a typical interval.
+  The time of the longest frame is measured from the start of profiling.
+  Each raw row records when its longest interval ended (`max_frame_end_ms`)
+  and how long ago the last frame arrived (`present_age_ms`). A pause can
+  span several rows before the next frame completes the interval.
+- **Game presents** shows how many frames the client submitted successfully
+  through Vulkan and EGL during gameplay. The monitor can display fewer frames.
+  A menu can use a different graphics API from the game. Check this line
+  before comparing profiles. Older profiles omit these counts.
+- Compare `logical_width` and `logical_height` in SDL window units with
+  `output_width` and `output_height` in native pixels to check desktop scaling.
+  `requested_scale_pct` records the launch option. `applied_scale_pct`
+  includes fallback to 100%. `render_width` and `render_height` give Stain's
+  target in pixels. The game can choose a different internal draw size.
+  These dimensions describe the end of each profile interval. They are zero
+  and the applied scale is null when the display is unavailable.
 - The budget counts show how often a frame took longer than the requested
-  interval or 16.67 ms. They include samples omitted from percentiles.
+  interval or 16.67 ms. **Within budget** shows the share of measured
+  gameplay intervals at or below the requested time, rounded to the nearest
+  microsecond. The counts include samples omitted from percentiles.
+  When recorded, the analyzer also totals the microseconds above and
+  below the requested budget separately. Each total is divided by all
+  measured intervals, including overflow. The portion above twice the
+  budget is part of the excess. For example, at 2,000 FPS a 1,500 µs
+  frame adds 1,000 µs of excess, including 500 µs beyond twice the budget.
+  A 400 µs frame offsets that with 100 µs to spare. A pause counts when
+  the next successful presentation completes it. Use gameplay FPS for
+  throughput because timing can omit intervals across transitions.
   The main thread's CPU time is part of the process total. GPU activity is optional.
   A device-wide reading includes other applications. If GPU activity is high,
   try reducing the scale and check both frame times and readability.
@@ -203,6 +250,17 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   `fence_wait` row excludes Vulkan calls with a zero timeout. The worker
   wait deliberately sleeps until a command arrives or its deadline expires.
   A sampled row counts every call but reports durations only for timed calls.
+- With an FPS target, compare the mean time spent in a `present` call to
+  the requested frame budget. At 2,000 FPS the budget is 0.5 ms. A mean
+  of 0.75 ms takes 150% of that budget for the driver call alone. This
+  includes any time waiting to hand the frame to the display system.
+  The Display line shows which native connection the window used. X11 includes
+  Xwayland. Wayland presentation timing alone cannot establish whether the
+  graphics driver used explicit synchronization through DRM syncobj.
+  On a Wayland desktop with Xwayland available, compare `SDL_VIDEO_DRIVER=wayland stain profile --fps 2000`
+  and `SDL_VIDEO_DRIVER=x11 stain profile --fps 2000` at the same window
+  size and 100% scale. Check both the `Present ms` and FPS rows in
+  `stain analyze` before choosing a backend.
 - Detailed measurement has overhead. Confirm changes with the lighter
   `stain meter`. Ordinary play disables both recorders. The profile format
   records aggregate counts and timings without account IDs, game names,

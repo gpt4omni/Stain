@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 MIN_SCALE = 25
 DESKTOP_ID = os.environ.get("FLATPAK_ID") or "stain"
-FPS_TARGETS = (0, 60, 90, 120, 144, 165, 240, 360, 480, 1000, 2000)
+FPS_TARGETS = (0, 60, 90, 120, 144, 165, 240, 360, 480, 1000, 2000, 3000, 4000)
 RECORDINGS = {
     "play": ("Off", "Local CPU and frame timing."),
     "meter": ("Frame meter", "View FPS with “stain report”."),
@@ -48,9 +48,14 @@ def settings_path():
 
 def needs_download(stain):
     # Only the two portable packages include a self-contained verifier.
+    if not Path(stain).with_name("verify-android").is_dir():
+        return False
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    return (Path(stain).with_name("verify-android").is_dir()
-            and not (data / "stain/packages/current").exists())
+    current = data / "stain/packages/current"
+    # A partial installation also triggers sync. Keep its progress visible.
+    # The native launcher still validates the receipt before playing.
+    required = ("verified.txt", "base.apk", "libroblox.so")
+    return not (current.is_symlink() and all((current / name).is_file() for name in required))
 
 
 def load_settings(path):
@@ -83,52 +88,66 @@ def save_settings(path, settings):
 
 
 STYLE = """
-window.stain, .stain headerbar { background: #171515; color: #fff9ec; }
-window.stain.solid-csd { border: 1px solid #514948; box-shadow: none; }
+window.stain, .stain headerbar { background: #000; color: #fafafa; }
+window.stain.solid-csd { border: 1px solid #383838; box-shadow: none; }
 .stain headerbar { min-height: 38px; box-shadow: none; border: 0; padding: 2px 8px; }
-.stain windowcontrols button { color: #fff9ec; }
+.stain windowcontrols button { color: #fafafa; }
 .stain .page { padding: 0 30px 28px; }
-.stain.compact .page { padding-bottom: 16px; }
-.stain .title { font-size: 4.6em; font-weight: 900; font-style: italic; }
-.stain .subtitle { font-size: 1.22em; color: #e7dfd7; }
-.stain .summary { color: #d9d1c9; font-weight: 500; }
-.stain .error { color: #ff967a; font-weight: 600; margin: -8px 30px 24px; }
-.stain.compact .error { margin-bottom: 12px; }
-.stain .heading { font-weight: 800; font-size: 1.65em; }
+.stain.compact .page { padding: 0 14px 14px; }
+.stain .eyebrow, .stain .caption {
+  font-family: monospace; font-size: 0.79em; letter-spacing: 1.3px; font-weight: 600;
+  color: #adadb4;
+}
+.stain .eyebrow { margin-left: 20px; color: #dedee1; }
+.stain.compact .eyebrow { margin-left: 4px; }
+.stain .summary {
+  margin: 0 30px; border-top: 1px solid #323234; padding-top: 18px;
+}
+.stain .stat { color: #fff; font-weight: 700; font-size: 1.12em; }
+.stain .home .actions { margin: 0 30px 28px; }
+.stain.compact .home .actions { margin: 0 14px 14px; }
+.stain.compact .summary { padding-top: 12px; margin: 0 14px; }
+.stain button.action:disabled { background: #17171a; color: #a2a2a6; border-color: #313135; }
+.stain .error { color: #ff8896; font-weight: 600; margin: -8px 30px 24px; }
+.stain.compact .error { margin: -8px 14px 8px; }
+.stain .heading { font-weight: 900; font-size: 1.85em; letter-spacing: -1px; }
 .stain .setting { font-weight: 700; font-size: 1.07em; }
-.stain .hint { color: #c4bcb7; }
-.stain .value { color: #ff886a; font-weight: 700; }
+.stain .hint { color: #b4b4ba; }
+.stain.large-text .hint, .stain.large-text .error { font-size: 0.8em; }
+.stain.large-text .heading { font-size: 1.3em; }
+.stain .value { color: #ff465d; font-weight: 700; }
 .stain button.action {
-  background: #292626; color: #fff9ec; border: 1px solid #796e6a; border-radius: 12px;
-  min-height: 46px; padding: 0 20px; font-size: 1.12em; font-weight: 700;
+  background: #111113; color: #fafafa; border: 1px solid #525257; border-radius: 4px;
+  min-height: 48px; padding: 0 25px; font-size: 1.12em; font-weight: 700;
   box-shadow: none; text-shadow: none; -gtk-icon-shadow: none;
 }
-.stain button.action:hover { background: #393433; }
-.stain button.action:active { background: #484140; }
-.stain button.primary { background: #ff5834; color: #180d09; border-color: transparent; }
-.stain button.primary:hover { background: #ff7454; }
-.stain button.primary:active { background: #ed4723; }
+.stain button.action:hover { background: #252528; }
+.stain button.action:active { background: #313135; }
+.stain button.primary { background: #cd001b; color: #fff; border-color: transparent; }
+.stain button.primary:hover { background: #df0020; }
+.stain button.primary:active { background: #a50016; }
 .stain dropdown button {
-  background: #292626; color: #fff9ec; border: 1px solid #796e6a;
-  box-shadow: none; text-shadow: none; border-radius: 9px; min-width: 8.9em;
+  background: #111113; color: #fafafa; border: 1px solid #525257;
+  box-shadow: none; text-shadow: none; border-radius: 4px; min-width: 9em; padding: 4px 10px;
 }
-.stain dropdown button:hover { background: #393433; }
-.stain dropdown popover contents, .stain dropdown listview { background: #292626; color: #fff9ec; }
-.stain dropdown row:hover { background: #484140; }
-.stain dropdown row:selected { background: #ff5834; color: #180d09; }
+.stain.compact dropdown button { min-width: 8em; }
+.stain dropdown button:hover { background: #252528; }
+.stain dropdown popover contents, .stain dropdown listview { background: #111113; color: #fafafa; }
+.stain dropdown row:hover { background: #313135; }
+.stain dropdown row:selected { background: #cd001b; color: #fff; }
 .stain dropdown row image { margin-left: 8px; }
 .stain scale { padding: 6px 10px; }
 .stain scale trough, .stain scale highlight {
-  border: 0; min-height: 6px; border-radius: 6px; margin: 0;
+  border: 0; min-height: 5px; border-radius: 0; margin: 0;
 }
-.stain scale trough { background: #796e6a; }
+.stain scale trough { background: #525257; }
 .stain scale slider {
-  background: #fff9ec; border: 2px solid #171515; box-shadow: none;
-  min-width: 18px; min-height: 18px; margin: -8px;
+  background: #fafafa; border: 2px solid #000; box-shadow: none;
+  min-width: 12px; min-height: 20px; margin: -10px -7px; border-radius: 2px;
 }
-.stain scale highlight { background: #ff5834; }
+.stain scale highlight { background: #ed0024; }
 .stain button:focus-visible, .stain scale:focus-visible trough {
-  outline: 2px solid #fff9ec; outline-offset: 3px;
+  outline: 2px solid #fafafa; outline-offset: 3px;
 }
 .stain scale:focus-visible trough { outline-offset: 6px; }
 """
@@ -136,12 +155,12 @@ window.stain.solid-csd { border: 1px solid #514948; box-shadow: none; }
 
 def build_window(app, stain, player_env):
     import gi
-    from gi.repository import GLib, Gtk
+    from gi.repository import Gdk, GLib, Gtk
 
     path = settings_path()
     settings = load_settings(path)
     window = Gtk.ApplicationWindow(application=app, title="Stain", icon_name=DESKTOP_ID,
-                                   resizable=False, default_width=500)
+                                   resizable=False, default_width=560)
 
     # GTK uses the D-Bus name on Wayland. Match stain.desktop after GTK maps.
     try:
@@ -154,7 +173,8 @@ def build_window(app, stain, player_env):
             window.connect_after("map", lambda w: w.get_surface().set_application_id(DESKTOP_ID))
     window.add_css_class("stain")
     monitors = window.get_display().get_monitors()
-    compact = any(screen.get_geometry().height <= 480 for screen in monitors)
+    areas = [screen.get_geometry() for screen in monitors]
+    compact = any(area.height <= 540 for area in areas)
     if compact:
         window.add_css_class("compact")
     header = Gtk.HeaderBar()
@@ -169,6 +189,7 @@ def build_window(app, stain, player_env):
         item.add_css_class(style)
         return item
 
+    header.pack_start(label("ROBLOX FOR LINUX", "eyebrow"))
     body = column()
     stack = Gtk.Stack()
     body.append(stack)
@@ -180,6 +201,7 @@ def build_window(app, stain, player_env):
 
     def actions(page, primary, secondary, primary_icon, secondary_icon):
         row = Gtk.Box(spacing=12)
+        row.add_css_class("actions")
         page.append(row)
         buttons = []
         for name, icon in ((primary, primary_icon), (secondary, secondary_icon)):
@@ -199,39 +221,50 @@ def build_window(app, stain, player_env):
         return buttons
 
     home = column(12 if compact else 20)
-    home.add_css_class("page")
+    home.add_css_class("home")
     stack.add_child(home)
-    hero = Gtk.Box(spacing=18, vexpand=True, valign=Gtk.Align.CENTER)
-    home.append(hero)
-    brand = column()
-    brand.set_valign(Gtk.Align.CENTER)
-    brand.set_hexpand(True)
-    brand.append(label("Stain", "title"))
-    brand.append(label("Roblox for Linux", "subtitle"))
-    hero.append(brand)
     logo = Path(__file__).with_name("launcher.svg")
     if not logo.is_file() and logo.parent.name == "tools":
-        logo = logo.parents[1] / "packaging" / "stain.svg"
-    stamp = (Gtk.Image.new_from_file(str(logo)) if logo.is_file()
-             else Gtk.Image.new_from_icon_name(DESKTOP_ID))
-    stamp.set_pixel_size(144 if compact else 176)
-    hero.append(stamp)
-    summary = label("", "summary")
-    home.append(summary)
-    installing = Gtk.Box(spacing=10, visible=False)
-    installing.append(Gtk.Spinner(spinning=True))
-    installing.append(label("Downloading and verifying Roblox…", "summary"))
-    home.append(installing)
+        logo = logo.parents[1] / "packaging" / "launcher.svg"
+    hero = Gtk.Picture.new_for_filename(str(logo))
+    hero.set_alternative_text("Stain")
+    hero.set_can_shrink(True)
+    hero.set_size_request(-1, 120 if compact else 200)
+    hero.set_vexpand(True)
+    home.append(hero)
+    status_view = Gtk.Stack()
+    home.append(status_view)
+    summary = Gtk.Box(homogeneous=True)
+    summary.add_css_class("summary")
+    status_view.add_child(summary)
+
+    def stat(name):
+        cell = column(4)
+        cell.append(label(name, "caption"))
+        value = label("", "stat")
+        value.set_wrap(compact)
+        cell.append(value)
+        summary.append(cell)
+        return value
+
+    rate_stat = stat("FPS TARGET")
+    scale_stat = stat("RENDER SCALE")
+    mode_stat = stat("RECORDING")
+    installing = Gtk.Box(spacing=10, accessible_role=Gtk.AccessibleRole.STATUS)
+    installing.add_css_class("summary")
+    installing.append(Gtk.Spinner(spinning=True, valign=Gtk.Align.CENTER))
+    installing.append(label("Downloading and verifying Roblox…", "stat"))
+    status_view.add_child(installing)
     launch, edit = actions(home, "Open", "Settings", "media-playback-start-symbolic",
                            "applications-system-symbolic")
 
-    preferences = column(8 if compact else 16)
+    preferences = column(6 if compact else 16)
     preferences.add_css_class("page")
     stack.add_child(preferences)
     preferences.append(label("Settings", "heading"))
 
     def setting(name, hint, control, accessory=None):
-        row = Gtk.Box(spacing=18, vexpand=True)
+        row = Gtk.Box(spacing=10 if compact else 18, vexpand=True)
         description = column(3)
         description.set_hexpand(True)
         title = label(name, "setting")
@@ -253,7 +286,7 @@ def build_window(app, stain, player_env):
         return set_hint
 
     fps = Gtk.DropDown.new_from_strings(["In-game" if not n else f"{n} FPS" for n in FPS_TARGETS])
-    setting("FPS target", "Up to 2,000 FPS. Actual rates vary.", fps)
+    setting("FPS target", f"Up to {FPS_TARGETS[-1]:,} FPS. Actual rates vary.", fps)
     value = label("", "value")
     value.set_width_chars(5)
     value.set_xalign(1)
@@ -277,9 +310,9 @@ def build_window(app, stain, player_env):
 
     def show_home(*_):
         feedback.set_visible(False)
-        limit = f"{settings.fps} FPS target" if settings.fps else "In-game FPS"
-        mode = "Recording off" if settings.mode == "play" else RECORDINGS[settings.mode][0]
-        summary.set_label(f"{settings.scale}% scale    ·    {limit}    ·    {mode}")
+        rate_stat.set_label(f"{settings.fps:,} FPS" if settings.fps else "In-game")
+        scale_stat.set_label(f"{settings.scale}%")
+        mode_stat.set_label(RECORDINGS[settings.mode][0])
         stack.set_visible_child(home)
         window.set_default_widget(launch)
         launch.grab_focus()
@@ -330,12 +363,22 @@ def build_window(app, stain, player_env):
             error("Could not start the installer. Check the Stain installation.")
             return
         feedback.set_visible(False)
-        summary.set_visible(False)
-        installing.set_visible(True)
+        status_view.set_visible_child(installing)
         launch.set_sensitive(False)
         edit.set_sensitive(False)
 
-        def closing(*_):
+        cancelled = False
+
+        def disconnect():
+            app.disconnect(remove_handler)
+            app.disconnect(shutdown_handler)
+
+        def closing(_app, removed=window):
+            nonlocal cancelled
+            if removed != window:
+                return
+            cancelled = True
+            disconnect()
             # Stop both the launcher command and the updater it started.
             import signal
             if process.poll() is None:
@@ -343,25 +386,29 @@ def build_window(app, stain, player_env):
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-            return False
 
         def check():
             status = process.poll()
             if status is None:
                 return GLib.SOURCE_CONTINUE
-            window.disconnect(close_handler)
-            installing.set_visible(False)
-            summary.set_visible(True)
+            # A new activation can keep the app alive after this window closes.
+            if cancelled:
+                return GLib.SOURCE_REMOVE
+            disconnect()
+            status_view.set_visible_child(summary)
             launch.set_sensitive(True)
             edit.set_sensitive(True)
             launch.grab_focus()
             if status == 0:
                 play()
             else:
-                error("Roblox installation failed. Check your connection and disk space, then press Open to retry.")
+                error("Install failed. Check network and disk space. Press Open to retry.")
             return GLib.SOURCE_REMOVE
 
-        close_handler = window.connect("close-request", closing)
+        # A window can be destroyed without close-request. A request
+        # can also be refused, leaving the same window and install alive.
+        remove_handler = app.connect("window-removed", closing)
+        shutdown_handler = app.connect("shutdown", closing)
         GLib.timeout_add(200, check)
 
     def escape(*_):
@@ -371,15 +418,86 @@ def build_window(app, stain, player_env):
             window.close()
         return True
 
-    launch.connect("clicked", start)
-    edit.connect("clicked", show_settings)
-    save.connect("clicked", apply)
-    cancel.connect("clicked", show_home)
+    # GTK delivers keyboard clicks after a short animation. A queued
+    # click expires if its button disappears, even on a quick round trip.
+    pending = {}
+
+    def activated(button):
+        pending[button] = True
+
+    def invalidate(button, *_):
+        if button in pending:
+            pending[button] = False
+
+    def clicked(button, action):
+        if pending.pop(button, True) and button.get_mapped() and button.is_sensitive():
+            action()
+
+    for button, action in ((launch, start), (edit, show_settings),
+                           (save, apply), (cancel, show_home)):
+        button.connect("activate", activated)
+        button.connect("unmap", invalidate)
+        button.connect("notify::sensitive", invalidate)
+        button.connect("clicked", clicked, action)
+
+    # The two pages place buttons at the same coordinates. Keep a
+    # double-click on Save from also pressing Open on the new page.
+    last_press = None
+
+    def pressed(gesture, _count, x, y):
+        nonlocal last_press
+        page = stack.get_visible_child()
+        now = gesture.get_current_event_time()
+        if last_press:
+            previous, before, px, py = last_press
+            limits = window.get_settings().props
+            if (page != previous and (now - before) % (1 << 32) <= limits.gtk_double_click_time
+                    and max(abs(x - px), abs(y - py)) <= limits.gtk_double_click_distance):
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                return
+        last_press = page, now, x, y
+
+    clicks = Gtk.GestureClick()
+    clicks.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    clicks.connect("pressed", pressed)
+    stack.add_controller(clicks)
+    # Holding the key that saves must not also launch the player on
+    # the next page. Let navigation and slider keys repeat normally.
+    held = set()
+
+    def key_down(_controller, key, code, state):
+        if code in held:
+            return True
+        if (key in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_ISO_Enter,
+                    Gdk.KEY_space, Gdk.KEY_KP_Space, Gdk.KEY_Escape)
+                or state & Gdk.ModifierType.ALT_MASK):
+            held.add(code)
+        return False
+
+    keyboard = Gtk.EventControllerKey()
+    keyboard.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+    keyboard.connect("key-pressed", key_down)
+    keyboard.connect("key-released", lambda _, key, code, state: held.discard(code))
+    window.connect("notify::is-active", lambda *_: held.clear())
+    window.add_controller(keyboard)
     keys = Gtk.ShortcutController()
     keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
                                       Gtk.CallbackAction.new(escape)))
     window.add_controller(keys)
     show_home()
+    if compact:
+        # Leave room for two lines of feedback without shrinking any controls.
+        width = window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
+        height = window.measure(Gtk.Orientation.VERTICAL, width).minimum
+        height += 2 * rate_stat.measure(Gtk.Orientation.VERTICAL, -1).minimum
+        if any(area.width < width or area.height < height for area in areas):
+            window.add_css_class("large-text")
+            preferences.set_spacing(4)
+            # Let the logo yield space to the alert. The hidden Settings page
+            # would otherwise impose its full minimum height on the home page.
+            hero.set_size_request(-1, 96)
+            stack.set_vhomogeneous(False)
+            window.props.default_height = min(area.height for area in areas)
     return window
 
 

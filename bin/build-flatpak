@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
 # Package the output of bin/build and bin/build-verifier on an Arch x86-64 host.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script=$(readlink -f -- "$0")
+cd -- "${script%/*}/.."
 umask 022
 id=io.github.gpt4omni.Stain
 platform=org.gnome.Platform
 branch=51
 version=$(sed -nE 's/^project\(Stain VERSION ([0-9.]+) .*/\1/p' CMakeLists.txt)
 metainfo=packaging/flatpak/$id.metainfo.xml
-if [[ -z $version ]] || ! grep -Fq "<release version=\"$version\"" "$metainfo"; then
+release=$(python3 -I -c '
+import sys
+from xml.etree import ElementTree
+for release in ElementTree.parse(sys.argv[1]).findall("./releases/release"):
+    if release.get("version") == sys.argv[2]:
+        print(release.get("date", ""))
+        break
+' "$metainfo" "$version")
+if [[ -z $version || -z $release ]]; then
     echo "Update the Flatpak release metadata to match CMakeLists.txt." >&2
     exit 1
 fi
@@ -63,10 +72,9 @@ appstreamcli compose --no-net --prefix=/ --origin="$id" --image-format=png \
 flatpak build-finish --sdk="org.gnome.Sdk/x86_64/$branch" --command=stain \
     --share=network --share=ipc --device=dri --socket=wayland --socket=fallback-x11 \
     --socket=pulseaudio --talk-name=org.freedesktop.secrets "$build"
-release=$(sed -nE 's/.*<release version="[^"]+" date="([^"]+)".*/\1/p' "$metainfo" | head -1)
 epoch=${SOURCE_DATE_EPOCH:-$(date -u -d "$release" +%s)}
 flatpak build-export --disable-fsync --timestamp="@$epoch" "$work/repo" "$build" stable
 flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
     "$work/repo" "$work/$bundle" "$id" stable
-mv -f "$work/$bundle" "dist/$bundle"
+mv -fT "$work/$bundle" "dist/$bundle"
 stat --format='%s bytes  %n' "dist/$bundle"

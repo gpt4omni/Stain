@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the independent x86-64 host. This script never downloads a Roblox client.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+script=$(readlink -f -- "$0")
+cd -- "${script%/*}/.."
 root=$PWD
 export PATH="$HOME/.blood/bin:$PATH"
 mkdir -p build
@@ -15,7 +16,7 @@ fi
 
 blood build stain.main --release --opt z -o "$out/stain"
 install -m 644 tools/{packages,launcher,analyze}.py "$out/"
-install -m 644 packaging/stain.svg "$out/launcher.svg"
+install -m 644 packaging/launcher.svg "$out/launcher.svg"
 blood build runtime --emit staticlib --release --opt 3 --rt-prefix stain \
     -o "$out/libstain_runtime.a" --emit-header "$out/runtime.h"
 
@@ -28,5 +29,5 @@ export CC=clang CXX=clang++
 cmake -S . -B "$out/standalone" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build "$out/standalone" --parallel "${STAIN_JOBS:-8}"
 install -s -m 755 "$out/standalone/stain-runtime" "$out/stain-runtime.new"
-mv "$out/stain-runtime.new" "$out/stain-runtime"
+mv -T "$out/stain-runtime.new" "$out/stain-runtime"
 stat --format='%s bytes  %n' "$out/stain" "$out/stain-runtime"

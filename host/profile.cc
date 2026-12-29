@@ -52,12 +52,27 @@ Counter counters[std::size(names)];
 // Round to the nearest microsecond, just like the rolling meter.
 constexpr uint32_t budget_us(unsigned fps) { return (1'000'000 + fps / 2) / fps; }
 constexpr uint32_t budget_60hz_us = budget_us(60);
+// Even at the minimum 30 FPS, twice the rounded budget fits in uint32_t.
+struct BudgetTimes {
+    uint64_t excess_us{}, spare_us{}, beyond_twice_us{};
+
+    void include(uint32_t us, uint32_t budget) noexcept {
+        auto clipped = std::min(us, budget);
+        excess_us += us - clipped;
+        spare_us += budget - clipped;
+        beyond_twice_us += us - std::min(us, 2 * budget);
+    }
+};
 struct Frames {
-    std::array<uint32_t, 4096> us;
+    // At 4,000 FPS a late checkpoint can exhaust 4,096 entries in
+    // 1.024 seconds. Keep two seconds of intervals before clipping ranks.
+    std::array<uint32_t, 8192> us;
     size_t count{};
     uint64_t overflow{}, mismatches{}, untimed_polls{};
-    uint32_t overflow_max{};
+    uint32_t max_us{};
+    Clock::time_point max_end{};
     uint64_t overflow_over_target{}, overflow_over_60hz{};
+    BudgetTimes overflow_times;
 };
 Frames batches[2];
 Frames* current = &batches[0];
@@ -65,6 +80,7 @@ Frames* ready = &batches[1];
 
 int output = -1;
 std::string build;
+Backend backend{};
 unsigned fps_target{}, requested_scale_pct = 100;
 uint32_t target_budget_us{};
 Clock::time_point origin, previous, end;
@@ -123,15 +139,21 @@ void start(const char* build_code) {
     detail::active.store(true, std::memory_order_relaxed);
 }
 
-void interval(uint32_t us) noexcept {
+void set_display(Backend system) { backend = system; }
+
+void interval(uint32_t us, Clock::time_point completion) noexcept {
+    // Keep the first occurrence on ties and the true maximum on overflow.
+    // Reuse the meter's completion timestamp. Never read another clock here.
+    if (us > current->max_us) {
+        current->max_us = us;
+        current->max_end = completion;
+    }
     if (current->count < current->us.size()) current->us[current->count++] = us;
     else {
-        // A delayed UI checkpoint can fill the percentile sample. Keep the
-        // true longest stall even when the bounded sample cannot hold it.
         ++current->overflow;
         current->overflow_over_target += fps_target && us > target_budget_us;
         current->overflow_over_60hz += us > budget_60hz_us;
-        current->overflow_max = std::max(current->overflow_max, us);
+        if (fps_target) current->overflow_times.include(us, target_budget_us);
     }
 }
 
@@ -150,8 +172,10 @@ bool cut(bool finish) noexcept {
     stage_batch.store(current - batches, std::memory_order_relaxed);
     ready->untimed_polls = detail::untimed_polls.exchange(0, std::memory_order_relaxed);
     current->count = current->overflow = current->mismatches = 0;
-    current->overflow_max = 0;
+    current->max_us = 0;
+    current->max_end = {};
     current->overflow_over_target = current->overflow_over_60hz = 0;
+    current->overflow_times = {};
     return true;
 }
 
@@ -206,6 +230,8 @@ void publish(const Snapshot& snapshot) {
     json << std::fixed << std::setprecision(6)
          << "{\"schema\":1,\"build_code\":" << build
          << ",\"fps_target\":" << fps_target << ",\"requested_scale_pct\":" << requested_scale_pct
+         << ",\"display_backend\":" << (backend == Backend::Wayland ? "\"wayland\"" :
+                                         backend == Backend::X11 ? "\"x11\"" : "null")
          << ",\"elapsed_ms\":" << Millis(end - origin).count()
          << ",\"interval_ms\":" << wall
          << ",\"user_ms\":" << cpu_ms(usage.ru_utime, last_usage.ru_utime)
@@ -224,6 +250,8 @@ void publish(const Snapshot& snapshot) {
     else json << ",\"gpu_busy_pct\":null,\"gpu_busy_source\":null";
     json << ",\"total_frames\":" << snapshot.total_frames
          << ",\"presents\":" << count << ",\"fps\":" << count * 1000. / wall
+         << ",\"vulkan_presents\":" << snapshot.vulkan_presents
+         << ",\"egl_presents\":" << snapshot.egl_presents
          << ",\"first_present_ms\":";
     if (snapshot.total_frames) json << snapshot.first_present_ms;
     else json << "null";
@@ -231,8 +259,17 @@ void publish(const Snapshot& snapshot) {
          << ",\"join_status\":\"" << snapshot.join_status << "\",\"join_duration_ms\":";
     if (snapshot.join_duration_ms) json << *snapshot.join_duration_ms;
     else json << "null";
+    json << ",\"present_age_ms\":";
+    if (snapshot.total_frames && snapshot.last_present != Clock::time_point{} && snapshot.last_present <= end)
+        json << Millis(end - snapshot.last_present).count();
+    else json << "null";
     auto n = ready->count;
-    json << ",\"render_width\":" << snapshot.render_width << ",\"render_height\":" << snapshot.render_height
+    json << ",\"applied_scale_pct\":";
+    if (snapshot.applied_scale_pct) json << snapshot.applied_scale_pct;
+    else json << "null";
+    json << ",\"logical_width\":" << snapshot.logical_width << ",\"logical_height\":" << snapshot.logical_height
+         << ",\"output_width\":" << snapshot.output_width << ",\"output_height\":" << snapshot.output_height
+         << ",\"render_width\":" << snapshot.render_width << ",\"render_height\":" << snapshot.render_height
          << ",\"buffer_mismatches\":" << ready->mismatches
          << ",\"frame_count\":" << n << ",\"frame_overflow\":" << ready->overflow;
     if (n) {
@@ -241,8 +278,12 @@ void publish(const Snapshot& snapshot) {
         json << ",\"p50_ms\":" << us[(n - 1) / 2] / 1000.
              << ",\"p95_ms\":" << us[n - 1 - n / 20] / 1000.
              << ",\"p99_ms\":" << us[n - 1 - n / 100] / 1000.
-             << ",\"max_ms\":" << std::max(us[n - 1], ready->overflow_max) / 1000.;
+             << ",\"max_ms\":" << ready->max_us / 1000.;
     } else json << ",\"p50_ms\":null,\"p95_ms\":null,\"p99_ms\":null,\"max_ms\":null";
+    json << ",\"max_frame_end_ms\":";
+    if (n && ready->max_end != Clock::time_point{} && ready->max_end >= origin && ready->max_end <= end)
+        json << Millis(ready->max_end - origin).count();
+    else json << "null";
     // Strictly over budget in the meter's rounded microseconds. Count the
     // sorted sample here so the normal presentation path does no extra work.
     auto over = [&](uint32_t budget) {
@@ -250,8 +291,16 @@ void publish(const Snapshot& snapshot) {
         return last - std::upper_bound(ready->us.begin(), last, budget);
     };
     json << ",\"frames_over_target\":";
-    if (fps_target) json << over(target_budget_us) + ready->overflow_over_target;
-    else json << "null";
+    if (fps_target) {
+        json << over(target_budget_us) + ready->overflow_over_target;
+        // Include overflow and do the retained-sample work after releasing
+        // the frame lock. Each sum is in rounded interval microseconds.
+        auto times = ready->overflow_times;
+        for (size_t i = 0; i < n; ++i) times.include(ready->us[i], target_budget_us);
+        json << ",\"frame_excess_us\":" << times.excess_us
+             << ",\"frame_spare_us\":" << times.spare_us
+             << ",\"frame_excess_twice_us\":" << times.beyond_twice_us;
+    } else json << "null";
     json << ",\"frames_over_60hz\":" << over(budget_60hz_us) + ready->overflow_over_60hz;
     json << ",\"stages\":{";
     for (size_t i = 0; i < stages.size(); ++i) {

@@ -167,11 +167,12 @@ void publish_rates() {
     }
 }
 
-void set_focus(bool focused) {
-    if (focused == app.focused) return;
+bool set_focus(bool focused) {
+    if (focused == app.focused) return true;
     app.focused = focused;
     stain_java_focus(focused ? app.self : nullptr);
     app.focus(app.env, app.self, app.code, focused ? JNI_TRUE : JNI_FALSE);
+    return succeeded("onWindowFocusChangedNative");
 }
 
 void enable_frame_rate_setting() {
@@ -235,22 +236,33 @@ bool publish_size(int w, int h) {
     return true;
 }
 
-void resize(int w, int h) {
+bool resize(int w, int h) {
     bool initial = !app.width;
     publish_size(w, h);
-    if (!initial) app.configuration(app.env, app.self, app.code, stain_java_configuration());
+    bool ok = true;
+    if (!initial) {
+        app.configuration(app.env, app.self, app.code, stain_java_configuration());
+        ok = succeeded("onConfigurationChangedNative");
+    }
     constexpr jint rgba8888 = 1;
     app.resize_surface(app.env, app.self, app.code, app.surface, rgba8888, w, h);
+    if (!succeeded("onSurfaceChangedNative")) ok = false;
     app.content_rect(app.env, app.self, app.code, 0, 0, w, h);
+    return succeeded("onContentRectChangedNative") && ok;
 }
 
-void draw_surface(int w, int h, bool layout) {
+bool draw_surface(int w, int h, bool layout) {
     // These callbacks enter native code directly, without a Java caller to
-    // retire local references such as WindowMetrics after a resize.
-    if (app.env->PushLocalFrame(16) != JNI_OK) return;
-    if (layout) resize(w, h);
+    // retire local references or clear exceptions before the next callback.
+    if (app.env->PushLocalFrame(16) != JNI_OK) {
+        succeeded("PushLocalFrame");
+        return false;
+    }
+    bool ok = !layout || resize(w, h);
     app.redraw(app.env, app.self, app.code, app.surface);
+    if (!succeeded("onSurfaceRedrawNeededNative")) ok = false;
     app.env->PopLocalFrame(nullptr);
+    return ok;
 }
 
 // One window transition may send pixel, scale, focus and expose events.
@@ -281,12 +293,10 @@ bool start_lifecycle(int width, int height) {
     app.create_surface(app.env, app.self, app.code, app.surface);
     if (!succeeded("onSurfaceCreatedNative")) return false;
     app.has_surface = true;
-    draw_surface(width, height, true);
-    if (!succeeded("GameActivity surface setup")) return false;
+    if (!draw_surface(width, height, true)) return false;
     // Wayland cannot grant keyboard focus until the first buffer maps the
     // window. Bootstrap rendering, then follow SDL's actual focus changes.
-    set_focus(true);
-    return succeeded("onWindowFocusChangedNative");
+    return set_focus(true);
 }
 
 void update_text(JNIEnv* env, jclass cls, jlong id, jstring text, jboolean submit, jint cursor) {
@@ -318,6 +328,9 @@ void event(const SDL_Event& e) {
     stain_direct_input(e, app.self, app.code, app.ready ? &app.direct : nullptr, consumed);
     switch (e.type) {
         case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            // A queued gain can outlive an unmap. Resume samples the
+            // current keyboard owner after the activity is running again.
+            if (!app.resumed) break;
             if (!app.focused) app.surface_events |= RefreshSurface;
             set_focus(true);
             break;
@@ -357,8 +370,10 @@ void event(const SDL_Event& e) {
             if (e.window.data1 > 0 && e.window.data2 > 0) {
                 // The display publishes the new native dimensions immediately.
                 // Resume and focus callbacks may read metrics before the next tick.
-                if (publish_size(e.window.data1, e.window.data2)) app.surface_events |= RefreshSurface;
-                app.surface_events |= PixelsChanged;
+                // A logical-only resize updates captured input above. Keep
+                // pending redraws batched when the framebuffer did not change.
+                if (publish_size(e.window.data1, e.window.data2))
+                    app.surface_events |= RefreshSurface | PixelsChanged;
             }
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
@@ -404,8 +419,10 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
     app.direct.move = exported<decltype(app.direct.move)>(handle, input, "nativePassMouseMove");
     app.direct.button = exported<decltype(app.direct.button)>(handle, input, "nativePassMouseButton");
     app.direct.wheel = exported<decltype(app.direct.wheel)>(handle, input, "nativePassMouseWheel");
-    app.mouse_locked = exported<decltype(app.mouse_locked)>(
-        handle, input, "nativeGetMainWindowIsMouseLockedCenter", false);
+    // GameActivity fallback needs an absolute pointer.
+    if (app.direct.move && app.direct.button && app.direct.wheel)
+        app.mouse_locked = exported<decltype(app.mouse_locked)>(
+            handle, input, "nativeGetMainWindowIsMouseLockedCenter", false);
     app.direct.key = exported<decltype(app.direct.key)>(handle, gl, "nativePassKeyEvent");
     app.surface = stain_java_surface();
     using Init = jlong (*)(JNIEnv*, jobject, jstring, jstring, jstring, jobject, jbyteArray, jobject);
@@ -503,6 +520,7 @@ void stain_activity_tick() {
     if (!app.ready && (events & FlagsFailed) && !app.retried) {
         app.retried = true;
         app.retry(app.env, app.env->FindClass(main_activity));
+        succeeded("nativeRetryInit");
     }
     if (app.ready || (events & Bootstrap)) {
         stain::profile::Scope message_time(stain::profile::Stage::Message);
@@ -510,10 +528,11 @@ void stain_activity_tick() {
         succeeded("nativeCallMessagesFromMainThread");
     }
     // First person and Shift Lock can change without a mouse button event.
-    if (app.ready && app.focused && app.resumed && app.mouse_locked) {
+    if (app.ready && app.focused && app.resumed) {
         stain::profile::Scope mouse_lock_time(stain::profile::Stage::MouseLock);
-        auto locked = app.mouse_locked(app.env, app.direct.input);
-        if (!succeeded("nativeGetMainWindowIsMouseLockedCenter")) {
+        // A failed poll during a right hold can defer unlock until button-up.
+        auto locked = app.mouse_locked ? app.mouse_locked(app.env, app.direct.input) : JNI_FALSE;
+        if (app.mouse_locked && !succeeded("nativeGetMainWindowIsMouseLockedCenter")) {
             app.mouse_locked = nullptr;
             locked = JNI_FALSE;
         }
@@ -546,10 +565,16 @@ void stain_activity_stop() {
         succeeded("activity close callback");
     }
     if (app.ready && !app.env->ExceptionCheck()) stain::session::poll(app.env, true);
-    if (app.has_surface) app.destroy_surface(app.env, app.self, app.code);
+    if (app.has_surface) {
+        app.destroy_surface(app.env, app.self, app.code);
+        succeeded("onSurfaceDestroyedNative");
+    }
     if (app.started) transition("Stopped", app.stop);
     if (app.observer) notify("nativeOnPreDestroyed");
-    if (app.terminate) app.terminate(app.env, app.self, app.code);
+    if (app.terminate) {
+        app.terminate(app.env, app.self, app.code);
+        succeeded("terminateNativeCode");
+    }
     if (app.observer) {
         notify("nativeOnDestroyed");
         notify("nativeOnPostDestroyed");

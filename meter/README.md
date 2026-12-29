@@ -50,7 +50,7 @@ or the Stain launcher revision. Older reports can lack this field.
 | `build_code` | Numeric Android package version code at launch, or `null` if absent or invalid. |
 | `phase` | `startup`, `menu`, `joining` or `game`. |
 | `game_loaded` | True for a measured `game` window. That window can belong to a previous attempt. |
-| `sample_current` | In `frames.json` only. True when the measured window matches the phase, join attempt and display settings at the last checkpoint. |
+| `sample_current` | In `frames.json` only. True when the measured window matches the phase, join attempt and display settings at the last checkpoint and a presentation arrived less than a second earlier. |
 | `join_status` | `unknown`, `joining`, `loaded`, `failed` or `left`. Only an explicit exit-with-error callback marks a failure. |
 | `first_present_ms` | Milliseconds from meter setup to the first successful presentation in this run. |
 | `total_frames` | Successful presentations since process start through the end of the measured window, including the first in each phase. |
@@ -60,6 +60,9 @@ or the Stain launcher revision. Older reports can lack this field.
 | `low_1pct_fps` | Throughput over the longest 1% of intervals. Divide their count, rounded up, by their combined duration in seconds. |
 | `p50_ms`, `p99_ms` | Nearest-rank median and 99th percentile in milliseconds. |
 | `max_ms` | Longest interval in the window, in milliseconds. |
+| `run_game_max_ms` | Longest measured gameplay interval across all games in the recording process, in milliseconds. Only in `game.json`. |
+| `run_game_max_end_ms` | Milliseconds from meter setup to the end of the first such interval. Only in `game.json`. |
+| `run_game_over_100ms` | Number of measured gameplay intervals longer than 100 ms in the recording process. Only in `game.json`. |
 | `render_width`, `render_height` | Host-requested Android render target in pixels. The client may use a different internal resolution. |
 | `output_width`, `output_height` | Native window size in pixels. |
 | `refresh_hz` | Monitor mode refresh rate reported by SDL. |
@@ -81,8 +84,10 @@ already be `loaded` while the FPS belongs to the previous game. In that
 case `sample_current` is false until the new game has a complete interval.
 If a presentation or checkpoint detects a change in refresh rate or pixel
 dimensions, the previous window stays stale until two new presentations.
-This flag describes the last checkpoint and cannot establish whether the
-process is still running.
+After a second without a presentation the next checkpoint marks the sample
+stale. The next successful presentation in the same window still includes
+the entire pause in its interval. This flag describes the last checkpoint
+and cannot establish whether the process is still running.
 
 To check a workspace resize, run `stain report` while the issue is visible.
 After the first complete timing interval, `frames.json` also tracks the

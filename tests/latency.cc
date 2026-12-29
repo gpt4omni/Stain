@@ -1,5 +1,6 @@
-// Explicit offscreen comparison of the two host event-loop wait strategies.
+// Offscreen host event-loop benchmarks. No renderer or player is involved.
 #include "display.h"
+#include "join.h"
 #include "looper.h"
 
 #include <SDL3/SDL.h>
@@ -142,13 +143,60 @@ void compare(int hz, bool stress = false) {
     wake.print(stress ? "steady" : "on ready");
 }
 
+void window_event(SDL_EventType type) {
+    SDL_Event event{};
+    event.window.type = type;
+    event.window.windowID = 0;
+    if (!SDL_PushEvent(&event) || !stain_pump()) fail("window event failed");
+}
+
+// Guest messages can arrive without waking SDL or the Android looper. Measure
+// the time to the next activity tick, including any previous blocking callback.
+void dispatch(int hz, std::chrono::microseconds blocking) {
+    std::vector<int64_t> sent(hz), latency;
+    latency.reserve(hz);
+    std::atomic<size_t> published{};
+    const auto period = std::chrono::nanoseconds(1s) / hz;
+    const auto start = std::chrono::steady_clock::now() + 1ms;
+    std::thread producer([&] {
+        for (int i = 0; i < hz; ++i) {
+            // Vary the arrival phase by up to a quarter period. Publishing
+            // the count makes each completed timestamp visible to the UI.
+            const auto jitter = period * (i * 37 % 101) / 400;
+            std::this_thread::sleep_until(start + i * period + jitter);
+            sent[i] = ns();
+            published.store(i + 1, std::memory_order_release);
+        }
+    });
+    const auto wall = ns(), cpu = ns(CLOCK_THREAD_CPUTIME_ID);
+    unsigned checks = 0, batches = 0;
+    bool tick = true;
+    while (true) {
+        if (!stain_pump() || ALooper_pollOnce(0, nullptr, nullptr, nullptr) == ALOOPER_POLL_ERROR)
+            fail("dispatch loop failed");
+        if (tick) {
+            ++checks;
+            const auto ready = published.load(std::memory_order_acquire);
+            if (ready > latency.size()) {
+                ++batches;
+                const auto now = ns();
+                while (latency.size() < ready) latency.push_back(now - sent[latency.size()]);
+                if (blocking.count()) std::this_thread::sleep_for(blocking);
+            }
+        }
+        if (latency.size() == sent.size()) break;
+        if (std::chrono::steady_clock::now() - start > 10s) fail("incomplete dispatch trial");
+        tick = stain_display_wait(stain_looper_fd(), stain_looper_frame_fd());
+    }
+    const auto elapsed = ns() - wall, used = ns(CLOCK_THREAD_CPUTIME_ID) - cpu;
+    producer.join();
+    std::printf("%4d messages/s  block %3d us  %.1f checks/s  %u batches  main CPU %.2f ms/s",
+                hz, int(blocking.count()), 1e9 * checks / elapsed, batches, 1000.0 * used / elapsed);
+    report("dispatch", latency, hz);
+    std::putchar('\n');
+}
+
 void idle() {
-    auto window_event = [](SDL_EventType type) {
-        SDL_Event event{};
-        event.window.type = type;
-        event.window.windowID = 0;
-        if (!SDL_PushEvent(&event) || !stain_pump()) fail("window event failed");
-    };
     window_event(SDL_EVENT_WINDOW_HIDDEN);
     // A captured pointer can still report entry while the window is hidden.
     window_event(SDL_EVENT_WINDOW_MOUSE_ENTER);
@@ -214,14 +262,23 @@ void command_worker() {
 
 int main(int argc, char** argv) {
     auto mode = argc > 1 ? std::string_view(argv[1]) : "";
-    if (argc > 2 || (argc == 2 && mode != "--rates" && mode != "--stress"))
-        fail("usage: stain-latency [--rates|--stress]");
+    if (argc > 2 || (argc == 2 && mode != "--rates" && mode != "--stress" && mode != "--dispatch"))
+        fail("usage: stain-latency [--rates|--stress|--dispatch]");
     if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE) ||
         !stain_display(nullptr, nullptr) || !ALooper_prepare(0) || !AChoreographer_getInstance())
         fail("cannot initialize dummy display or Android timer");
     stain_on_event(receive);
     stain_display_client_ready(true);
-    if (mode == "--stress") {
+    if (mode == "--dispatch") {
+        // Exercise the loaded game's foreground budget without presenting.
+        stain::join::state.store({StainFrameState::Phase::Game});
+        window_event(SDL_EVENT_WINDOW_SHOWN);
+        window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        dispatch(650, 0us);
+        dispatch(650, 700us);
+        dispatch(1000, 300us);
+        dispatch(2000, 200us);
+    } else if (mode == "--stress") {
         idle();
         command_worker();
         for (int hz : {60, 240, 1000, 2000}) compare(hz, true);

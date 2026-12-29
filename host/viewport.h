@@ -95,6 +95,7 @@ struct Viewport {
         const char* env = SDL_getenv("STAIN_RENDER_SCALE");
         if (!env || !*env) return;
         std::string_view value(env);
+        if (value.size() != 2) return; // Match canonical reduced percentages accepted by the launcher.
         auto end = value.data() + value.size();
         int requested;
         auto parsed = std::from_chars(value.data(), end, requested);

@@ -1,9 +1,11 @@
 """Run with python3 -B -m unittest discover -s tests. No APKs or network needed."""
 
 import contextlib
+import http.client
 import io
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -14,6 +16,15 @@ from tools import packages as pkg
 def listing(code=42, name="2.3.4"):
     return (b"\x0cversion_list\x11com.roblox.client*\x02" + str(code).encode() +
             b"2\x05" + name.encode() + b":\0https://download.pureapk.com/b/APK/example\0")
+
+
+def http_body(data, expected=None):
+    # Let the standard HTTP reader handle a clean EOF on a short response.
+    length = b"" if expected is None else f"Content-Length: {expected}\r\n".encode()
+    stream = io.BytesIO(b"HTTP/1.1 200 OK\r\n" + length + b"\r\n" + data)
+    response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda mode: stream))
+    response.begin()
+    return response
 
 
 # Synthetic data for checking the copy and ABI paths, never executed.
@@ -83,6 +94,39 @@ class Packages(unittest.TestCase):
                     "https://data.winudf.com@example.org/a"):
             with self.assertRaises(pkg.Error):
                 pkg.check_url(url)
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    @patch.object(pkg.urllib.request, "build_opener")
+    def test_short_http_bodies_preserve_current_build(self, opener, check):
+        self.install(self.base, self.split)
+        fetch = opener.return_value.open
+        # A complete first record can look like a successful update check.
+        prefix = listing()
+        short = http_body(prefix, len(prefix) + len(listing(43)))
+        fetch.return_value = short
+        with self.assertRaisesRegex(pkg.Error, "Incomplete"):
+            self.install()
+        self.assertTrue(short.closed)
+        self.assertEqual(fetch.call_count, 1)
+        check.reset_mock()
+        newer = listing(43)
+        short = http_body(b"unfinished", 512)
+        fetch.side_effect = [http_body(newer, len(newer)), short]
+        with self.assertRaisesRegex(pkg.Error, "Incomplete"):
+            self.install()
+        self.assertTrue(short.closed)
+        check.assert_not_called()
+        self.assertEqual(self.current.readlink(), Path("builds/42"))
+        self.assertEqual(list((self.root / "builds").iterdir()), [self.root / "builds/42"])
+        self.assert_receipt()
+
+    @patch.object(pkg.urllib.request, "build_opener")
+    def test_http_listing_without_content_length(self, opener):
+        response = http_body(listing())
+        opener.return_value.open.return_value = response
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pkg.latest_release()[:2], (42, "2.3.4"))
+        self.assertTrue(response.closed)
 
     def test_signatures_and_identity(self):
         first, second = sorted(pkg.SIGNERS)
@@ -317,6 +361,16 @@ class Packages(unittest.TestCase):
         with self.assertRaisesRegex(pkg.Error, "shared library"):
             self.install(self.base)
         self.assertFalse(self.current.is_symlink())
+
+    def test_http_error_closes_response(self):
+        body = io.BytesIO(b"busy")
+        error = pkg.urllib.error.HTTPError(pkg.INDEX, 503, "Unavailable", {}, body)
+        self.addCleanup(error.close)
+        with patch.object(pkg.sys, "argv", ["packages.py", "sync", "--root", str(self.root)]), \
+                patch.object(pkg, "fetch", side_effect=error), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "HTTP 503"):
+                pkg.main()
+        self.assertTrue(body.closed)
 
 
 if __name__ == "__main__":

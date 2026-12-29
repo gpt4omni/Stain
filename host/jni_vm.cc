@@ -36,7 +36,7 @@ namespace {
 // A lookup retains its object even if the host releases a temporary string
 // concurrently. No registry lock is held while running adapter code.
 struct Object {
-    std::shared_ptr<_jobject> handle;
+    explicit Object(std::string_view type) : name(type) {}
     std::string name;
     bool is_class = false;
     std::shared_ptr<void> payload;
@@ -64,13 +64,17 @@ struct Registry {
     std::map<std::tuple<std::string, std::string, std::string>, void*> natives;
 
     template<class Handle>
-    Handle create(const std::string& name) {
-        auto h = std::make_shared<std::remove_pointer_t<Handle>>();
-        auto o = std::make_shared<Object>();
-        o->handle = h;
-        o->name = name;
-        objects.emplace(h.get(), std::move(o));
-        return h.get();
+    Handle create(std::string_view name) {
+        // Keeping the typed JNI handle in the object preserves its address
+        // for every outstanding lookup without a second allocation.
+        struct Entry : Object {
+            using Object::Object;
+            std::remove_pointer_t<Handle> handle;
+        };
+        auto o = std::make_shared<Entry>(name);
+        auto h = &o->handle;
+        objects.emplace(h, std::move(o));
+        return h;
     }
 };
 
@@ -113,7 +117,7 @@ std::shared_ptr<Object> lookup(jobject obj) {
 }
 
 template<class Handle, bool local = false>
-Handle make(const std::string& name, std::shared_ptr<void> payload = {}, jsize length = -1) {
+Handle make(std::string_view name, std::shared_ptr<void> payload = {}, jsize length = -1) {
     auto& r = registry();
     std::lock_guard guard(r.lock);
     auto h = r.create<Handle>(name);
@@ -471,8 +475,15 @@ jstring new_utf(JNIEnv*, const char* utf) {
     if (!utf) return nullptr;
     auto s = std::make_shared<Text>();
     auto& out = s->chars;
-    out.reserve(std::strlen(utf) + 1);
+    const size_t length = std::strlen(utf);
     auto* p = reinterpret_cast<const unsigned char*>(utf);
+    if (std::all_of(p, p + length, [](unsigned char c) { return c < 128; })) {
+        // ASCII needs only widening and already matches modified UTF-8.
+        out.assign(p, p + length + 1);
+        s->utf.assign(utf, length);
+        return make<jstring>("java/lang/String", s, static_cast<jsize>(length));
+    }
+    out.reserve(length + 1);
     while (*p) {
         unsigned c = *p++;
         if (c >= 128) {
@@ -501,7 +512,7 @@ bool in_bounds(jsize size, jsize offset, jsize count, const char* error) {
 }
 
 template<class T, class Array, bool local = false>
-Array new_array(jsize n, const std::string& name, T initial = {}) {
+Array new_array(jsize n, std::string_view name, T initial = {}) {
     if (n < 0) {
         raise("java/lang/NegativeArraySizeException");
         return nullptr;
@@ -759,12 +770,14 @@ JNINativeInterface_ build_table() {
         std::string name = stain_class(cls);
         return new_array<jobject, jobjectArray>(n, name.starts_with('[') ? "[" + name : "[L" + name + ";", initial);
     };
+    // The region pins storage after releasing the registry lock. Java
+    // reference reads and writes are atomic even for ordinary array slots.
     t.GetObjectArrayElement = [](JNIEnv*, jobjectArray a, jsize i) {
         auto p = region<jobject>(a, i, 1);
-        return p ? *p : nullptr;
+        return p ? std::atomic_ref(*p).load(std::memory_order_relaxed) : nullptr;
     };
     t.SetObjectArrayElement = [](JNIEnv*, jobjectArray a, jsize i, jobject value) {
-        if (auto p = region<jobject>(a, i, 1)) *p = value;
+        if (auto p = region<jobject>(a, i, 1)) std::atomic_ref(*p).store(value, std::memory_order_relaxed);
     };
     t.GetPrimitiveArrayCritical = [](JNIEnv*, jarray a, jboolean* copy) -> void* {
         return primitive_elements(a, copy);

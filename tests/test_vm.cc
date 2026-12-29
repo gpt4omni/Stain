@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <latch>
 #include <pthread.h>
 #include <string>
 #include <string_view>
@@ -75,6 +76,35 @@ static void check_dispatch(JNIEnv* e, jclass c) {
     auto many = e->GetMethodID(c, "many", "(IIIIIIIIIIIIIIIII)I");
     CHECK(e->CallIntMethod(obj, many, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                            10, 11, 12, 13, 14, 15, 16) == 16);
+}
+
+static void check_handle_storage(JNIEnv* e) {
+    // Class names are caller-owned. A lookup held by a monitor also pins
+    // its handle address after the registry retires the local reference.
+    std::string type = "test/WindowMetrics";
+    auto obj = stain_local_object(type.c_str());
+    type[0] = 'X';
+    CHECK(string_view(stain_class(obj)) == "test/WindowMetrics");
+    CHECK(e->MonitorEnter(obj) == JNI_OK);
+    e->DeleteLocalRef(obj);
+    CHECK(e->GetObjectRefType(obj) == JNIInvalidRefType);
+    auto next = stain_local_object("test/WindowMetrics");
+    CHECK(next != obj);
+    CHECK(e->MonitorExit(obj) == JNI_OK);
+    e->DeleteLocalRef(next);
+
+    std::string ascii(4096, 'x');
+    ascii.back() = 127;
+    auto s = e->NewStringUTF(ascii.c_str());
+    ascii[0] = 'z';
+    auto utf = e->GetStringUTFChars(s, nullptr);
+    auto chars = e->GetStringChars(s, nullptr);
+    CHECK(e->GetStringLength(s) == 4096 && e->GetStringUTFLength(s) == 4096);
+    CHECK(utf[0] == 'x' && chars[0] == 'x' && chars[4095] == 127);
+    CHECK(std::strlen(utf) == 4096 && utf[4095] == 127);
+    e->ReleaseStringChars(s, chars);
+    e->ReleaseStringUTFChars(s, utf);
+    stain_release_string(s);
 }
 
 static void check_temporary_string(JNIEnv* e) {
@@ -248,6 +278,30 @@ static void check_data(JNIEnv* e) {
     CHECK(e->GetDirectBufferCapacity(s) == -1);
 }
 
+static void check_shared_array(JNIEnv* e) {
+    auto cls = e->FindClass("java/lang/Class");
+    auto array = e->NewObjectArray(1, cls, e->FindClass(fixture));
+    auto shared = static_cast<jobjectArray>(e->NewGlobalRef(array));
+    std::latch start(2);
+    auto exchange = [&](JNIEnv* env, int offset) {
+        auto first = env->FindClass(fixture);
+        auto second = env->FindClass("test/Other");
+        start.arrive_and_wait();
+        for (int i = 0; i < 128; ++i) {
+            env->SetObjectArrayElement(shared, 0, (i + offset) % 2 ? first : second);
+            auto value = env->GetObjectArrayElement(shared, 0);
+            CHECK(value == first || value == second);
+        }
+    };
+    std::thread worker([&] {
+        exchange(stain_env(), 1);
+        CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    exchange(e, 0);
+    worker.join();
+    e->DeleteGlobalRef(shared);
+}
+
 static void check_interning(JNIEnv* e) {
     constexpr auto owner = "test/LongLivedActivity";
     constexpr auto member = "getActivityWindow";
@@ -308,6 +362,8 @@ int main() {
     auto c = e->FindClass(fixture);
     check_dispatch(e, c);
     check_data(e);
+    check_shared_array(e);
+    check_handle_storage(e);
     check_temporary_string(e);
     check_temporary_bytes(e);
     check_interning(e);

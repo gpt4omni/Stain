@@ -29,6 +29,10 @@ class Stage:
     peak: int = 0
     units: int = 0
 
+    @property
+    def mean_ms(self):
+        return self.ns / (1e6 * self.timed) if self.timed else None
+
     def update(self, data):
         self.calls += number(data["count"])
         self.timed += number(data.get("timed_count", data["count"]))
@@ -56,9 +60,18 @@ class Run:
     measured_intervals: int = 0
     over_target: int = 0
     over_60hz: int = 0
+    budget_count: int = 0
+    excess_us: int = 0
+    spare_us: int = 0
+    excess_twice_us: int = 0
     worst: float = 0
+    worst_end: float | None = None
     switches: int = 0
+    geometry: set = field(default_factory=set)
     sizes: set = field(default_factory=set)
+    backends: set = field(default_factory=set)
+    missing_backend: bool = False
+    presenters: dict = field(default_factory=dict)
     times: dict = field(default_factory=lambda: {k: [] for k in ("p50_ms", "p95_ms", "p99_ms")})
     work: dict = field(default_factory=dict)
     total: dict = field(default_factory=dict)
@@ -75,6 +88,11 @@ class Run:
             self.target = number(row["fps_target"])
         if "requested_scale_pct" in row:
             self.scale = number(row["requested_scale_pct"])
+        backend = row.get("display_backend")
+        if backend in ("wayland", "x11"):
+            self.backends.add(backend)
+        elif game:
+            self.missing_backend = True
         if row.get("first_present_ms") is not None:
             self.first = number(row["first_present_ms"])
         if row.get("rss_mib") is not None:
@@ -94,7 +112,18 @@ class Run:
         if row.get("ui_user_ms") is not None and row.get("ui_system_ms") is not None:
             self.ui_wall += interval
             self.ui_cpu += number(row["ui_user_ms"]) + number(row["ui_system_ms"])
-        self.frames += number(row["presents"])
+        frames = number(row["presents"])
+        self.frames += frames
+        # Successful window presentations are measured under the frame
+        # lock. A driver span can also describe a failed or offscreen call.
+        known = 0
+        for key, api in (("vulkan_presents", "Vulkan"), ("egl_presents", "EGL")):
+            count = number(row.get(key, 0))
+            if count:
+                self.presenters[api] = self.presenters.get(api, 0) + count
+                known += count
+        if known > frames:
+            raise ValueError("graphics API counts exceed the number of presentations")
         self.switches += number(row["involuntary_cs"])
         self.dropped += number(row["frame_overflow"])
         if "frames_over_60hz" in row:
@@ -106,12 +135,31 @@ class Run:
             self.measured_intervals += count
             self.over_60hz += over
             self.over_target += late
+            if self.target and "frame_excess_us" in row:
+                excess = number(row["frame_excess_us"])
+                spare = number(row["frame_spare_us"])
+                twice = number(row["frame_excess_twice_us"])
+                if twice > excess or (not late and excess) or (late == count and spare):
+                    raise ValueError("inconsistent frame budget durations")
+                self.budget_count += count
+                self.excess_us += excess
+                self.spare_us += spare
+                self.excess_twice_us += twice
         self.sizes.add((number(row["render_width"]), number(row["render_height"])))
+        # Equal render targets can have different desktop and Android scales.
+        geometry = tuple(row.get(k) for k in ("logical_width", "logical_height",
+                                              "output_width", "output_height", "applied_scale_pct"))
+        valid = all(type(n) is int and n > 0 for n in geometry) and 25 <= geometry[-1] <= 100
+        self.geometry.add(geometry if valid else None)
         source = GPU_SOURCES.get(row.get("gpu_busy_source"))
         if source and row.get("gpu_busy_pct") is not None:
             self.gpu.setdefault(source, []).append(number(row["gpu_busy_pct"]))
         if row.get("max_ms") is not None:
-            self.worst = max(self.worst, number(row["max_ms"]))
+            peak = number(row["max_ms"])
+            end = row.get("max_frame_end_ms")
+            if peak > self.worst:
+                self.worst = peak
+                self.worst_end = number(end) if end is not None else None
         for key, values in self.times.items():
             if row[key] is not None:
                 values.append(number(row[key]))
@@ -137,6 +185,8 @@ def read(path):
         raise ValueError(f"no such profile file {path}")
     run = Run()
     playing = False
+    launch = None
+    previous_end = previous_total = None
     rows = 0
     with path.open("rb") as file:
         while line := file.readline(65537):
@@ -147,6 +197,27 @@ def read(path):
             row = json.loads(line)
             if row["schema"] != 1:
                 raise ValueError("unsupported profile schema")
+            # The host records a single launch request. A concatenated file
+            # can otherwise relabel earlier budget counts with the final cap.
+            settings = (row["build_code"], row.get("fps_target"), row.get("requested_scale_pct"))
+            if launch is not None and launch != settings:
+                raise ValueError("build, FPS target or requested scale changed within one profile")
+            launch = settings
+            # A lost zero-present row removes stall time without changing the
+            # frame counter. Check both cumulative clocks when available.
+            end = row.get("elapsed_ms")
+            if end is not None:
+                end = number(end)
+                duration = number(row["interval_ms"])
+                # Allow independently rounded timestamps in older reports.
+                if previous_end is not None and (end <= previous_end or abs(end - previous_end - duration) > .002):
+                    raise ValueError("nonconsecutive profile times. Use one uninterrupted profile")
+            total = row.get("total_frames")
+            if total is not None:
+                total = number(total)
+                if previous_total is not None and total - previous_total != number(row["presents"]):
+                    raise ValueError("nonconsecutive presentation totals. Use one uninterrupted profile")
+            previous_end, previous_total = end, total
             # The phase is observed at the end of each interval. Exclude
             # transitions so menu frames never inflate the game average.
             loaded = row["phase"] == "game" and row["game_loaded"] is True and row["join_status"] == "loaded"
@@ -179,6 +250,9 @@ def report(path, run):
         limit = f"{run.target} FPS" if run.target else "in-game FPS"
         print(f"Requested {limit} at {run.scale}% scale")
     print(f"First frame {fmt(run.first)} ms   Loaded join {fmt(run.join)} ms   Peak RSS {fmt(run.rss)} MiB")
+    if run.backends:
+        display = ", ".join(name for key, name in (("wayland", "Wayland"), ("x11", "X11")) if key in run.backends)
+        print(f"Display   {display}")
     assets = run.total
     print("Full run   "
           f"{assets.get('asset_hit', Stage()).units:,} asset hits   "
@@ -192,17 +266,46 @@ def report(path, run):
         return
     sizes = ", ".join(f"{w}×{h}" for w, h in sorted(run.sizes))
     print(f"Game   {fmt(run.fps)} FPS   {run.frames:,} presents in {run.wall/1000:.2f} s   {sizes}")
+    if len(run.geometry) > 1:
+        print("Window dimensions or applied scale changed or were unavailable at some checkpoints.")
+    elif run.geometry and None not in run.geometry:
+        (w, h, ow, oh, scale), = run.geometry
+        print(f"Window   {w}×{h} SDL units   {ow}×{oh} native pixels   {scale}% applied scale")
+        if run.scale is not None and run.scale != scale:
+            print("The applied scale differs from the launch request.")
+    if run.presenters:
+        counts = dict(run.presenters)
+        unknown = run.frames - sum(counts.values())
+        if unknown:
+            counts["Unknown"] = unknown
+        print("Game presents   " + "   ".join(f"{api} {n:,}" for api, n in counts.items()))
+    if run.work.get("display_resize", Stage()).calls:
+        print("The window changed during gameplay. Sizes are snapshots. Timing can omit gaps across a resize.")
     print("Median interval percentiles   " + "   ".join(
         f"{key[:-3]} {fmt(run.typical(key), 3)} ms" for key in run.times) +
         f"   Worst frame {fmt(run.worst or None, 3)} ms")
+    if run.worst_end is not None:
+        print(f"Longest frame ended {run.worst_end / 1000:.3f} s after profiling started.")
     if run.dropped:
         print(f"Warning   {run.dropped:,} frames omitted from percentiles")
     if run.measured_intervals:
         budget = f"   {run.over_target:,} over the {run.target} FPS budget" if run.target else ""
         print(f"Frame timing   {run.measured_intervals:,} intervals{budget}   {run.over_60hz:,} over 16.67 ms")
+        if run.target:
+            within = run.measured_intervals - run.over_target
+            print(f"Within budget   {within:,} of {run.measured_intervals:,} intervals "
+                  f"({within / run.measured_intervals:.4%})")
+            if run.budget_count == run.measured_intervals:
+                n = run.budget_count
+                print(f"Per measured interval   Mean excess {run.excess_us/n:.2f} µs "
+                      f"(includes {run.excess_twice_us/n:.2f} µs beyond twice the budget)   "
+                      f"Mean spare time {run.spare_us/n:.2f} µs")
     print(f"Process   {run.cores:.2f} CPU cores   {run.switches*1000/run.wall:.0f} involuntary switches/s")
     if run.ui_wall:
-        print(f"Main thread   {run.ui_cores:.3f} CPU cores   {run.ui_wall/1000:.2f} s measured")
+        detail = ""
+        if run.frames and run.ui_wall == run.wall:
+            detail = f"   {run.ui_cpu * 1000 / run.frames:,.2f} µs CPU per present"
+        print(f"Main thread   {run.ui_cores:.3f} CPU cores   {run.ui_wall/1000:.2f} s measured{detail}")
     for source, values in run.gpu.items():
         print(f"GPU   {median(values):.1f}% median busy ({source})")
     print("\nGameplay spans          calls/s      ms/s    mean µs    peak ms")
@@ -212,7 +315,7 @@ def report(path, run):
         rate = stage.calls * 1000 / run.wall
         full = stage.calls == stage.timed
         total = fmt(stage.ns / (1000 * run.wall), 2) if full else "sample"
-        avg = fmt(stage.ns / (1000 * stage.timed), 2) if stage.timed else "—"
+        avg = fmt(stage.mean_ms * 1000, 2) if stage.timed else "—"
         print(f"{name:<20} {rate:10,.1f} {total:>9} {avg:>10} {stage.peak/1e6:10.3f}")
     print("Spans can overlap and include waits. Driver calls measure host time.")
     if any(s.calls != s.timed for s in run.work.values()):
@@ -220,6 +323,9 @@ def report(path, run):
     if run.target and run.frames:
         budget = 1000 / run.target
         print(f"\n{run.target} FPS needs {budget:.3f} ms/frame. Mean interval {run.wall/run.frames:.3f} ms.")
+        present = run.work.get("present", Stage()).mean_ms
+        if present is not None:
+            print(f"Mean present call {present:.3f} ms ({present/budget:.1%} of the requested frame budget).")
 
 
 def compare(before, after):
@@ -227,12 +333,24 @@ def compare(before, after):
         print("Both runs need complete gameplay intervals for a comparison.")
         return
     print("\nChange from first to second")
-    if before.sizes != after.sizes or len(before.sizes) != 1 or before.build != after.build:
-        print("Builds or render dimensions vary. Workloads may differ.")
-    if before.target != after.target:
+    if before.geometry != after.geometry or len(before.geometry) > 1:
+        print("Window dimensions or applied scales differ, varied during play or are unknown.")
+    if (before.sizes != after.sizes or len(before.sizes) != 1 or before.build != after.build
+            or before.build is None or any(not w or not h for w, h in before.sizes)):
+        print("Builds or render dimensions vary or are unknown. Workloads may differ.")
+    if before.scale != after.scale or before.scale is None:
+        print("Requested scales differ or are unknown. Check the actual render and output sizes.")
+    if (before.backends != after.backends or len(before.backends) != 1
+            or before.missing_backend or after.missing_backend):
+        print("Display backends differ or are unknown. Presentation timing may vary.")
+    if (before.presenters.keys() != after.presenters.keys() or len(before.presenters) != 1
+            or any(sum(run.presenters.values()) != run.frames for run in (before, after))):
+        print("Graphics APIs differ, changed during play or are unknown. Compare runs using the same API.")
+    if before.target != after.target or before.target is None:
         print("Frame targets differ or are unknown. The cap can change measured FPS.")
     for metric, get in (("FPS", lambda r: r.fps),
-                        ("p99 ms", lambda r: r.typical("p99_ms")),
+                        ("Median p99 ms", lambda r: r.typical("p99_ms")),
+                        ("Present ms", lambda r: r.work.get("present", Stage()).mean_ms),
                         ("CPU cores", lambda r: r.cores),
                         ("Main CPU cores", lambda r: r.ui_cores if r.ui_wall == r.wall else None),
                         ("CPU ms/frame", lambda r: r.cpu / r.frames if r.frames else None)):

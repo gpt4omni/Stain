@@ -2,6 +2,7 @@
 """Install Stain for the current user."""
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -24,14 +25,18 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def desktop_path(path):
+def desktop_command(path):
     # Exec uses double quotes, with a second escape layer for desktop strings.
     value = str(path)
     if any(c in value for c in "\r\n\t="):
         raise ValueError("Unsupported character in HOME for a desktop entry")
     for char in "\\\"$`":
         value = value.replace(char, "\\" + char)
-    return value.replace("\\", "\\\\").replace("%", "%%")
+    # GIO checks that the first Exec token exists before expanding %%.
+    # Keep a path containing a literal percent sign in an argument instead.
+    prefix = "/usr/bin/env -- " if "%" in value else ""
+    value = value.replace("\\", "\\\\").replace("%", "%%")
+    return f'{prefix}"{value}"'
 
 
 def install():
@@ -45,6 +50,19 @@ def install():
     data = Path(os.getenv("XDG_DATA_HOME") or prefix / "share")
     if not prefix.is_absolute() or not data.is_absolute():
         parser.error("HOME and XDG_DATA_HOME must be absolute paths")
+    # Keep two installers targeting this prefix from interleaving preflight,
+    # shortcuts and receipt publication. The bundle itself gets exchanged.
+    parent = prefix / "lib"
+    parent.mkdir(parents=True, exist_ok=True)
+    lock = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        install_files(parser, prefix, data)
+    finally:
+        os.close(lock)
+
+
+def install_files(parser, prefix, data):
     app = prefix / "lib/stain"
     link = prefix / "bin/stain"
     entries = [data / "applications" / name for name in ("stain.desktop", "stain-meter.desktop")]
@@ -89,22 +107,39 @@ def install():
         desktops = {entry: stage(entry) for entry in entries}
         for entry, desktop in desktops.items():
             template = (ROOT / "packaging" / entry.name).read_text()
-            desktop.write_text(template.replace("@STAIN@", desktop_path(app / "stain")))
+            desktop.write_text(template.replace('"@STAIN@"', desktop_command(app / "stain")))
         if shutil.which("desktop-file-validate"):
             subprocess.run(["desktop-file-validate", *desktops.values()], check=True)
         files = [*bundle.iterdir(), *desktops.values(), svg]
-        (bundle / RECEIPT).write_text(json.dumps({p.name: digest(p) for p in files}))
+        hashes = {p.name: digest(p) for p in files}
+        (bundle / RECEIPT).write_text(json.dumps(hashes))
+        # Reinstalling identical bytes should not make recent frame reports stale.
+        if (app / "stain-runtime").is_file() and previous.get("stain-runtime") == hashes["stain-runtime"]:
+            info = (app / "stain-runtime").stat()
+            os.utime(bundle / "stain-runtime", ns=(info.st_atime_ns, info.st_mtime_ns))
 
-        # Exchange the whole bundle so a running installation never goes missing.
-        if app.exists():
-            subprocess.run(["mv", "-T", "--exchange", "--no-copy", bundle, app], check=True)
-        else:
-            bundle.rename(app)
-        if not link.is_symlink():
-            link.symlink_to(app / "stain")
-        svg.replace(icon)
-        for entry, desktop in desktops.items():
-            desktop.replace(entry)
+        # Commit the receipt last. Otherwise a failed shortcut update can leave
+        # older files that a later install mistakes for local edits.
+        with ExitStack() as rollback:
+            for target, staged in [(icon, svg), *desktops.items()]:
+                if target.exists():
+                    saved = staged.with_name("previous")
+                    shutil.copy2(target, saved)
+                    undo = (saved.replace, target)
+                else:
+                    undo = (target.unlink,)
+                staged.replace(target)
+                rollback.callback(*undo)
+            if not link.is_symlink():
+                link.symlink_to(app / "stain")
+                rollback.callback(link.unlink)
+
+            # Exchange the whole bundle so a running installation never goes missing.
+            if app.exists():
+                subprocess.run(["mv", "-T", "--exchange", "--no-copy", bundle, app], check=True)
+            else:
+                bundle.rename(app)
+            rollback.pop_all()
     print(f"Installed Stain at {link}")
 
 

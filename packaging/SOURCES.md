@@ -1,9 +1,9 @@
-# Stain 0.3.0 package sources
+# Stain 0.4.0 package sources
 
-The [v0.3.0 tree](https://github.com/gpt4omni/Stain/tree/v0.3.0)
+The [v0.4.0 tree](https://github.com/gpt4omni/Stain/tree/v0.4.0)
 contains the Stain sources, build scripts and [Android compatibility layer
-notices](https://github.com/gpt4omni/Stain/blob/v0.3.0/host/THIRD-PARTY-NOTICES.md).
-See [Building Stain](https://github.com/gpt4omni/Stain/blob/v0.3.0/docs/build.md)
+notices](https://github.com/gpt4omni/Stain/blob/v0.4.0/host/THIRD-PARTY-NOTICES.md).
+See [Building Stain](https://github.com/gpt4omni/Stain/blob/v0.4.0/docs/build.md)
 for the packaging commands.
 
 Both packages carry a small OpenJDK runtime and the Android Open Source
@@ -32,7 +32,7 @@ Each package carries its applicable notices.
 The AppImage also includes [SDL 3.4.22](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22),
 [Debian libsecret 0.21.7-1](https://sources.debian.org/src/libsecret/0.21.7-1/)
 and the [AppImage Type 2 runtime](https://github.com/AppImage/type2-runtime/tree/20251108).
-The [AppImage builder](https://github.com/gpt4omni/Stain/blob/v0.3.0/bin/build-appimage)
+The [AppImage builder](https://github.com/gpt4omni/Stain/blob/v0.4.0/bin/build-appimage)
 records the download URLs, checksums and SDL configuration.
 
 Roblox is downloaded separately. Neither package distributes Roblox software,

@@ -2,6 +2,7 @@
 #include "profile.h"
 #include "configuration.h"
 #include "connectivity.h"
+#include "fmod.h"
 #include "java.h"
 #include "jni_vm.h"
 #include "input.h"
@@ -409,6 +410,7 @@ void stain_java_config(const char* apk, const char* files, const char* libdir,
     std::error_code ec;
     app.data_root = fs::weakly_canonical(app.data, ec);
     app.resources = app.apk.parent_path() / "resources";
+    stain_fmod_configure(true);
     app.focused.store(nullptr);
     stain::join::state.store({});
     // An indirect touchpad sends mouse input. Only a direct touchscreen
@@ -476,8 +478,12 @@ void stain_java_resize(int width, int height) {
 
 jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char* method,
                   const char* signature, const jvalue* args) {
-    stain::profile::Scope java_time(stain::profile::Stage::Java);
     const string_view type(slash_class), name(method), sig(signature);
+    // Exclude the mixer's blocking writes from Java adapter timings.
+    jvalue result{};
+    if (type.starts_with("org/fmod/") && stain_fmod_call(env, obj, type, name, sig, args, result))
+        return result;
+    stain::profile::Scope java_time(stain::profile::Stage::Java);
     // Reuse immutable VM handles. Runtime values and paths stay separate.
     auto fixed = [env](Literal key) {
         static std::mutex mutex;
@@ -490,7 +496,6 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     auto text = [env](const string& str) { return ref(env->NewStringUTF(str.c_str())); };
     auto one = [](const char* cls) { return ref(singleton(cls)); };
     auto arg = [args](size_t index = 0) { return args ? args[index].l : nullptr; };
-    jvalue result{};
     if (stain_input_call(obj, method, signature, args, result)) return result;
 
     if (name == "getClass" && sig == "()Ljava/lang/Class;") return ref(env->GetObjectClass(obj));

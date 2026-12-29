@@ -3,6 +3,7 @@
 #include "extent.h"
 #include "framerate.h"
 #include "gpu_profile.h"
+#include "join.h"
 #include "platform.h"
 #include "profile.h"
 #include "runtime.h"
@@ -270,7 +271,8 @@ bool sync_pixels(SDL_WindowID id) {
     }
     // Rounded targets can stay unchanged after a one-unit resize. Pointer
     // ratios still need updating before any events reach the activity.
-    if (id && logical != screen.logical && screen.viewport.destination())
+    const bool logical_change = logical != screen.logical;
+    if (id && logical_change && screen.viewport.destination())
         screen.viewport.pending.resized(SDL_GetTicks());
     screen.logical = logical;
     if (screen.output.load() != output) {
@@ -281,19 +283,24 @@ bool sync_pixels(SDL_WindowID id) {
                     screen.input.dp_per_pixel};
     stain::Extent pixels{uint32_t(layout.width), uint32_t(layout.height)};
     auto previous = screen.pixels.load();
-    if (pixels == previous) return true;
-    if (id) screen.viewport.resize(layout.width, layout.height);
-    // Several resizes can precede the next present. Remember the active
-    // chain's original extent only if it matched a render target.
-    auto active = screen.swap_pixels.load();
-    if (active == previous) screen.retry_origin = previous;
-    else if (active != screen.retry_origin.load()) screen.retry_origin.store({});
-    screen.retry_pixels = previous;
-    screen.pixels = pixels;
-    // A tiled window can return to the same floating size while retaining
-    // its original swapchain. Each actual transition needs a fresh hint.
-    screen.notified_pixels.store({});
-    screen.acquire_notified = false;
+    if (pixels == previous) {
+        // Recheck a captured pointer after a logical shrink at a fixed
+        // render extent. Other clients already have the right dimensions.
+        if (!logical_change || !SDL_GetWindowRelativeMouseMode(screen.window)) return true;
+    } else {
+        if (id) screen.viewport.resize(layout.width, layout.height);
+        // Several resizes can precede the next present. Remember the active
+        // chain's original extent only if it matched a render target.
+        auto active = screen.swap_pixels.load();
+        if (active == previous) screen.retry_origin = previous;
+        else if (active != screen.retry_origin.load()) screen.retry_origin.store({});
+        screen.retry_pixels = previous;
+        screen.pixels = pixels;
+        // A tiled window can return to the same floating size while retaining
+        // its original swapchain. Each actual transition needs a fresh hint.
+        screen.notified_pixels.store({});
+        screen.acquire_notified = false;
+    }
     if (id && on_event) {
         SDL_Event resized{};
         resized.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
@@ -488,7 +495,7 @@ int finish_notice(const PresentInfo& p, uint32_t i, int result) {
         if (*p->swaps && *p->swaps == screen.swapchain.load())
             size = screen.swap_pixels.load();
     }
-    stain_meter_present(version, size.width, size.height);
+    stain_meter_present(version, size.width, size.height, StainPresenter::Vulkan);
 }
 
 int present(void* queue, const void* info) {
@@ -624,6 +631,16 @@ EGLSurface track_window_surface(EGLSurface surface) {
     return surface;
 }
 
+EGLBoolean bind_window(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context) {
+    auto ok = eglMakeCurrent(display, draw, read, context);
+    // EGL starts with one refresh per swap. At high targets request zero
+    // on the first window bind only. EGL clamps to the config's minimum.
+    // Rebinding a context must preserve the game's own interval changes.
+    if (ok && context && screen.egl_window.first_bind(draw) && !eglSwapInterval(display, 0))
+        (void)eglGetError();
+    return ok;
+}
+
 EGLSurface create_platform_window(EGLDisplay d, EGLConfig config, void* window, const EGLAttrib* attrs) {
     if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
     screen.viewport.pending.using_egl();
@@ -666,7 +683,7 @@ EGLBoolean query_surface(EGLDisplay d, EGLSurface surface, EGLint attribute, EGL
     // before this buffer catches up. An X11 drawable is a numeric XID.
     if (screen.platform == EGL_PLATFORM_WAYLAND_KHR && screen.drawable)
         wl_egl_window_get_attached_size(reinterpret_cast<wl_egl_window*>(screen.drawable), &w, &h);
-    stain_meter_present(version, w > 0 ? w : 0, h > 0 ? h : 0);
+    stain_meter_present(version, w > 0 ? w : 0, h > 0 ? h : 0, StainPresenter::EGL);
 }
 
 void swapped(EGLSurface surface) {
@@ -703,6 +720,9 @@ Proc egl_proc(const char* symbol) {
     SYMBOL(eglDestroySurface, destroy_surface);
     SYMBOL(eglTerminate, terminate_display);
     SYMBOL(eglQuerySurface, query_surface);
+    if (stain::framerate::target() > 240) {
+        SYMBOL(eglMakeCurrent, bind_window);
+    }
     SYMBOL(eglGetProcAddress, egl_proc);
     SYMBOL(eglSwapBuffers, swap);
     auto native = eglGetProcAddress(symbol);
@@ -808,6 +828,10 @@ void* stain_display(int* width, int* height) {
             screen.connection = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr);
             screen.drawable = SDL_GetNumberProperty(native, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
         }
+        if (profile::enabled())
+            profile::set_display(!screen.connection ? profile::Backend::Unknown :
+                                 screen.platform == EGL_PLATFORM_WAYLAND_KHR ? profile::Backend::Wayland :
+                                 profile::Backend::X11);
         screen.connection_fd = display_fd();
         screen.posted = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (screen.posted >= 0) SDL_AddEventWatch(posted_event, nullptr);
@@ -828,6 +852,11 @@ void stain_display_output_pixels(int* width, int* height) {
     auto size = screen.output.load();
     if (width) *width = int(size.width);
     if (height) *height = int(size.height);
+}
+
+void stain_display_logical_size(int* width, int* height) {
+    if (width) *width = int(screen.logical.width);
+    if (height) *height = int(screen.logical.height);
 }
 
 int stain_render_percent() { return screen.render_percent.load(); }
@@ -877,10 +906,24 @@ bool stain_pump() {
     const auto main_id = SDL_GetWindowID(screen.window);
     bool checked_size = false;
     bool checked_pointer = false;
-    auto dispatch = [&](const SDL_Event& event) {
+    SDL_Event release;
+    bool have_release = false;
+    auto dispatch = [&](SDL_Event& event) {
         profile::add(profile::Stage::Pump);
         // SDL made progress. Keep its socket eligible for the next input burst.
         screen.sources[0].revents &= ~POLLIN;
+        // Some keyboards report repeat as an adjacent up/down at the
+        // same instant. Keep the repeat for text editing, but avoid ending
+        // a gameplay hold. Never defer a release past this poll batch.
+        if (have_release) {
+            have_release = false;
+            const auto& up = release.key;
+            if (event.type == SDL_EVENT_KEY_DOWN && up.timestamp == event.key.timestamp &&
+                up.which == event.key.which && up.windowID == event.key.windowID &&
+                up.scancode == event.key.scancode && up.raw == event.key.raw) {
+                event.key.repeat = true;
+            } else if (on_event) on_event(release);
+        }
         // Popups have their own size, focus and lifetime.
         bool window = event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST;
         bool mouse = event.type >= SDL_EVENT_MOUSE_MOTION && event.type <= SDL_EVENT_MOUSE_WHEEL;
@@ -889,14 +932,21 @@ bool stain_pump() {
             // Mouse events share windowID's offset, finger events do not.
             auto id = touch ? event.tfinger.windowID : event.window.windowID;
             if (id && id != main_id) return true;
+            // SDL can defer an interactive Wayland configure until the next
+            // frame callback and send only EXPOSED. A monitor scale change
+            // can also alter the destination without changing SDL dimensions.
+            bool refresh = event.type == SDL_EVENT_WINDOW_EXPOSED ||
+                           event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+            if (refresh && screen.viewport.destination())
+                screen.viewport.pending.resized(SDL_GetTicks());
             // A focus callback can dispatch a newer configure while SDL is
-            // draining the batch. Recheck before the first pointer and on
-            // each size notification, including when the first event was stale.
-            if (!checked_size || (!window && !checked_pointer) ||
+            // draining the batch. Recheck the first pointer after each
+            // window callback, even if the batch began with pointer input.
+            if (!checked_size || refresh || (!window && !checked_pointer) ||
                 event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
                 event.type == SDL_EVENT_WINDOW_RESIZED)
                 checked_size = sync_pixels(main_id);
-            if (!window) checked_pointer = true;
+            checked_pointer = !window;
         }
         if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             stain_display_client_ready(false);
@@ -912,23 +962,32 @@ bool stain_pump() {
             event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
             update_refresh_rate();
         }
-        if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && on_event) on_event(event);
+        if (event.type == SDL_EVENT_KEY_UP && screen.ready && event.key.timestamp &&
+            event.key.scancode != SDL_SCANCODE_UNKNOWN) {
+            release = event;
+            have_release = true;
+        } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && on_event) on_event(event);
         return true;
     };
     SDL_Event event;
     while (SDL_PollEvent(&event)) {
-        // Switching relative mode flushes SDL's queued motion. Preserve the
-        // rest of this poll batch in order before dispatching a drag boundary.
-        if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-            event.button.button == SDL_BUTTON_RIGHT && SDL_HasEvent(SDL_EVENT_MOUSE_MOTION)) {
+        // A drag or focus loss can switch relative mode and flush pending
+        // motion, including input after a queued focus gain.
+        const bool drag = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                          event.button.button == SDL_BUTTON_RIGHT;
+        const bool lost = event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_HIDDEN ||
+                          event.type == SDL_EVENT_WINDOW_MINIMIZED || event.type == SDL_EVENT_WINDOW_DESTROYED;
+        if ((drag || (lost && SDL_GetWindowRelativeMouseMode(screen.window))) &&
+            SDL_HasEvent(SDL_EVENT_MOUSE_MOTION)) {
             std::vector<SDL_Event> batch;
             do { batch.push_back(event); } while (SDL_PollEvent(&event));
-            for (const auto& queued : batch)
+            for (auto& queued : batch)
                 if (!dispatch(queued)) return false;
             break;
         }
         if (!dispatch(event)) return false;
     }
+    if (have_release && on_event) on_event(release);
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
     auto& pending = screen.viewport.pending;
@@ -954,7 +1013,10 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
     // Re-evaluate on early focus changes. Pointer-only seats can be active
     // without keyboard focus. A captured pointer cannot unminimize a window.
     const bool idle = screen.hidden || (!screen.focused && !screen.mouse_inside);
-    const auto budget = stain::framerate::tick_ns(stain::framerate::target(), screen.ready, idle);
+    const auto target = stain::framerate::target();
+    const bool in_game = target > 500 &&
+        stain::join::state.load(std::memory_order_relaxed).phase == StainFrameState::Phase::Game;
+    const auto budget = stain::framerate::tick_ns(target, screen.ready, idle, in_game);
     const auto deadline = screen.tick_start + budget;
     if (now < deadline) {
         // Only suppress sources that stayed ready through the last pump.

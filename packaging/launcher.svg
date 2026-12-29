@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1120" height="400" viewBox="0 0 560 200">
+  <title>Stain</title>
+  <defs>
+    <path id="rift" d="M43 30H117L49 58L101 67V78L86 98H12L77 71L26 63V51Z"/>
+    <path id="trail" d="M26 63V51L43 30H117L49 58L101 67V78L86 98H12L77 71"/>
+    <g id="edges" fill="none" stroke-width=".5">
+      <use xlink:href="#trail"/>
+      <use xlink:href="#trail" x="-2" y="2.5"/>
+      <use xlink:href="#trail" x="-4" y="5"/>
+      <use xlink:href="#trail" x="-6" y="7.5"/>
+    </g>
+  </defs>
+  <rect width="560" height="200"/>
+  <!-- The outlines reappear on opposite sides of the cut. -->
+  <g transform="translate(279 -43) scale(2.2)">
+    <use xlink:href="#edges" x="-24" y="30" stroke="#3d000a"/>
+    <use xlink:href="#edges" x="-16" y="20" stroke="#670010"/>
+    <use xlink:href="#edges" x="-8" y="10" stroke="#9d0018"/>
+    <use xlink:href="#rift" fill="#d8001c" stroke="#000" stroke-width="1.5"/>
+  </g>
+  <!-- Custom lettering with the same cut angles as the icon. -->
+  <g transform="translate(43 71) skewX(-11)" fill="#fafafa" fill-rule="evenodd">
+    <path d="M10 0H55L51 14H16V21H41L51 31V46L41 56H-1L3 42H35V35H10L0 25V10Z"/>
+    <path d="M58 0H110V14H92V56H76V14H58Z"/>
+    <path d="M100 56L118 0H142L160 56H143L140 46H119L116 56ZM123 33H136L130 11Z"/>
+    <path d="M164 0H180V56H164Z"/>
+    <path d="M187 0H204L226 31V0H242V56H225L203 25V56H187Z"/>
+  </g>
+</svg>

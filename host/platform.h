@@ -8,5 +8,6 @@ void stain_checkpoint(bool finish);
 void stain_present();
 // Meter only, configured before renderer startup. Report a successful present
 // with zero dimensions when the native buffer extent cannot be established.
-inline void (*stain_meter_present)(unsigned revision, unsigned width, unsigned height){};
+enum class StainPresenter { Vulkan, EGL, Unknown };
+inline void (*stain_meter_present)(unsigned revision, unsigned width, unsigned height, StainPresenter){};
 unsigned long long stain_frames();

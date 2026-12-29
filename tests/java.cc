@@ -1,5 +1,6 @@
 // Exercise the Java adapter through the JNI method and field tables.
 #include "activity.h"
+#include "audio_device.h"
 #include "connectivity.h"
 #include "ime.h"
 #include "input.h"
@@ -7,7 +8,8 @@
 #include "jni_vm.h"
 #include "looper.h"
 
-#include <SDL3/SDL_events.h>
+#include <SDL3/SDL.h>
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +30,29 @@ void stain_activity_flags_loaded() { notifications |= 8; }
 void stain_activity_flags_failed() { notifications |= 2; }
 void stain_activity_engine_ready() { notifications |= 4; }
 bool stain_input_call(jobject, const char*, const char*, const jvalue*, jvalue&) { return false; }
+
+// Inspect bytes synchronously at the SDL boundary. No real output device
+// is used, and scheduling of the dummy sink cannot affect this assertion.
+static constexpr jbyte pcm[]{1, -2, 3, -4, 5, -6, 7, -8};
+static unsigned writes;
+extern "C" decltype(SDL_PutAudioStreamData) __real_SDL_PutAudioStreamData;
+extern "C" bool __wrap_SDL_PutAudioStreamData(SDL_AudioStream* stream, const void* data, int size) {
+    assert(size == sizeof(pcm) && !std::memcmp(data, pcm, sizeof(pcm)));
+    ++writes;
+    return __real_SDL_PutAudioStreamData(stream, data, size);
+}
+
+static std::atomic<bool> hold_open;
+static std::latch opening(1), release_open(1);
+extern "C" decltype(SDL_OpenAudioDeviceStream) __real_SDL_OpenAudioDeviceStream;
+extern "C" SDL_AudioStream* __wrap_SDL_OpenAudioDeviceStream(
+    SDL_AudioDeviceID device, const SDL_AudioSpec* spec, SDL_AudioStreamCallback callback, void* data) {
+    if (hold_open.exchange(false)) {
+        opening.count_down();
+        release_open.wait();
+    }
+    return __real_SDL_OpenAudioDeviceStream(device, spec, callback, data);
+}
 
 namespace {
 JNIEnv* env;
@@ -90,6 +115,72 @@ void check_context(jobject activity, const std::string& data, const std::string&
     auto exception = env->ExceptionOccurred();
     env->ExceptionClear();
     assert(exception && !std::strcmp(stain_class(exception), "android/content/pm/PackageManager$NameNotFoundException"));
+}
+
+void check_fmod(jobject activity) {
+    assert(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
+    assert(stain::audio::init() && !std::strcmp(SDL_GetCurrentAudioDriver(), "dummy"));
+    auto fmod = env->FindClass("org/fmod/FMOD");
+    auto flag = [&](const char* name) {
+        return env->CallStaticBooleanMethod(fmod, env->GetStaticMethodID(fmod, name, "()Z"));
+    };
+    auto output = [&](const char* name) {
+        return env->CallStaticIntMethod(fmod, env->GetStaticMethodID(fmod, name, "()I"));
+    };
+    assert(flag("checkInit") && !flag("supportsAAudio") && !flag("supportsLowLatency"));
+    assert(output("getOutputSampleRate") == 48000 && output("getOutputBlockSize") == 256);
+    auto assets = env->GetStaticMethodID(fmod, "getAssetManager", "()Landroid/content/res/AssetManager;");
+    assert(env->CallStaticObjectMethod(fmod, assets) == stain_java_assets());
+    auto cls = env->FindClass("org/fmod/AudioDevice");
+    auto device = env->NewObject(cls, env->GetMethodID(cls, "<init>", "()V"));
+    auto init = method(device, "init", "(IIII)Z");
+    auto write = method(device, "write", "([BI)V");
+    auto close_device = method(device, "close", "()V");
+    assert(!env->CallBooleanMethod(device, init, 2, 0, 256, 2));
+    assert(env->CallBooleanMethod(device, init, 2, 48000, 256, 2));
+    auto data = env->NewByteArray(16);
+    env->SetByteArrayRegion(data, 0, sizeof(pcm), pcm);
+    for (int bad : {-1, 0, 3, 20}) env->CallVoidMethod(device, write, data, bad);
+    env->CallVoidMethod(device, write, jbyteArray{}, 8);
+    env->CallVoidMethod(device, method(device, "write", "([BII)V"), data, 8, 0);
+    auto second = env->NewObject(cls, env->GetMethodID(cls, "<init>", "()V"));
+    env->CallVoidMethod(second, write, data, 8);
+    assert(!writes);
+    env->CallVoidMethod(device, write, data, 8);
+    assert(writes == 1);
+    env->CallVoidMethod(device, close_device);
+    env->CallVoidMethod(device, close_device);
+    env->CallVoidMethod(device, write, data, 8);
+    assert(writes == 1);
+
+    jvalue params[]{{.i = 2}, {.i = 44100}, {.i = 512}, {.i = 3}};
+    assert(env->CallBooleanMethodA(device, init, params));
+    assert(env->CallBooleanMethodA(second, init, params));
+    jvalue block[]{{.l = data}, {.i = 8}};
+    env->CallVoidMethodA(device, write, block);
+    assert(writes == 2);
+
+    // Hold an open while another mixer writes. Cancel it and install a
+    // replacement before the first open returns.
+    hold_open = true;
+    std::thread opener([&] { assert(!stain_env()->CallBooleanMethodA(device, init, params)); });
+    opening.wait();
+    env->CallVoidMethodA(second, write, block);
+    assert(writes == 3);
+    env->CallVoidMethod(device, close_device);
+    assert(env->CallBooleanMethodA(device, init, params));
+    release_open.count_down();
+    opener.join();
+    env->CallVoidMethodA(device, write, block);
+    assert(writes == 4);
+    env->CallStaticVoidMethod(fmod, env->GetStaticMethodID(fmod, "close", "()V"));
+    assert(!flag("checkInit") && !env->CallStaticObjectMethod(fmod, assets));
+    env->CallVoidMethodA(device, write, block);
+    env->CallVoidMethodA(second, write, block);
+    assert(writes == 4 && !env->CallBooleanMethodA(device, init, params));
+    env->CallStaticVoidMethod(fmod, env->GetStaticMethodID(fmod, "init", "(Landroid/content/Context;)V"), activity);
+    assert(flag("checkInit"));
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 void check_file_paths(jobject activity, const std::filesystem::path& data,
@@ -811,6 +902,7 @@ int main() {
     check_account(activity);
     check_join_clock();
     check_callbacks(activity);
+    check_fmod(activity);
     assert(!env->ExceptionCheck());
     fs::remove_all(root);
 }

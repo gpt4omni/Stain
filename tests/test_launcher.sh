@@ -108,6 +108,7 @@ PY
 ./stain doctor >/dev/null
 [[ $(./stain) == launcher ]]
 [[ $(EXPECTED_FPS=2000 EXPECTED_SCALE=25 ./stain play --scale 25 --fps 2000) == started ]]
+[[ $(EXPECTED_FPS=4000 ./stain play --fps 4000) == started ]]
 [[ $(./stain play) == started ]]
 [[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
 [[ $(./stain play --scale 100) == started ]]

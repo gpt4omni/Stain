@@ -62,6 +62,36 @@ class Analysis(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze.read(path)
 
+    def test_budget_share_weights_by_interval_count(self):
+        row = sample(fps_target=2000, frame_count=10, frames_over_target=10, frames_over_60hz=0)
+        longer = dict(row, frame_count=80, frame_overflow=10, frames_over_target=30)
+        run = self.save("1.jsonl", row, row, longer)
+        output = self.output(run, run)
+        self.assertIn("Within budget   60 of 100 intervals (60.0000%)", output)
+        self.assertIn("Median p99 ms", output)
+        untargeted = dict(row, fps_target=0, frames_over_target=None)
+        self.assertNotIn("Within budget", self.output(self.save("2.jsonl", untargeted, untargeted)))
+
+    def test_budget_durations_are_per_interval_and_include_overflow(self):
+        # At 500 µs, [400, 500] save 100 µs and [750, 1500] exceed by
+        # 1250 µs in total. Only the last 500 µs are beyond two budgets.
+        row = sample(fps_target=2000, frame_count=2, frame_overflow=0,
+                     frames_over_target=0, frames_over_60hz=0,
+                     frame_excess_us=0, frame_spare_us=100, frame_excess_twice_us=0)
+        late = dict(row, frame_count=1, frame_overflow=1, frames_over_target=2,
+                    frame_excess_us=1250, frame_spare_us=0, frame_excess_twice_us=500)
+        output = self.output(self.save("1.jsonl", late, row, late))
+        self.assertIn("Mean excess 312.50 µs", output)
+        self.assertIn("125.00 µs beyond twice the budget", output)
+        self.assertIn("Mean spare time 25.00 µs", output)
+        old = {k: v for k, v in row.items() if k not in
+               ("frame_excess_us", "frame_spare_us", "frame_excess_twice_us")}
+        self.assertNotIn("beyond twice", self.output(self.save("2.jsonl", row, old, late)))
+        for bad in (dict(late, frame_excess_twice_us=1251), dict(late, frame_spare_us=1),
+                    dict(row, frame_excess_us=1), dict(row, frame_spare_us=-1)):
+            with self.assertRaises(ValueError):
+                analyze.read(self.save("3.jsonl", row, bad))
+
     def test_fast_rejoin_excludes_only_the_interval_with_the_join(self):
         join = {"count": 1, "ns": 90000000, "max_ns": 90000000, "units": 0}
         file = self.save("1.jsonl", sample(), sample(),
@@ -87,6 +117,22 @@ class Analysis(unittest.TestCase):
         self.assertEqual(result.wall, 2000)
         self.assertEqual(result.fps, 50)
 
+    def test_present_budget_compares_timed_calls_in_loaded_intervals_only(self):
+        def interval(count, timed, elapsed):
+            row = {"count": count, "timed_count": timed, "ns": elapsed, "max_ns": elapsed, "units": 0}
+            return sample(fps_target=2000, stages={"present": row})
+
+        start = interval(1, 1, 99_000_000)
+        first = self.save("1.jsonl", start, interval(2, 1, 1_000_000), interval(3, 3, 2_000_000))
+        second = self.save("2.jsonl", start, interval(10, 10, 200_000))
+        result = self.output(first, second)
+        self.assertIn("Mean present call 0.750 ms (150.0% of the requested frame budget)", result)
+        self.assertIn("Mean present call 0.020 ms (4.0% of the requested frame budget)", result)
+        self.assertIn("Present ms", result)
+        missing = self.save("3.jsonl", start, interval(2, 0, 0))
+        self.assertNotIn("Mean present call", self.output(missing))
+        self.assertNotIn("Present ms", self.output(second, missing))
+
     def test_main_thread_cpu_uses_only_measured_gameplay_time(self):
         file = self.save("1.jsonl", sample(ui_user_ms=900, ui_system_ms=50),
                          sample(ui_user_ms=180, ui_system_ms=20),
@@ -99,11 +145,104 @@ class Analysis(unittest.TestCase):
         self.assertIn("Main thread   0.100 CPU cores   3.00 s measured", self.output(file))
         self.assertNotIn("Main CPU cores", self.output(file, file))
 
+    def test_main_thread_cpu_per_present_requires_matching_coverage(self):
+        first = sample(presents=200, ui_user_ms=3, ui_system_ms=1)
+        stalled = sample(presents=0, ui_user_ms=2, ui_system_ms=1)
+        last = sample(presents=600, ui_user_ms=11, ui_system_ms=2)
+        run = self.save("1.jsonl", sample(), first, stalled, last)
+        self.assertIn("25.00 µs CPU per present", self.output(run))
+        partial = self.save("2.jsonl", sample(), first, dict(stalled, ui_user_ms=None), last)
+        self.assertNotIn("CPU per present", self.output(partial))
+        self.assertNotIn("CPU per present", self.output(self.save("3.jsonl", sample(), stalled)))
+        zero = dict(first, ui_user_ms=0, ui_system_ms=0)
+        self.assertIn("0.00 µs CPU per present", self.output(self.save("4.jsonl", sample(), zero)))
+
     def test_main_thread_comparison_includes_measured_zero(self):
         first = self.save("1.jsonl", sample(), sample(ui_user_ms=0, ui_system_ms=0))
         last = self.save("2.jsonl", sample(), sample(ui_user_ms=120, ui_system_ms=5))
         line = next(s for s in self.output(first, last).splitlines() if s.startswith("Main CPU cores"))
         self.assertEqual(line.split(), ["Main", "CPU", "cores", "0.000", "→", "0.125"])
+
+    def test_backend_uses_only_recognized_observations(self):
+        first = self.save("1.jsonl", sample(), sample(display_backend="wayland"))
+        second = self.save("2.jsonl", sample(display_backend="x11"), sample(display_backend="x11"))
+        self.assertIn("Display   Wayland", self.output(first))
+        self.assertIn("Display   X11", self.output(second))
+        self.assertIn("Display backends differ", self.output(first, second))
+        self.assertNotIn("Display backends differ", self.output(first, first))
+        for value in (None, False, [], {}, "unknown", "xwayland", "untrusted"):
+            path = self.save("3.jsonl", sample(display_backend=value), sample())
+            self.assertNotIn("Display   ", self.output(path))
+
+    def test_worst_frame_timestamp_tracks_the_first_gameplay_maximum(self):
+        menu = sample(False, max_ms=6000, max_frame_end_ms=7000)
+        first = sample(max_ms=1300, max_frame_end_ms=9321)
+        tie = sample(max_ms=1300, max_frame_end_ms=11000)
+        run = self.save("1.jsonl", menu, sample(), first, tie, sample())
+        self.assertIn("Longest frame ended 9.321 s", self.output(run))
+        older = self.save("2.jsonl", sample(), first, sample(max_ms=1500))
+        self.assertNotIn("Longest frame ended", self.output(older))
+
+    def test_presentations_by_graphics_api_are_gameplay_only(self):
+        menu = sample(False, egl_presents=100)
+        vk = sample(vulkan_presents=100, egl_presents=0)
+        egl = sample(vulkan_presents=0, egl_presents=100)
+        first = self.save("1.jsonl", menu, egl, vk, vk)
+        mixed = self.save("2.jsonl", menu, vk, egl, sample(vulkan_presents=23, egl_presents=77))
+        old = self.save("3.jsonl", sample(), sample())
+        self.assertEqual(analyze.read(first).presenters, {"Vulkan": 200})
+        self.assertIn("Game presents   EGL 177   Vulkan 23", self.output(mixed))
+        self.assertNotIn("Game presents", self.output(old))
+        self.assertNotIn("Graphics APIs differ", self.output(first, first))
+        self.assertIn("Graphics APIs differ", self.output(first, mixed))
+        self.assertIn("Graphics APIs differ", self.output(old, first))
+        invalid = self.save("4.jsonl", vk, dict(vk, egl_presents=1))
+        with self.assertRaises(ValueError):
+            analyze.read(invalid)
+
+    def test_missing_or_duplicate_checkpoints_cannot_hide_idle_time(self):
+        start = sample(elapsed_ms=1250.001, total_frames=350)
+        stall = sample(elapsed_ms=2250, total_frames=350, presents=0)
+        resume = sample(elapsed_ms=3250.001, total_frames=450)
+        full = self.save("1.jsonl", start, stall, resume)
+        self.assertEqual(analyze.read(full).fps, 50)
+        for rows in ((start, resume), (start, stall, stall, resume),
+                     (start, stall, dict(resume, total_frames=451))):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "nonconsecutive"):
+                analyze.read(self.save("2.jsonl", *rows))
+
+    def test_launch_settings_cannot_relabel_earlier_counts(self):
+        row = sample(fps_target=2000, requested_scale_pct=100,
+                     frame_count=100, frames_over_target=80, frames_over_60hz=0)
+        for change in ({"fps_target": 60}, {"fps_target": 0, "frames_over_target": None},
+                       {"requested_scale_pct": 75}, {"build_code": 28001}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "within one profile"):
+                analyze.read(self.save("1.jsonl", row, row, dict(row, **change)))
+
+    def test_comparison_warns_about_scale_and_incomplete_metadata(self):
+        row = sample(fps_target=2000, requested_scale_pct=100,
+                     display_backend="wayland", vulkan_presents=100)
+        baseline = self.save("1.jsonl", row, row)
+        for change, warning in (({"requested_scale_pct": 75}, "Requested scales differ"),
+                                ({"vulkan_presents": 90}, "Graphics APIs differ"),
+                                ({"display_backend": None}, "Display backends differ"),
+                                ({"render_width": 0, "render_height": 0}, "Workloads may differ"),
+                                ({"build_code": None}, "Workloads may differ")):
+            with self.subTest(change=change):
+                other = dict(row, **change)
+                path = self.save("2.jsonl", other, other)
+                self.assertIn(warning, self.output(baseline, path))
+                self.assertNotIn(warning, self.output(baseline, baseline))
+        legacy = self.save("3.jsonl", sample(), sample())
+        warnings = self.output(legacy, legacy)
+        for text in ("Frame targets differ", "Requested scales differ", "Graphics APIs differ",
+                     "Display backends differ"):
+            self.assertIn(text, warnings)
+
+    def test_resize_between_same_size_samples(self):
+        resized = sample(stages={"display_resize": {"count": 2, "ns": 10, "max_ns": 6, "units": 0}})
+        self.assertIn("Sizes are snapshots", self.output(self.save("1.jsonl", sample(), resized)))
+        self.assertNotIn("Sizes are snapshots", self.output(self.save("2.jsonl", resized, sample())))
 
     def test_gpu_measurement_requires_both_value_and_known_source(self):
         file = self.save("1.jsonl", sample(), sample(gpu_busy_pct=98),
@@ -113,6 +252,31 @@ class Analysis(unittest.TestCase):
                          sample(gpu_busy_pct=0, gpu_busy_source="drm_client"),
                          sample(gpu_busy_pct=44, gpu_busy_source="sysfs_device"))
         self.assertEqual(analyze.read(file).gpu, {"process": [0], "whole device": [44]})
+
+    def test_window_geometry_disambiguates_equal_targets(self):
+        row = sample(logical_width=1280, logical_height=720, output_width=1600, output_height=900,
+                     requested_scale_pct=80, applied_scale_pct=80)
+        native = dict(row, output_width=1280, output_height=720, applied_scale_pct=100)
+        scaled = self.save("1.jsonl", native, row, row)
+        fallback = self.save("2.jsonl", row, native)
+        self.assertIn("1280×720 SDL units   1600×900 native pixels   80% applied scale", self.output(scaled))
+        self.assertNotIn("differs from the launch request", self.output(scaled))
+        self.assertIn("differs from the launch request", self.output(fallback))
+        self.assertIn("Window dimensions or applied scales differ", self.output(scaled, fallback))
+        self.assertNotIn("Window dimensions or applied scales differ", self.output(scaled, scaled))
+        self.assertEqual(analyze.read(scaled).sizes, analyze.read(fallback).sizes)
+
+    def test_partial_or_changed_geometry_does_not_claim_one_size(self):
+        row = sample(logical_width=1280, logical_height=720, output_width=1600, output_height=900,
+                     requested_scale_pct=80, applied_scale_pct=80)
+        for change in ({"logical_width": 1279}, {"logical_width": 0}, {"applied_scale_pct": None},
+                       {"applied_scale_pct": 110}, {"output_height": []}, {"output_width": True}):
+            with self.subTest(change=change):
+                mixed = self.save("1.jsonl", row, row, dict(row, **change))
+                self.assertNotIn("SDL units", self.output(mixed))
+                self.assertIn("some checkpoints", self.output(mixed))
+        legacy = self.save("2.jsonl", sample(), sample())
+        self.assertNotIn("SDL units", self.output(legacy))
 
     def test_latest_ignores_symlinks_and_partial_last_write(self):
         self.save("9.jsonl", sample(False))

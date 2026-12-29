@@ -2,6 +2,7 @@
 """Fetch or import a Roblox Android build. No login, client data or runtime hooks."""
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import http.client
@@ -51,14 +52,18 @@ class Redirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+@contextlib.contextmanager
 def fetch(url, headers=None):
     check_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.1 (Linux; x86_64)", **(headers or {})})
-    response = urllib.request.build_opener(Redirects()).open(req, timeout=45)
-    if response.status != 200 or response.headers.get_content_type() == "text/html":
-        response.close()
-        raise Error("APKPure did not provide a download. Import an APK instead.")
-    return response
+    with urllib.request.build_opener(Redirects()).open(req, timeout=45) as response:
+        if response.status != 200 or response.headers.get_content_type() == "text/html":
+            raise Error("APKPure did not provide a download. Import an APK instead.")
+        yield response
+        # Bounded HTTPResponse.read(size) can return EOF with bytes outstanding.
+        # A partial listing may still contain a complete, older release record.
+        if response.length:
+            raise Error("Incomplete APKPure response. Try again or import an official APK.")
 
 
 def latest(data):
@@ -249,8 +254,8 @@ def latest_release():
     # Target ABI and Android API level only. No per-device or account identifiers.
     with fetch(INDEX, {"x-abis": "x86_64", "x-sv": "36"}) as response:
         data = response.read(4 * 1024**2 + 1)
-    if len(data) > 4 * 1024**2:
-        raise Error("Oversized APKPure version listing. Use import.")
+        if len(data) > 4 * 1024**2:
+            raise Error("Oversized APKPure version listing. Use import.")
     return latest(data)
 
 
@@ -409,6 +414,7 @@ def main():
     try:
         install(args.root.absolute(), files)
     except urllib.error.HTTPError as exc:
+        exc.close()
         sys.exit(f"APKPure returned HTTP {exc.code}. Try later or import an official APK.")
     except (OSError, Error, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired,
             http.client.HTTPException) as exc:

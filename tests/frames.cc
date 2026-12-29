@@ -50,10 +50,14 @@ std::string check(const fs::path& path, const std::string& phase, int total, int
                                          : "\"build_code\":null,") != std::string::npos);
     assert(json.find("\"phase\":\"" + phase + "\"") != std::string::npos);
     assert(json.find(phase == "game" ? "\"game_loaded\":true" : "\"game_loaded\":false") != std::string::npos);
-    if (path.filename() == "game.json")
+    if (path.filename() == "game.json") {
         assert(json.find("sample_current") == std::string::npos);
-    else
+        assert(number(json, "run_game_max_ms") >= number(json, "max_ms"));
+        assert(number(json, "run_game_max_end_ms") >= number(json, "run_game_max_ms"));
+    } else {
+        assert(json.find("run_game_") == std::string::npos);
         assert(json.find(current ? "\"sample_current\":true" : "\"sample_current\":false") != std::string::npos);
+    }
     if (path.filename() == "game.json" || !stain::join::enabled) {
         assert(json.find("buffer_presents") == std::string::npos);
         assert(json.find("resources_unsupported") == std::string::npos);
@@ -80,7 +84,7 @@ void present() {
     using namespace std::chrono;
     auto start = steady_clock::now();
     while (steady_clock::now() - start < microseconds(2)) {}
-    if (stain_meter_present) stain_meter_present(revision, render_width, 720);
+    if (stain_meter_present) stain_meter_present(revision, render_width, 720, StainPresenter::Vulkan);
     else stain_present();
 }
 
@@ -108,13 +112,13 @@ void check_buffers(const fs::path& frames) {
         assert(number(stopped, "buffer_presents") == 0);
         assert(stopped.find("\"buffer_width\":null,\"buffer_height\":null") != std::string::npos);
     }
-    stain_meter_present(revision - 2, 1114, 720); // Late observation from the previous revision.
-    stain_meter_present(revision, 637, 496);
+    stain_meter_present(revision - 2, 1114, 720, StainPresenter::Vulkan); // Previous revision.
+    stain_meter_present(revision, 637, 496, StainPresenter::EGL);
     stain_checkpoint(true);
     auto old = read_report(frames);
     assert(number(old, "buffer_presents") == 1 && number(old, "buffer_mismatches") == 1);
     assert(number(old, "buffer_width") == 637 && number(old, "buffer_height") == 496);
-    stain_meter_present(revision, 0, 0);
+    stain_meter_present(revision, 0, 0, StainPresenter::EGL);
     stain_checkpoint(true);
     auto unknown = read_report(frames);
     assert(number(unknown, "buffer_presents") == 2 && number(unknown, "buffer_unknown") == 1);
@@ -231,6 +235,12 @@ void stain_display_output_pixels(int* w, int* h) {
     *w = output_width;
     *h = 1080;
 }
+void stain_display_logical_size(int* w, int* h) {
+    ++display_reads;
+    *w = 1280;
+    *h = 720;
+}
+int stain_render_percent() { return 100; }
 
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "meter";
@@ -455,21 +465,52 @@ int main(int argc, char** argv) {
         stain_checkpoint(true);
         auto settled = check(frames, "game", 1713, 1);
         assert(number(settled, "refresh_hz") == 144 && number(settled, "output_width") == 1920);
+        // A pause can roll out of the short sample before the next checkpoint.
+        const double prior_gaps = number(read_report(game), "run_game_over_100ms");
+        const auto before_pause = read_report(game);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        stain_checkpoint(true);
+        check(frames, "game", stain_frames(), 1, false);
+        assert(read_report(game) == before_pause);
+        present();
+        for (int i = 0; i < 1025; ++i) present();
+        stain_checkpoint(true);
+        auto after_pause = check(game, "game", stain_frames(), 1024);
+        check(frames, "game", stain_frames(), 1024);
+        assert(number(after_pause, "run_game_max_ms") >= 1000);
+        assert(number(after_pause, "run_game_over_100ms") >= prior_gaps + 1);
+        // A display change starts a fresh sample, keeping the run totals.
+        revision += 2;
+        present();
+        present();
+        stain_checkpoint(true);
+        assert(number(check(game, "game", stain_frames(), 1), "run_game_over_100ms") >= prior_gaps + 1);
         check_reconnects(frames, game);
+        assert(number(read_report(game), "run_game_over_100ms") >= prior_gaps + 1);
         check_buffers(frames);
         // A row may cover several transitions. Reporting still accounts for
         // every successful present and mismatched buffer exactly once.
         std::ifstream stream(trace);
         std::string line;
-        uint64_t total = 0, mismatches = 0;
+        uint64_t total = 0, mismatches = 0, egl = 0;
         while (std::getline(stream, line)) {
             total += number(line, "presents");
+            assert(number(line, "presents") == number(line, "vulkan_presents") + number(line, "egl_presents"));
+            egl += number(line, "egl_presents");
             mismatches += number(line, "buffer_mismatches");
             assert(number(line, "total_frames") == total);
             assert(number(line, "fps_target") == 0 && number(line, "requested_scale_pct") == 100);
+            if (number(line, "render_width")) {
+                assert(number(line, "logical_width") == 1280 && number(line, "logical_height") == 720);
+                assert(number(line, "output_width") > 0 && number(line, "output_height") == 1080);
+                assert(number(line, "applied_scale_pct") == 100);
+            } else {
+                assert(!number(line, "logical_width") && !number(line, "output_height"));
+                assert(line.find("\"applied_scale_pct\":null") != std::string::npos);
+            }
             assert(number(line, "first_present_ms") <= number(line, "elapsed_ms"));
         }
-        assert(total == stain_frames() && mismatches == 1);
+        assert(total == stain_frames() && mismatches == 1 && egl == 2);
         fs::remove(trace);
         fs::remove(game);
     } else {

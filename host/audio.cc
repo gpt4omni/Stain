@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "audio_device.h"
 
 #include <SDL3/SDL.h>
 #include <SLES/OpenSLES_Android.h>
@@ -85,6 +86,7 @@ struct Object {
     SDL_AudioStream* stream = nullptr;
     U frame_bytes = 0;
     U state = SL_PLAYSTATE_STOPPED;
+    U state_version = 0;
     U stream_type = SL_ANDROID_STREAM_MEDIA;
     U performance = SL_ANDROID_PERFORMANCE_NONE;
     SLmillibel level = 0;
@@ -122,6 +124,9 @@ void pull(void* userdata, SDL_AudioStream* stream, int needed, int) {
         ++o.completed;
         if (o.callback) o.callback(&o.queue.methods, o.context);
         else if (o.simple_callback) o.simple_callback(&o.simple.methods, o.context);
+        // SDL holds back the last input frames for resampling. Release
+        // them only if the callback didn't refill the queue.
+        if (!o.count) SDL_FlushAudioStream(stream);
     }
 }
 
@@ -168,14 +173,25 @@ const SLAndroidSimpleBufferQueueItf_ simple_methods{enqueue, clear, queue_state,
 SLresult set_state(SLPlayItf self, U state) {
     if (state < SL_PLAYSTATE_STOPPED || state > SL_PLAYSTATE_PLAYING) return invalid;
     Object& o = get(self);
-    if (state == SL_PLAYSTATE_PLAYING && !SDL_ResumeAudioStreamDevice(o.stream)) return resource;
-    {
+    // SDL takes the device lock before the stream lock during playback.
+    // Drop the stream lock around device calls and retry if another setter
+    // completed in between so that the two states can't get out of sync.
+    auto apply = state == SL_PLAYSTATE_PLAYING ? SDL_ResumeAudioStreamDevice
+                                                : SDL_PauseAudioStreamDevice;
+    for (;;) {
+        U version;
+        {
+            Lock lock(o);
+            version = o.state_version;
+        }
+        if (!apply(o.stream)) return resource;
         Lock lock(o);
+        if (version != o.state_version) continue;
+        ++o.state_version;
         o.state = state;
         if (state == SL_PLAYSTATE_STOPPED) o.frames = 0;
+        return ok;
     }
-    if (state != SL_PLAYSTATE_PLAYING && !SDL_PauseAudioStreamDevice(o.stream)) return resource;
-    return ok;
 }
 
 template<auto Field, class Handle, class T> SLresult read_value(Handle self, T* out) {
@@ -280,12 +296,8 @@ SLresult realize(SLObjectItf self, SLboolean async) {
     if (async) return unsupported;
     if (o.realized) return wrong_state;
     if (o.kind == SL_OBJECTID_AUDIOPLAYER) {
-        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return resource;
-        o.stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &o.spec, pull, &o);
-        if (!o.stream) {
-            SDL_QuitSubSystem(SDL_INIT_AUDIO);
-            return resource;
-        }
+        o.stream = stain::audio::open_stream(o.spec, pull, &o);
+        if (!o.stream) return resource;
         // SDL chooses the host device latency. No Android performance guarantee.
         o.performance = SL_ANDROID_PERFORMANCE_NONE;
     }
@@ -317,7 +329,6 @@ void destroy(SLObjectItf self) {
         // Wait for any in-flight refill before the object or its handles die.
         SDL_SetAudioStreamGetCallback(o.stream, nullptr, nullptr);
         SDL_DestroyAudioStream(o.stream);
-        SDL_QuitSubSystem(SDL_INIT_AUDIO);
     }
     delete &o;
 }

@@ -35,6 +35,12 @@ int input_events = 0;
 void (*dispatch)(const SDL_Event&);
 bool wrong_signature = true;
 bool fail_params = false;
+bool fail_focus, fail_retry, fail_terminate, fail_destroy;
+bool fail_configuration, fail_resize, fail_content, fail_redraw;
+void fail_next(JNIEnv* env, bool& flag) {
+    if (std::exchange(flag, false))
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "callback failed");
+}
 int save_fd = -1;
 bool display_focus = false;
 bool have_rates = true;
@@ -43,7 +49,8 @@ bool have_leave = true;
 bool fail_message, fail_frame_setting;
 int leave_messages, deferred_leave;
 int frame_settings, camera_queries;
-bool request_camera, camera_centered;
+bool request_camera, camera_centered, fail_lock, hold_right;
+bool have_mouse_wheel = true;
 float current_hz = 144.f;
 std::vector<float> display_rates{59.94f, 60.f, 144.f};
 std::string rate_trace;
@@ -58,7 +65,7 @@ constexpr std::string_view stages[] = {
     "PreStopped", "Stopped", "PostStopped", "PreDestroyed", "Destroyed", "PostDestroyed"};
 jobject observer;
 template <size_t I> void observe(JNIEnv* env, jobject obj, jstring name) {
-    assert(env == stain_env());
+    assert(env == stain_env() && !env->ExceptionCheck());
     if (!observer) observer = obj;
     assert(obj == observer && obj != activity);
     assert(std::string_view(stain_class(obj)) ==
@@ -79,7 +86,14 @@ template <size_t... I> void* observer_symbol(std::string_view name, std::index_s
 
 template <char event, class... Args> void record(JNIEnv* env, jobject self, jlong code, Args...) {
     assert(env == stain_env() && self == activity && code == token);
+    assert(!env->ExceptionCheck());
     trace += event;
+    if constexpr (event == 'G') fail_next(env, fail_configuration);
+    if constexpr (event == 'W') fail_next(env, fail_resize);
+    if constexpr (event == 'B') fail_next(env, fail_content);
+    if constexpr (event == 'D') fail_next(env, fail_redraw);
+    if constexpr (event == 'T') fail_next(env, fail_terminate);
+    if constexpr (event == 'X') fail_next(env, fail_destroy);
 }
 
 void pause_activity(JNIEnv* env, jobject self, jlong code) {
@@ -94,6 +108,7 @@ void focus(JNIEnv* env, jobject self, jlong code, jboolean focused) {
         record<'+'>(env, self, code);
     else
         record<'-'>(env, self, code);
+    fail_next(env, fail_focus);
 }
 
 void resize(JNIEnv* env, jobject self, jlong code, jobject surface, jint format, jint w, jint h) {
@@ -155,6 +170,8 @@ jboolean mouse_lock(JNIEnv* env, jclass cls) {
     assert(cls == env->FindClass("com/roblox/engine/jni/NativeInputInterface"));
     assert(focused_activity);
     ++camera_queries;
+    if (std::exchange(fail_lock, false))
+        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "lock failed");
     return request_camera;
 }
 void set_version(JNIEnv* env, jclass cls, jstring value) {
@@ -250,8 +267,9 @@ template <class T> void configure(JNIEnv*, jclass cls, T argument) {
     assert(cls && argument);
 }
 
-void retry(JNIEnv*, jclass) {
+void retry(JNIEnv* env, jclass) {
     trace += 'F';
+    fail_next(env, fail_retry);
 }
 void messages(JNIEnv* env, jclass) {
     trace += 'M';
@@ -373,6 +391,7 @@ void check_resize_before_poll(void (*pump)()) {
     assert(fd >= 0);
     auto frame = [](int, int, void* data) {
         assert(trace == "GWBD" && java_w == pixel_w && java_h == pixel_h);
+        assert(!stain_env()->ExceptionCheck());
         *static_cast<bool*>(data) = true;
         return 0;
     };
@@ -402,6 +421,10 @@ void test_surface_transitions() {
             send(SDL_EVENT_WINDOW_MAXIMIZED);
         }
         send(SDL_EVENT_WINDOW_MINIMIZED);
+        // Focus can race an unmap. Ignore the stale gain until the window
+        // resumes, then sample the keyboard owner even without another gain.
+        send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        assert(!focused_activity);
         change_size(637, 496);
         int count = input_events;
         for (auto event : {SDL_EVENT_MOUSE_MOTION, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_KEY_DOWN,
@@ -441,6 +464,16 @@ void test_surface_transitions() {
         assert(trace == "GWBDM" && snapshots == before + 1 && updates == published);
         trace.clear();
     }
+    // A logical shrink can keep the render extent. Pointer input
+    // between expose events must not split their single pending redraw.
+    change_size(pixel_w, pixel_h);
+    send(SDL_EVENT_WINDOW_EXPOSED);
+    send(SDL_EVENT_MOUSE_MOTION);
+    assert(trace.empty());
+    send(SDL_EVENT_WINDOW_EXPOSED);
+    stain_activity_tick();
+    assert(trace == "DM");
+    trace.clear();
     // The backend may publish a short intermediate size and then the original
     // dimensions before a native message pump. Reconfirm the final bounds once.
     change_size(637, 496);
@@ -494,7 +527,7 @@ void stain_java_focus(jobject self) { focused_activity = self; }
 bool stain_display_focused() { return display_focus; }
 float stain_display_refresh_rate() { return current_hz; }
 std::vector<float> stain_display_refresh_rates() { return display_rates; }
-void stain_input_camera(bool center) { camera_centered = center; }
+void stain_input_camera(bool center) { if (!hold_right) camera_centered = center; }
 void stain_display_client_ready(bool ready) {
     assert(dispatch);
     trace += ready ? '>' : '<';
@@ -509,8 +542,9 @@ void stain_java_resize(int w, int h) {
     java_w = w;
     java_h = h;
 }
-void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const StainDirectInput*, bool) {
+void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const StainDirectInput* direct, bool consumed) {
     assert(self == activity && code == token);
+    if (e.type == SDL_EVENT_KEYBOARD_REMOVED) assert(e.kdevice.which == 17 && direct && !consumed);
     if (e.type == SDL_EVENT_WINDOW_DESTROYED) trace += 'Q';
     if (e.type > SDL_EVENT_WINDOW_LAST) ++input_events;
     if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_FINGER_DOWN ||
@@ -541,7 +575,7 @@ void* stain_symbol(void*, const char* symbol) {
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativePassMouseButton"))
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jboolean, jint>);
-    if (s.ends_with("_nativePassMouseWheel"))
+    if (s.ends_with("_nativePassMouseWheel") && have_mouse_wheel)
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativeRetryInit")) return reinterpret_cast<void*>(retry);
     if (s.ends_with("_nativeCallMessagesFromMainThread")) return reinterpret_cast<void*>(messages);
@@ -586,12 +620,24 @@ int main() {
     };
     int queued = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
     assert(queued >= 0 && ALooper_addFd(ALooper_prepare(0), queued, 0, ALOOPER_EVENT_INPUT, save, nullptr) == 1);
+    // Even if startup could not bind every callback, a throwing terminate
+    // must not leave an exception for a subsequent activity.
+    fail_terminate = true;
     assert(start() != 0 && !dispatch && trace == "IT");
+    assert(!stain_env()->ExceptionCheck());
     assert(ALooper_removeFd(ALooper_forThread(), queued) == 1);
     close(queued);
     assert(observed.empty());
     trace.clear();
     wrong_signature = false;
+    // Initial surface failure still aborts setup and retires the JNI frame.
+    fail_redraw = true;
+    assert(start() != 0 && !dispatch && trace == "ISRCWBDQPXET");
+    assert(!stain_env()->ExceptionCheck());
+    assert(stain_env()->GetObjectRefType(local_metrics) == JNIInvalidRefType);
+    trace.clear();
+    observed.clear();
+    observer = nullptr;
     assert(start() == 0 && dispatch && trace == "ISRCWBD+");
     assert(observed == "PreCreated Created PostCreated PreStarted Started PostStarted "
                        "PreResumed Resumed PostResumed ");
@@ -605,19 +651,21 @@ int main() {
     e.window.data2 = pixel_h = 496;
     dispatch(e);
     dispatch(e);
+    // No surface exception may escape into the next callback or early poll.
+    fail_configuration = fail_resize = fail_content = fail_redraw = true;
     check_resize_before_poll(stain_activity_tick);
     assert(trace == "GWBD" && updates == 1 && snapshots == 1);
     assert(stain_env()->GetObjectRefType(local_metrics) == JNIInvalidRefType);
     dispatch(e);
     stain_activity_tick();
-    assert(trace == "GWBD" && updates == 1 && snapshots == 2);
+    assert(trace == "GWBD" && updates == 1 && snapshots == 1);
     for (auto type : {SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_RESTORED,
                       SDL_EVENT_WINDOW_FOCUS_GAINED}) {
         e.type = type;
         dispatch(e);
     }
     stain_activity_tick();
-    assert(trace == "GWBD-PR+GWBD" && updates == 1 && snapshots == 3);
+    assert(trace == "GWBD-PR+GWBD" && updates == 1 && snapshots == 2);
     assert(observed == "PrePaused Paused PostPaused PreResumed Resumed PostResumed ");
     observed.clear();
     trace.clear();
@@ -627,12 +675,13 @@ int main() {
     stain_activity_tick();
     assert(frame_settings == 1 && trace == "M" && !camera_queries);
     trace.clear();
+    fail_retry = true;
     std::thread(stain_activity_flags_failed).join();
     assert(trace.empty());
     stain_activity_tick();
     stain_activity_flags_failed();
     stain_activity_tick();
-    assert(trace == "F");
+    assert(trace == "F" && !stain_env()->ExceptionCheck());
     std::thread(stain_activity_flags_loaded).join();
     assert(trace == "F");
     stain_activity_tick();
@@ -650,6 +699,13 @@ int main() {
     assert(trace == "FAD>GWBDMM");
     assert(camera_queries == 2 && !camera_centered);
     trace.clear();
+    // A keyboard can disconnect mid-hold without a focus change or key up.
+    auto before_removal = input_events;
+    SDL_Event unplug{};
+    unplug.type = SDL_EVENT_KEYBOARD_REMOVED;
+    unplug.kdevice.which = 17;
+    dispatch(unplug);
+    assert(input_events == before_removal + 1);
     // A monitor change can affect the physical drawable without delivering
     // an extra pixel-size event, even after the engine has started.
     pixel_w = 1100;
@@ -666,7 +722,9 @@ int main() {
     assert(trace == "GWBDMM" && snapshots == before + 1);
     trace.clear();
     e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    fail_focus = true;
     dispatch(e);
+    assert(!stain_env()->ExceptionCheck());
     auto count = input_events;
     dispatch(SDL_Event{.type = SDL_EVENT_KEY_DOWN});
     assert(input_events == count && observed.empty());
@@ -684,15 +742,36 @@ int main() {
     e.text.text = "abc";
     dispatch(e);
     assert(trace == "U");
+    // Other readable sources can fill an ordinary poll batch before
+    // onPause queues its last save. Each gets at most one turn on close.
+    int busy[32];
+    int close_calls = 0;
+    auto stay_ready = [](int, int, void* data) {
+        ++*static_cast<int*>(data);
+        return 1;
+    };
+    for (int& fd : busy) {
+        fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+        assert(fd >= 0);
+        assert(ALooper_addFd(ALooper_forThread(), fd, 0, ALOOPER_EVENT_INPUT, stay_ready, &close_calls) == 1);
+    }
     // Work made ready by onPause must run once before surface destruction.
     save_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     assert(save_fd >= 0 && ALooper_addFd(ALooper_forThread(), save_fd, 0, ALOOPER_EVENT_INPUT, save, nullptr) == 1);
     // Window close must save game preferences once, before pausing the app.
     stain::join::state.store({StainFrameState::Phase::Game});
+    // A failed teardown callback must not contaminate the next one.
+    fail_destroy = fail_terminate = true;
     stain_activity_stop();
+    assert(!stain_env()->ExceptionCheck());
     stain_activity_stop();
     stain_activity_tick();
     assert(!dispatch && trace == "UML<Q-PVXET");
+    assert(close_calls == 32);
+    for (int fd : busy) {
+        assert(ALooper_removeFd(ALooper_forThread(), fd) == 1);
+        close(fd);
+    }
     stain::join::state.store({StainFrameState::Phase::Left});
     assert(ALooper_removeFd(ALooper_forThread(), save_fd) == 0);
     close(save_fd);
@@ -736,6 +815,14 @@ int main() {
     fail_message = request_camera = true;
     stain_activity_tick();
     assert(camera_centered);
+    // A right hold defers the first unlock after a native query fails.
+    fail_lock = hold_right = true;
+    stain_activity_tick();
+    assert(camera_centered && !stain_env()->ExceptionCheck());
+    int failed_queries = camera_queries;
+    hold_right = false;
+    stain_activity_tick();
+    assert(!camera_centered && camera_queries == failed_queries);
     dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_LOST});
     fail_message = true;
     stain_activity_tick();
@@ -758,6 +845,19 @@ int main() {
     trace.clear();
     stain_activity_stop();
     assert(!leave_messages && trace == "M<Q-PXET");
+
+    // Missing a direct pointer callback leaves GameActivity in control.
+    observer = nullptr;
+    have_mouse_wheel = false;
+    request_camera = true;
+    int previous_queries = camera_queries;
+    assert(start() == 0);
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    assert(!camera_centered && camera_queries == previous_queries);
+    stain_activity_stop();
+    request_camera = false;
+    have_mouse_wheel = true;
 
     // Older builds without the leave hook can still close normally.
     have_leave = false;

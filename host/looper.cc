@@ -320,8 +320,18 @@ void stain_looper_dispatch_on_close() {
     if (!l) return;
     // Take a single snapshot. A callback may leave its fd readable or
     // enqueue more work, neither of which should prolong shutdown.
-    ALooper::Batch ready;
-    int count = epoll_wait(l->epoll, ready, std::size(ready), 0);
+    // Make room for every existing source, including wake and frame. The
+    // normal 32-event limit could otherwise crowd out a final save on pause.
+    ALooper::Batch local;
+    size_t capacity;
+    {
+        std::lock_guard lock(l->mutex);
+        capacity = std::max(std::size(local), l->registrations.size() + 2);
+    }
+    std::unique_ptr<epoll_event[]> overflow;
+    if (capacity > std::size(local)) overflow = std::make_unique_for_overwrite<epoll_event[]>(capacity);
+    auto* ready = overflow ? overflow.get() : local;
+    int count = epoll_wait(l->epoll, ready, capacity, 0);
     for (int i = 0; i < count; ++i) {
         uint64_t key = ready[i].data.u64;
         if (key != wake_key && key != frame_key) l->dispatch_fd(ready[i], false);

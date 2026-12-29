@@ -10,6 +10,8 @@ void* stain_display(int* width, int* height);
 // Last nonempty Android render target and native output, each one snapshot.
 void stain_display_pixels(int* width, int* height);
 void stain_display_output_pixels(int* width, int* height);
+// Main thread only. Last nonempty window size in SDL coordinates.
+void stain_display_logical_size(int* width, int* height);
 // Applied render percentage, including native fallback. Safe on any thread.
 int stain_render_percent();
 // Main thread only. Convert SDL window units to Android render pixels.

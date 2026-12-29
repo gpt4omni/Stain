@@ -9,7 +9,7 @@ inline unsigned parse(std::string_view value) {
     unsigned fps{};
     const auto end = value.data() + value.size();
     const auto result = std::from_chars(value.data(), end, fps);
-    return result.ec == std::errc{} && result.ptr == end && fps >= 30 && fps <= 2000 ? fps : 0;
+    return result.ec == std::errc{} && result.ptr == end && fps >= 30 && fps <= 4000 ? fps : 0;
 }
 
 // The launcher validates the request and removes any inherited STAIN_* values.
@@ -21,14 +21,15 @@ inline unsigned target() {
     return fps;
 }
 
-// Keep the default 1 ms activity cadence. At high requested rates, allow
-// up to four message checks per frame, with a 500 us minimum tick budget.
-// Input and Android frame callbacks can wake the host between these ticks.
-constexpr unsigned tick_ns(unsigned fps, bool ready, bool background) {
+// The renderer can queue main-thread work without a wake. Check four
+// times per requested frame in a loaded game, down to 125 us at 2000 FPS and above.
+// Menus retain the 500 us floor. Input and frame callbacks can wake early.
+constexpr unsigned tick_ns(unsigned fps, bool ready, bool background, bool in_game) {
     if (!ready) return 1'000'000;
     if (background) return 4'000'000;
     if (fps <= 250) return 1'000'000;
-    if (fps >= 500) return 500'000;
+    if (!in_game && fps >= 500) return 500'000;
+    if (fps >= 2000) return 125'000;
     return 250'000'000 / fps;
 }
 } // namespace stain::framerate

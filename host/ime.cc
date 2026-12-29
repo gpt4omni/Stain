@@ -8,6 +8,27 @@
 #include <mutex>
 
 namespace {
+// Keep cursor steps and UTF-16 conversion in agreement. Some SDL versions
+// reject valid supplementary characters in SDL_StepUTF8.
+bool valid_utf8(const char* text, size_t size) {
+    auto p = reinterpret_cast<const unsigned char*>(text);
+    auto end = p + size;
+    while (p != end) {
+        auto lead = *p++;
+        if (lead < 0x80) continue;
+        if (lead < 0xc2 || lead > 0xf4) return false;
+        int extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        if (end - p < extra) return false;
+        // Exclude overlong sequences, surrogate halves, and values past U+10FFFF.
+        if ((lead == 0xe0 && *p < 0xa0) || (lead == 0xed && *p >= 0xa0) ||
+            (lead == 0xf0 && *p < 0x90) || (lead == 0xf4 && *p >= 0x90))
+            return false;
+        while (extra--)
+            if ((*p++ & 0xc0) != 0x80) return false;
+    }
+    return true;
+}
+
 struct Editor {
     static constexpr int limit = 8192;
     char bytes[limit + 1]{};
@@ -16,12 +37,14 @@ struct Editor {
     jlong id = 0;
     bool all = false;
     bool active = false;
+    bool composing = false;
+    bool replace_only = false;
 
     void reset() {
         explicit_bzero(bytes, sizeof(bytes));
         end = cursor = 0;
         all = false;
-        active = false;
+        active = composing = replace_only = false;
         id = 0;
     }
 
@@ -32,20 +55,23 @@ struct Editor {
         return std::clamp(pos, 0, end);
     }
     void erase(int from, int to) {
+        if (replace_only && !all) return;
         std::memmove(bytes + from, bytes + to, end - to);
         explicit_bzero(bytes + end - (to - from), to - from);
         end -= to - from;
         cursor = from;
-        all = false;
+        all = replace_only = false;
     }
-    void insert(const char* input) {
+    bool insert(const char* input) {
+        if (replace_only && !all) return false;
         int n = strnlen(input, limit + 1);
-        if (!n || n > limit - (all ? 0 : end)) return;
+        if (!n || n > limit - (all ? 0 : end) || !valid_utf8(input, n)) return false;
         if (all) erase(0, end);
         std::memmove(bytes + cursor + n, bytes + cursor, end - cursor);
         std::memcpy(bytes + cursor, input, n);
         cursor += n;
         end += n;
+        return true;
     }
 };
 std::atomic<bool> dirty{};
@@ -60,11 +86,21 @@ void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial) {
     editor.id = id;
     editor.active = true;
     if (!initial) return;
-    int n = env->GetArrayLength(initial);
-    if (n > 0 && n <= editor.limit) {
-        env->GetByteArrayRegion(initial, 0, n, reinterpret_cast<jbyte*>(editor.bytes));
-        editor.end = editor.cursor = strnlen(editor.bytes, n);
+    int n = std::min(env->GetArrayLength(initial), editor.limit + 1);
+    if (n <= 0) return;
+    env->GetByteArrayRegion(initial, 0, n, reinterpret_cast<jbyte*>(editor.bytes));
+    int length = strnlen(editor.bytes, n);
+    // Never publish an empty or partial value in place of an initial
+    // string we cannot represent. Ctrl+A still allows explicit replacement.
+    if (length > editor.limit || !valid_utf8(editor.bytes, length)) {
+        explicit_bzero(editor.bytes, n);
+        editor.replace_only = true;
+        return;
     }
+    editor.end = editor.cursor = length;
+    // Insert relies on a zero-filled tail. Discard bytes after the
+    // terminator so the next edit cannot bring them back.
+    if (length < n) explicit_bzero(editor.bytes + length, n - length);
 }
 
 void stain_ime_blur() {
@@ -79,23 +115,41 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
         dirty.store(true);
         return false;
     }
-    if (!edit || (event.type != SDL_EVENT_TEXT_INPUT && event.type != SDL_EVENT_KEY_DOWN &&
-                  event.type != SDL_EVENT_KEY_UP))
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED ||
+        event.type == SDL_EVENT_WINDOW_HIDDEN) {
+        std::lock_guard lock(guard);
+        editor.composing = false;
+        return false;
+    }
+    if (!edit || (event.type != SDL_EVENT_TEXT_INPUT && event.type != SDL_EVENT_TEXT_EDITING &&
+                  event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP))
         return false;
     std::unique_lock lock(guard);
     auto& e = editor;
     if (!e.active) return false;
+    if (event.type == SDL_EVENT_TEXT_EDITING) {
+        // The IME owns navigation and confirmation while pre-edit text is
+        // active. Only committed text belongs in the editor.
+        e.composing = event.edit.text && *event.edit.text;
+        return true;
+    }
     dirty.store(true);
     bool submit = false;
     if (event.type == SDL_EVENT_TEXT_INPUT) {
         if (!event.text.text) return true;
-        e.insert(event.text.text);
+        e.composing = false;
+        if (!e.insert(event.text.text)) return true;
     } else {
-        if (event.type == SDL_EVENT_KEY_UP) return true;
-        switch (event.key.scancode) {
-            case SDL_SCANCODE_A:
-                if (event.key.mod & SDL_KMOD_CTRL) e.all = true;
-                return true;
+        if (event.type == SDL_EVENT_KEY_UP || e.composing) return true;
+        // Shortcuts follow the text layout, unlike physical gameplay keys.
+        // A Ctrl+Alt chord may be AltGr on international layouts.
+        const auto& key = event.key;
+        if ((key.mod & SDL_KMOD_CTRL) && !(key.mod & (SDL_KMOD_ALT | SDL_KMOD_MODE | SDL_KMOD_GUI)) &&
+            (key.key == SDLK_A || (key.key == SDLK_UNKNOWN && key.scancode == SDL_SCANCODE_A))) {
+            e.all = e.replace_only || e.end != 0;
+            return true;
+        }
+        switch (key.scancode) {
             case SDL_SCANCODE_BACKSPACE:
                 if (e.all)
                     e.erase(0, e.end);
@@ -109,11 +163,11 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
                     e.erase(e.cursor, e.step(e.cursor, 1));
                 break;
             case SDL_SCANCODE_LEFT:
-                e.cursor = e.step(e.cursor, -1);
+                e.cursor = e.all ? 0 : e.step(e.cursor, -1);
                 e.all = false;
                 break;
             case SDL_SCANCODE_RIGHT:
-                e.cursor = e.step(e.cursor, 1);
+                e.cursor = e.all ? e.end : e.step(e.cursor, 1);
                 e.all = false;
                 break;
             case SDL_SCANCODE_HOME:
@@ -129,12 +183,14 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
                 return false;
             case SDL_SCANCODE_RETURN:
             case SDL_SCANCODE_KP_ENTER:
+                if (key.repeat) return true;
                 submit = true;
                 break;
             default:
                 return true;
         }
     }
+    if (e.replace_only) return true;
     const auto id = e.id;
     // SDL uses UTF-8 byte positions. Android cursors count UTF-16 code units.
     int position = 0;
@@ -197,13 +253,13 @@ struct Canvas {
     }
 } canvas;
 
-void draw_indicator(SDL_Window* tip, Indicator state) {
+bool draw_indicator(SDL_Window* tip, Indicator state) {
     SDL_Surface* surface = nullptr;
     if (!canvas.renderer || canvas.surface) {
         surface = SDL_GetWindowSurface(tip);
         if (!surface) {
             canvas.reset();
-            return;
+            return false;
         }
         if (canvas.surface && (canvas.surface->w != surface->w || canvas.surface->h != surface->h ||
                                canvas.surface->format != surface->format))
@@ -211,16 +267,16 @@ void draw_indicator(SDL_Window* tip, Indicator state) {
     }
     // A replacement needs repainting even if the indicator is unchanged.
     auto destination = surface ? SDL_GetSurfaceProperties(surface) : SDL_GetRendererProperties(canvas.renderer);
-    if (destination && destination == canvas.destination && state == canvas.displayed) return;
+    if (destination && destination == canvas.destination && state == canvas.displayed) return true;
     canvas.destination = 0;
     if (!canvas.renderer) {
         canvas.surface = SDL_CreateSurface(surface->w, surface->h, surface->format);
-        if (!canvas.surface) return;
+        if (!canvas.surface) return false;
         SDL_SetSurfaceBlendMode(canvas.surface, SDL_BLENDMODE_NONE);
         canvas.renderer = SDL_CreateSoftwareRenderer(canvas.surface);
         if (!canvas.renderer) {
             canvas.reset();
-            return;
+            return false;
         }
     }
     SDL_Renderer* r = canvas.renderer;
@@ -243,11 +299,12 @@ void draw_indicator(SDL_Window* tip, Indicator state) {
     }
     SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
     rectangle(75 + 9 * state.caret, 9, 2, 15);
-    if (!SDL_RenderPresent(r)) return;
+    if (!SDL_RenderPresent(r)) return false;
     if (surface && (!SDL_BlitSurface(canvas.surface, nullptr, surface, nullptr) ||
-                    !SDL_UpdateWindowSurface(tip))) return;
+                    !SDL_UpdateWindowSurface(tip))) return false;
     canvas.destination = destination;
     canvas.displayed = state;
+    return true;
 }
 } // namespace
 
@@ -255,7 +312,10 @@ void stain_ime_present(bool focused) {
     static SDL_Window* tip = nullptr;
     static int anchor_height = 0;
     static bool last_focus = false;
-    if (last_focus == focused && !dirty.load()) return;
+    static bool retry = false;
+    bool changed = last_focus != focused || dirty.load();
+    if (!changed && !retry) return;
+    retry = false;
     dirty.store(false);
     last_focus = focused;
     Indicator state;
@@ -298,7 +358,9 @@ void stain_ime_present(bool focused) {
     }
     if (tip) {
         anchor_height = h;
-        draw_indicator(tip, state);
+        // Retry a failed presentation once on the next tick. Avoid a
+        // permanent redraw loop if the backend stays unavailable.
+        retry = !draw_indicator(tip, state) && changed;
     }
 }
 

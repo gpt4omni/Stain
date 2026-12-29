@@ -63,6 +63,11 @@ grep -Fxq 'Icon=stain' "$meter"
 grep -Fxq 'Terminal=false' "$meter"
 grep -Fxq 'StartupWMClass=stain' "$meter"
 
+# Runtime timestamps are used to check for stale reports.
+touch -d '@10' "$app/stain-runtime"
+bin/install --no-build
+[[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
+
 # Simulate an older receipt. Even an identical unowned shortcut is a conflict.
 python3 - "$app/.stain-install.json" <<'PY'
 import json, pathlib, sys
@@ -87,14 +92,48 @@ rm "$meter"
 bin/install --no-build
 cmp "$meter" expected.desktop
 cmp "$app/stain-runtime" build/stain-runtime
+[[ $(stat -c %Y "$app/stain-runtime") != 10 ]]
 cmp "$app/launcher.py" build/launcher.py
 echo custom >> "$app/launcher.py"
 expect_refusal
 grep -q custom "$app/launcher.py"
 cp build/launcher.py "$app/launcher.py"
 
+# A failed publication must leave the old bundle and shortcuts usable. Change
+# both shortcuts to exercise the receipt check on the next installation.
 echo replacement > build/stain-runtime
+echo '# next release' >> packaging/stain.desktop
+echo '# next release' >> packaging/stain-meter.desktop
+python3 - "$meter" <<'PY'
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+meter = Path(sys.argv[1])
+replace = Path.replace
+
+def fail_meter(source, target):
+    if target == meter:
+        raise OSError("simulated publication failure")
+    return replace(source, target)
+
+sys.argv = ["bin/install", "--no-build"]
+with patch.object(Path, "replace", fail_meter):
+    try:
+        runpy.run_path("bin/install")["install"]()
+    except OSError as error:
+        assert str(error) == "simulated publication failure"
+    else:
+        raise AssertionError("expected a publication failure")
+PY
+[[ $(cat "$app/stain-runtime") == upgrade ]]
+if grep -q '# next release' "$desktop"; then exit 1; fi
+cmp expected.desktop "$meter"
 bin/install --no-build
+grep -Fxq '# next release' "$desktop"
+grep -Fxq '# next release' "$meter"
+cp "$meter" expected.desktop
 cmp "$app/stain-runtime" build/stain-runtime
 echo '# edited meter' >> "$meter"
 expect_refusal
@@ -114,4 +153,20 @@ rm "$desktop" "$icon"
 ln -s "$app/packages.py" "$icon"
 expect_refusal
 [[ $(cat "$app/packages.py") == helper && -L "$icon" ]]
+# GIO checks the executable before expanding literal percent signs in Exec.
+export HOME="$scratch/50% user"
+bin/install --no-build
+python3 - <<'PY'
+import shlex
+import subprocess
+from pathlib import Path
+
+for stem, arg in (("stain", ""), ("stain-meter", "meter")):
+    desktop = Path.home() / f".local/share/applications/{stem}.desktop"
+    line = next(s for s in desktop.read_text().splitlines() if s.startswith("Exec="))
+    command = shlex.split(line.removeprefix("Exec="))
+    assert Path(command[0]).is_file()
+    argv = [word.replace("%%", "%") for word in command]
+    assert subprocess.check_output(argv, text=True).strip() == ("test launcher " + arg).strip()
+PY
 echo "Installer tests passed"

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <ctime>
 #include <string_view>
 
@@ -105,22 +106,30 @@ KeyCode keycode(SDL_Scancode sc) {
     case SDL_SCANCODE_KP_MINUS: return {KEY_KPMINUS, 156};
     case SDL_SCANCODE_KP_PLUS: return {KEY_KPPLUS, 157};
     case SDL_SCANCODE_KP_PERIOD: return {KEY_KPDOT, 158};
+    case SDL_SCANCODE_KP_COMMA: return {KEY_KPCOMMA, 159};
     case SDL_SCANCODE_KP_ENTER: return {KEY_KPENTER, 160};
     case SDL_SCANCODE_KP_EQUALS: return {KEY_KPEQUAL, 161};
+    case SDL_SCANCODE_KP_LEFTPAREN: return {KEY_KPLEFTPAREN, 162};
+    case SDL_SCANCODE_KP_RIGHTPAREN: return {KEY_KPRIGHTPAREN, 163};
     default: return {};
     }
 }
 
+constexpr struct {
+    SDL_Scancode scancode;
+    SDL_Keymod mask;
+    jint meta;
+} modifier_keys[] = {
+    {SDL_SCANCODE_LSHIFT, SDL_KMOD_LSHIFT, 0x41}, {SDL_SCANCODE_RSHIFT, SDL_KMOD_RSHIFT, 0x81},
+    {SDL_SCANCODE_LALT, SDL_KMOD_LALT, 0x12}, {SDL_SCANCODE_RALT, SDL_KMOD_RALT, 0x22},
+    {SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, 0x3000}, {SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL, 0x5000},
+    {SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, 0x30000}, {SDL_SCANCODE_RGUI, SDL_KMOD_RGUI, 0x50000},
+};
+
 jint meta_state(SDL_Keymod mod) {
     jint meta = 0;
-    if (mod & SDL_KMOD_LSHIFT) meta |= 0x41;
-    if (mod & SDL_KMOD_RSHIFT) meta |= 0x81;
-    if (mod & SDL_KMOD_LALT) meta |= 0x12;
-    if (mod & SDL_KMOD_RALT) meta |= 0x22;
-    if (mod & SDL_KMOD_LCTRL) meta |= 0x3000;
-    if (mod & SDL_KMOD_RCTRL) meta |= 0x5000;
-    if (mod & SDL_KMOD_LGUI) meta |= 0x30000;
-    if (mod & SDL_KMOD_RGUI) meta |= 0x50000;
+    for (const auto& m : modifier_keys)
+        if (mod & m.mask) meta |= m.meta;
     if (mod & SDL_KMOD_CAPS) meta |= 0x100000;
     if (mod & SDL_KMOD_NUM) meta |= 0x200000;
     if (mod & SDL_KMOD_SCROLL) meta |= 0x400000;
@@ -128,8 +137,8 @@ jint meta_state(SDL_Keymod mod) {
 }
 
 struct HeldKey {
-    bool held, direct;
-    KeyCode code;
+    enum Route { Idle, Bootstrap, Fallback, Direct, Editor } route;
+    SDL_KeyboardID keyboard;
     jint repeats;
     jlong down;
 };
@@ -165,12 +174,13 @@ struct Event {
 // No JNI allocation per event. An event is readable only during its callback.
 thread_local const Event* current;
 thread_local HeldKey keys[SDL_SCANCODE_COUNT];
-thread_local jint modifiers;
+thread_local SDL_Keymod modifiers;
 thread_local Motion mouse, touch;
-thread_local bool mouse_direct;
+thread_local bool mouse_direct, cursor_restored;
 struct Camera {
+    // Keep subpixel deltas from disappearing during long turns.
+    struct { double x, y; } position;
     SDL_WindowID window;
-    SDL_FPoint position;
     bool centered;
 };
 thread_local Camera camera;
@@ -200,11 +210,10 @@ struct Target {
         return direct && direct->move && direct->button && direct->wheel ? direct : nullptr;
     }
 
-    void key(SDL_Scancode sc, bool down, jint unicode, bool canceled = false) const {
-        auto& k = keys[sc];
-        if (k.direct && direct && direct->key) {
-            direct->key(stain_env(), direct->graphics, down, k.code.scan, k.code.android,
-                        down && k.repeats != 0);
+    void key(const HeldKey& k, KeyCode code, bool down, jint unicode, bool canceled = false) const {
+        if (k.route == HeldKey::Editor) return;
+        if (k.route == HeldKey::Direct && direct && direct->key) {
+            direct->key(stain_env(), direct->graphics, down, code.scan, code.android, JNI_FALSE);
             return;
         }
         static auto press = reinterpret_cast<KeyCallback>(
@@ -214,8 +223,8 @@ struct Target {
         static jobject object = stain_object("android/view/KeyEvent");
         auto callback = down ? press : release;
         if (!callback) return;
-        Event e{object, Keyboard, 1, down ? Down : Up, modifiers, time, k.down,
-                k.code.android, k.code.scan, down ? k.repeats : 0, unicode, canceled ? 0x20 : 0};
+        Event e{object, Keyboard, 1, down ? Down : Up, meta_state(modifiers), time, k.down,
+                code.android, code.scan, down ? k.repeats : 0, unicode, canceled ? 0x20 : 0};
         current = &e;
         callback(stain_env(), activity, handle, object);
         current = nullptr;
@@ -229,7 +238,7 @@ struct Target {
         if (!callback) return;
         bool is_mouse = &state == &mouse;
         Event e{object, is_mouse ? Mouse : Touchscreen, is_mouse ? 2 : 3,
-                action, modifiers, time, state.down};
+                action, meta_state(modifiers), time, state.down};
         e.motion = &state;
         e.action_button = button;
         e.dx = dx;
@@ -238,34 +247,58 @@ struct Target {
         e.vscroll = sy;
         current = &e;
         callback(stain_env(), activity, handle, object, state.count, 0,
-                 e.device, e.source, action, time, e.down, 0, modifiers,
+                 e.device, e.source, action, time, e.down, 0, e.meta,
                  button, state.buttons, 0, 0, 1.f, 1.f);
         current = nullptr;
     }
 };
 
 void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consumed) {
-    modifiers = meta_state(e.mod);
+    modifiers = e.mod;
     auto code = keycode(e.scancode);
     if (!code.scan) return;
     auto& key = keys[e.scancode];
     bool down = e.type == SDL_EVENT_KEY_DOWN;
-    if (!down && !key.held) return;
-    if (down) {
-        if (ime_consumed || (e.repeat && !key.held)) return;
-        if (key.held) ++key.repeats;
-        else key = {true, target.direct && target.direct->key, code, 0, target.time};
+    if (key.route == HeldKey::Idle) {
+        if (!down || e.repeat) return;
+        // Keep the original path until release. Even an unmarked duplicate
+        // down after text entry ends must not begin a gameplay hold.
+        auto route = HeldKey::Bootstrap;
+        if (ime_consumed) route = HeldKey::Editor;
+        else if (target.direct) route = target.direct->key ? HeldKey::Direct : HeldKey::Fallback;
+        key = {route, e.which, 0, target.time};
+    } else if (down) {
+        // Gameplay needs a single press even if GameActivity handles it.
+        // Bootstrap and the text editor still receive desktop repeats.
+        if (ime_consumed || key.route != HeldKey::Bootstrap) return;
+        ++key.repeats;
     }
 
     SDL_Keycode ch = 0;
-    if (!key.direct && !ime_consumed) {
+    if (!ime_consumed && (key.route == HeldKey::Bootstrap || key.route == HeldKey::Fallback)) {
         ch = SDL_GetKeyFromScancode(e.scancode, e.mod, false);
         if (ch == SDLK_UNKNOWN) ch = e.key;
         if (ch == SDLK_RETURN || ch == SDLK_KP_ENTER) ch = '\n';
         if (ch > 0x10ffff || ch == SDLK_DELETE || (ch < ' ' && ch != '\n' && ch != '\t')) ch = 0;
     }
-    target.key(e.scancode, down, ch);
+    target.key(key, code, down, ch);
     if (!down) key = {};
+}
+
+// SDL can report keyboard removal without a final key up. Normal key ups
+// may come from SDL's aggregate keyboard, so only match IDs on removal.
+void cancel_keys(const Target& target, SDL_KeyboardID which = 0) {
+    if (!which) modifiers = 0;
+    else {
+        for (const auto& m : modifier_keys)
+            if (keys[m.scancode].keyboard == which) modifiers &= ~m.mask;
+    }
+    for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) {
+        auto& key = keys[i];
+        if (key.route == HeldKey::Idle || (which && key.keyboard != which)) continue;
+        target.key(key, keycode(SDL_Scancode(i)), false, 0, true);
+        key = {};
+    }
 }
 
 SDL_FPoint mouse_scale(const StainWindowSize& size, bool direct) {
@@ -287,13 +320,15 @@ void center_camera(const StainWindowSize& size) {
     auto& anchor = mouse.points[0];
     const float x = size.pixel_width / (2 * size.scale_x);
     const float y = size.pixel_height / (2 * size.scale_y);
-    camera.position.x += x - anchor.x;
-    camera.position.y += y - anchor.y;
+    camera.position.x += double(x) - anchor.x;
+    camera.position.y += double(y) - anchor.y;
     anchor.x = x;
     anchor.y = y;
 }
 
-void mouse_position(float x, float y, bool direct) {
+bool clamp_anchor(const StainWindowSize& size);
+
+void mouse_position(float x, float y, bool direct, SDL_MouseID which) {
     const auto size = stain_window_size();
     mouse.count = 1;
     mouse.scale = mouse_scale(size, direct);
@@ -302,10 +337,32 @@ void mouse_position(float x, float y, bool direct) {
     auto& p = mouse.points[0];
     if (camera.centered) center_camera(size);
     else if (!camera.window) {
-        p.x = x;
-        p.y = y;
+        // Queued relative events retain their device ID and SDL's
+        // clamped x/y. Keep the restored cursor until an absolute event.
+        if (cursor_restored && which && which != SDL_PEN_MOUSEID) clamp_anchor(size);
+        else {
+            cursor_restored = false;
+            p.x = x;
+            p.y = y;
+        }
     }
     p.pressure = mouse.buttons ? 1.f : 0.f;
+}
+
+// An SDL click may predate a resize. Round the inverse mapping to
+// recover integer window bounds without clipping valid subpixel clicks.
+bool clamp_anchor(const StainWindowSize& size) {
+    auto clamp = [](float position, float pixels, float scale) {
+        const float limit = std::round(pixels / scale);
+        return std::max(0.f, position < limit ? position : limit - 1);
+    };
+    auto& p = mouse.points[0];
+    float x = clamp(p.x, size.pixel_width, size.scale_x);
+    float y = clamp(p.y, size.pixel_height, size.scale_y);
+    if (p.x == x && p.y == y) return false;
+    p.x = x;
+    p.y = y;
+    return true;
 }
 
 void capture_camera(SDL_Window* window, bool centered) {
@@ -313,22 +370,24 @@ void capture_camera(SDL_Window* window, bool centered) {
     if (!SDL_SetWindowRelativeMouseMode(window, true)) return;
     camera.window = SDL_GetWindowID(window);
     camera.centered = centered;
+    const auto size = stain_window_size();
     auto& anchor = mouse.points[0];
+    if (!centered && clamp_anchor(size))
+        SDL_WarpMouseInWindow(window, anchor.x, anchor.y);
     camera.position = {anchor.x, anchor.y};
-    if (centered) center_camera(stain_window_size());
+    if (centered) center_camera(size);
 }
 
 void resize_camera() {
     if (!camera.window) return;
-    auto* window = SDL_GetWindowFromID(camera.window);
-    if (!window || SDL_GetKeyboardFocus() != window) return;
     const auto size = stain_window_size();
     auto& anchor = mouse.points[0];
     if (camera.centered) center_camera(size);
-    else {
-        anchor.x = std::clamp(anchor.x, 0.f, std::max(0.f, size.pixel_width / size.scale_x - 1));
-        anchor.y = std::clamp(anchor.y, 0.f, std::max(0.f, size.pixel_height / size.scale_y - 1));
-    }
+    else clamp_anchor(size);
+    // A release may already be queued before focus loss. Keep its
+    // coordinates valid, but only warp while this window has focus.
+    auto* window = SDL_GetWindowFromID(camera.window);
+    if (!window || SDL_GetKeyboardFocus() != window) return;
     // SDL can discard wheel and button releases when its cached pointer
     // remains outside a shrunken window. Update it while still captured.
     SDL_WarpMouseInWindow(window, anchor.x, anchor.y);
@@ -337,11 +396,14 @@ void resize_camera() {
 void release_camera(bool restore_cursor) {
     if (!camera.window) return;
     if (camera.centered) center_camera(stain_window_size());
+    else if (!restore_cursor) clamp_anchor(stain_window_size()); // Lost focus before resize.
     if (auto* window = SDL_GetWindowFromID(camera.window)) {
         // SDL restores the last warp position when leaving relative mode.
         // Never move the pointer after focus has passed to another window.
-        if (restore_cursor && SDL_GetKeyboardFocus() == window)
+        if (restore_cursor && SDL_GetKeyboardFocus() == window) {
             SDL_WarpMouseInWindow(window, mouse.points[0].x, mouse.points[0].y);
+            cursor_restored = true;
+        }
         SDL_SetWindowRelativeMouseMode(window, false);
     }
     camera = {};
@@ -363,7 +425,7 @@ void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     }
     if (down) mouse.buttons |= button;
     else mouse.buttons &= ~button;
-    mouse_position(e.x, e.y, direct != nullptr);
+    mouse_position(e.x, e.y, direct != nullptr, e.which);
     if (direct) {
         if (e.button == SDL_BUTTON_RIGHT && !camera.centered) {
             if (down) capture_camera(SDL_GetWindowFromID(e.windowID), false);
@@ -422,7 +484,8 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
 void stain_input_camera(bool locked_center) {
     // The native also reports some right drags as center locks. Preserve
     // the drag's anchor until button-up and then follow the next poll.
-    if (mouse.buttons & 2) return;
+    // Keep GameActivity gestures absolute until their final release.
+    if ((mouse.buttons & 2) || (mouse.buttons && !mouse_direct)) return;
     if (locked_center && !camera.window) capture_camera(SDL_GetKeyboardFocus(), true);
     if (!locked_center) release_camera(true);
 }
@@ -436,6 +499,9 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_KEY_UP:
         keyboard(target, event.key, ime_consumed);
         break;
+    case SDL_EVENT_KEYBOARD_REMOVED:
+        if (event.kdevice.which) cancel_keys(target, event.kdevice.which);
+        break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         mouse_button(target, event.button);
@@ -444,7 +510,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         const auto& m = event.motion;
         if (m.which == SDL_TOUCH_MOUSEID) return;
         const auto* api = target.pointer();
-        mouse_position(m.x, m.y, api != nullptr);
+        mouse_position(m.x, m.y, api != nullptr, m.which);
         // Captured drags may leave the window. Preserve SDL's signed deltas
         // independently of changes to the absolute position or surface size.
         const float dx = m.xrel * mouse.scale.x, dy = m.yrel * mouse.scale.y;
@@ -455,7 +521,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
                 // addition to their delta. SDL's absolute x/y stop at edges.
                 camera.position.x += m.xrel;
                 camera.position.y += m.yrel;
-                p = {camera.position.x * mouse.scale.x, camera.position.y * mouse.scale.y};
+                p = {float(camera.position.x * mouse.scale.x), float(camera.position.y * mouse.scale.y)};
             }
             api->move(stain_env(), api->input, p.x, p.y, dx, dy);
             return;
@@ -468,7 +534,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         if (w.which == SDL_TOUCH_MOUSEID) return;
         float sign = w.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f;
         const auto* api = target.pointer();
-        mouse_position(w.mouse_x, w.mouse_y, api != nullptr);
+        mouse_position(w.mouse_x, w.mouse_y, api != nullptr, w.which);
         if (api) {
             const auto p = mouse.position(0);
             if (w.y) api->wheel(stain_env(), api->input, p.x, p.y, w.y * sign);
@@ -491,11 +557,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_DESTROYED:
         release_camera(false);
-        modifiers = 0;
-        for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) {
-            if (keys[i].held) target.key(SDL_Scancode(i), false, 0, true);
-            keys[i] = {};
-        }
+        cancel_keys(target);
         if (mouse.buttons) {
             const auto* api = target.pointer();
             mouse.scale = mouse_scale(stain_window_size(), api != nullptr);
@@ -511,6 +573,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
             target.motion(touch, Cancel);
         }
         mouse = touch = {};
+        cursor_restored = false;
         break;
     }
 }

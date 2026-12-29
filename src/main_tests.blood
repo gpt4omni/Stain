@@ -123,10 +123,11 @@ test "frame targets and scale can be combined in either order" {
     for command in ["play", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--fps", "30"])
         assert valid([command.clone(), "--fps", "2000", "--scale", "25"])
+        assert valid([command.clone(), "--fps", "4000"])
         assert valid([command.clone(), "--scale", "85", "--fps", "400"])
         assert !valid([command.clone(), "--fps", "60", "--fps", "120"])
         assert !valid([command.clone(), "--fps", "60", "--scale"])
-        for value in ["", "0", "29", "2001", "060", "-60", "+60", "60.0", "60 ", "18446744073709551691"] {
+        for value in ["", "0", "29", "4001", "060", "-60", "+60", "60.0", "60 ", "18446744073709551691"] {
             assert !valid([command.clone(), "--fps", value.clone()])
         }
     }

@@ -81,7 +81,7 @@ struct FileView {
     std::shared_ptr<const std::string> settings;
 };
 
-bool view(const char* path,FileView& bytes) {
+bool view(const char* path,FileView& bytes,bool metadata_only=false) {
     std::string_view p(path);
     if(preferences.active() && p.ends_with("GlobalBasicSettings_13.xml")) {
         bytes.settings = preferences.view(settings_path(path).c_str());
@@ -91,7 +91,7 @@ bool view(const char* path,FileView& bytes) {
             return true;
         }
     }
-    auto base = &bytes.data;
+    auto base = metadata_only ? nullptr : &bytes.data;
     auto n = &bytes.size;
     // The runtime starts in files/. These exact names refer to one APK asset.
     if(p=="exe/cacert.pem" || p=="./exe/cacert.pem") {
@@ -126,14 +126,25 @@ bool view(const char* path,FileView& bytes) {
         stain::join::note(stain::join::AssetNormalized,before.attempt);
     return true;
 }
-int asset_fd(const void* base,size_t n) {
+int asset_fd(const void* base,size_t n,int flags=O_RDONLY) {
     int fd=memfd_create("stain-asset",MFD_CLOEXEC);
     if(fd<0) return -1;
-    if(write(fd,base,n)!=ssize_t(n)) { close(fd); return -1; }
+    for(size_t pos=0;pos<n;) {
+        auto count=write(fd,static_cast<const char*>(base)+pos,n-pos);
+        if(count<0 && errno==EINTR) continue;
+        if(count<=0) {
+            int error=count<0 ? errno : EIO;
+            close(fd);
+            errno=error;
+            return -1;
+        }
+        pos+=count;
+    }
     // A memfd starts read-write. Reopen at offset zero with the requested access.
     char path[64];
     std::snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);
-    int reader=open(path,O_RDONLY|O_CLOEXEC);
+    // O_NOFOLLOW applies to the original name. This link is internal.
+    int reader=open(path,O_RDONLY|O_CLOEXEC|(flags&(O_PATH|O_NONBLOCK)));
     close(fd);
     return reader;
 }
@@ -146,7 +157,8 @@ int guest_open(const char* path,int flags,...) {
         va_end(ap);
     }
     FileView bytes;
-    if(!(flags&(O_WRONLY|O_RDWR|O_CREAT|O_DIRECTORY)) && view(path,bytes)) return asset_fd(bytes.data,bytes.size);
+    if(!(flags&(O_WRONLY|O_RDWR|O_CREAT|O_DIRECTORY)) && view(path,bytes))
+        return asset_fd(bytes.data,bytes.size,flags);
     return open(path_of(path).c_str(),flags,mode);
 }
 int open2(const char* path,int flags){
@@ -166,7 +178,7 @@ FILE* guest_fopen(const char* path,const char* mode) {
 }
 bool asset_stat(const char* p,struct stat* st) {
     FileView bytes;
-    if(!view(p,bytes)) return false;
+    if(!view(p,bytes,true)) return false;
     *st={}; st->st_mode=S_IFREG|0444; st->st_size=bytes.size; st->st_nlink=1;
     return true;
 }
@@ -181,8 +193,9 @@ int guest_rename(const char* from,const char* to){
     return preferences.commit(settings_path(from).c_str(),settings_path(to).c_str());
 }
 int guest_access(const char* p,int mode){
+    if(mode&~(R_OK|W_OK|X_OK)) { errno=EINVAL; return -1; }
     FileView bytes;
-    if(!(mode&(W_OK|X_OK)) && view(p,bytes))return 0;
+    if(!(mode&(W_OK|X_OK)) && view(p,bytes,true))return 0;
     return access(path_of(p).c_str(),mode);
 }
 ssize_t link_chk(const char* path,char* buf,size_t n,size_t cap){
@@ -239,7 +252,9 @@ void* stain_resolve(const char*,const char* name){
     FN(AConfiguration_getSdkVersion,config_sdk); FN(android_get_device_api_level,device_sdk);
     FN(AConfiguration_getScreenSize,Config::size_class); FN(AConfiguration_getDensity,Config::density);
     FN(open,guest_open); FN(__open_2,open2); FN(fopen,guest_fopen);
-    if(preferences.active()) { FN(rename,guest_rename); }
+    // Android paths need the same translation on save as on open, even
+    // when the in-game limit matches the launch target.
+    FN(rename,guest_rename);
     FN(mkdir,guest_mkdir); FN(access,guest_access); FN(stat,guest_stat);
     FN(lstat,guest_lstat); FN(__readlink_chk,link_chk);
 #undef FN

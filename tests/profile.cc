@@ -37,6 +37,12 @@ double number(json_object* object, const char* key) {
     return json_object_get_double(value);
 }
 
+void check_budget(json_object* report, uint64_t excess, uint64_t spare, uint64_t beyond_twice) {
+    assert(number(report, "frame_excess_us") == excess);
+    assert(number(report, "frame_spare_us") == spare);
+    assert(number(report, "frame_excess_twice_us") == beyond_twice);
+}
+
 void check_interval(json_object* report, uint64_t presents, uint64_t total) {
     auto wall = number(report, "interval_ms");
     assert(wall > 0 && number(report, "elapsed_ms") >= wall);
@@ -88,10 +94,15 @@ int main() {
     std::ifstream file(path);
     auto first = row(file);
     check_interval(first.get(), 0, 0);
+    assert(!field(first.get(), "display_backend"));
+    assert(!field(first.get(), "applied_scale_pct"));
+    assert(!number(first.get(), "logical_width") && !number(first.get(), "output_height"));
     assert(!field(first.get(), "first_present_ms") && !field(first.get(), "join_duration_ms"));
     assert(!field(first.get(), "p50_ms") && !field(first.get(), "p95_ms") &&
            !field(first.get(), "p99_ms") && !field(first.get(), "max_ms"));
+    assert(!field(first.get(), "present_age_ms") && !field(first.get(), "max_frame_end_ms"));
     assert(!number(first.get(), "frames_over_target") && !number(first.get(), "frames_over_60hz"));
+    check_budget(first.get(), 0, 0, 0);
     auto stages = field(first.get(), "stages");
     for (auto name : {"tick", "asset_hit", "load"}) {
         assert(!number(field(stages, name), "count"));
@@ -130,16 +141,27 @@ int main() {
         }
     }).join();
     Snapshot snapshot{101, 0.25, 1920, 1080, "game", true, "loaded", 73};
+    snapshot.logical_width = 1280;
+    snapshot.logical_height = 720;
+    snapshot.output_width = 2560;
+    snapshot.output_height = 1440;
+    snapshot.applied_scale_pct = 75;
+    set_display(Backend::Wayland);
     publish(snapshot);
     auto game = row(file);
+    assert(std::string(json_object_get_string(field(game.get(), "display_backend"))) == "wayland");
     check_interval(game.get(), 101, 101);
     assert(number(game.get(), "first_present_ms") == .25 && number(game.get(), "join_duration_ms") == 73);
     assert(number(game.get(), "render_width") == 1920 && number(game.get(), "render_height") == 1080);
+    assert(number(game.get(), "logical_width") == 1280 && number(game.get(), "logical_height") == 720);
+    assert(number(game.get(), "output_width") == 2560 && number(game.get(), "output_height") == 1440);
+    assert(number(game.get(), "applied_scale_pct") == 75);
     assert(json_object_get_boolean(field(game.get(), "game_loaded")));
     assert(number(game.get(), "frame_count") == 100 && number(game.get(), "buffer_mismatches") == 1);
     assert(number(game.get(), "p50_ms") == 50 && number(game.get(), "p95_ms") == 95);
     assert(number(game.get(), "p99_ms") == 99 && number(game.get(), "max_ms") == 100);
     assert(number(game.get(), "frames_over_target") == 98 && number(game.get(), "frames_over_60hz") == 84);
+    check_budget(game.get(), 4842866, 1166, 4640064);
     stages = field(game.get(), "stages");
     assert(number(field(stages, "fence_wait"), "ns") == 57);
     auto present = field(stages, "present");
@@ -153,11 +175,18 @@ int main() {
 
     ++snapshot.total_frames;
     assert(cut(true));
+    set_display(Backend::X11);
+    snapshot.output_width = snapshot.render_width;
+    snapshot.output_height = snapshot.render_height;
+    snapshot.applied_scale_pct = 100;
     publish(snapshot);
     auto next = row(file);
+    assert(std::string(json_object_get_string(field(next.get(), "display_backend"))) == "x11");
     check_interval(next.get(), 1, 102);
+    assert(number(next.get(), "applied_scale_pct") == 100 && number(next.get(), "output_width") == 1920);
     assert(number(next.get(), "frame_count") == 1 && number(next.get(), "p50_ms") == 1.234);
     assert(number(next.get(), "buffer_mismatches") == 0);
+    check_budget(next.get(), 0, 849, 0);
     stages = field(next.get(), "stages");
     assert(!number(field(stages, "present"), "count") && !number(field(stages, "mapped"), "units"));
     assert(number(field(stages, "join"), "count") == 1 && number(field(stages, "join"), "ns") == 73);
@@ -166,16 +195,21 @@ int main() {
     assert(number(poll, "count") == 65 && number(poll, "timed_count") == 2);
     assert(!number(field(stages, "fence_wait"), "count"));
 
-    for (unsigned i = 0; i < 4999; ++i) interval(4200);
-    interval(1000000);
-    snapshot.total_frames += 5000;
+    for (unsigned i = 0; i < 8999; ++i) interval(4200);
+    snapshot.last_present = std::chrono::steady_clock::now();
+    interval(1000000, snapshot.last_present);
+    snapshot.total_frames += 9000;
     assert(cut(true));
     publish(snapshot);
     auto overflow = row(file);
-    check_interval(overflow.get(), 5000, 5102);
-    assert(number(overflow.get(), "frame_count") + number(overflow.get(), "frame_overflow") == 5000);
+    check_interval(overflow.get(), 9000, 9102);
+    assert(number(overflow.get(), "frame_count") == 8192);
+    assert(number(overflow.get(), "frame_overflow") == 808);
     assert(number(overflow.get(), "max_ms") == 1000);
-    assert(number(overflow.get(), "frames_over_target") == 5000);
+    assert(std::abs(number(overflow.get(), "max_frame_end_ms") +
+                    number(overflow.get(), "present_age_ms") - number(overflow.get(), "elapsed_ms")) < .000002);
+    assert(number(overflow.get(), "frames_over_target") == 9000);
+    check_budget(overflow.get(), 20048800, 0, 1301800);
     assert(number(overflow.get(), "frames_over_60hz") == 1);
 
     for (auto us : {2083, 2084, 16667, 16668}) interval(us);
@@ -184,6 +218,22 @@ int main() {
     publish(snapshot);
     auto edges = row(file);
     assert(number(edges.get(), "frames_over_target") == 3 && number(edges.get(), "frames_over_60hz") == 1);
+    check_budget(edges.get(), 29170, 0, 25003);
+    assert(!field(edges.get(), "max_frame_end_ms"));
+    auto first_end = std::chrono::steady_clock::now();
+    interval(300, first_end);
+    snapshot.last_present = std::chrono::steady_clock::now();
+    interval(300, snapshot.last_present);
+    snapshot.total_frames += 2;
+    assert(cut(true));
+    publish(snapshot);
+    auto tied = row(file);
+    assert(number(tied.get(), "max_frame_end_ms") <= number(tied.get(), "elapsed_ms"));
+    assert(cut(true));
+    publish(snapshot);
+    auto empty = row(file);
+    assert(!field(empty.get(), "max_frame_end_ms") && number(empty.get(), "present_age_ms") >= 0);
+    check_budget(empty.get(), 0, 0, 0);
     assert(file.peek() == EOF);
     fs::remove(path);
     assert(fs::remove(dir));

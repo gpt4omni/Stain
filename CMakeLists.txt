@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Stain VERSION 0.3.0 LANGUAGES C CXX)
+project(Stain VERSION 0.4.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -36,8 +36,8 @@ target_link_libraries(stain_display PRIVATE platform PkgConfig::WAYLAND_EGL stai
 add_library(stain_session STATIC host/session.cc host/session_data.cc host/keyring.cc)
 target_link_libraries(stain_session PRIVATE platform PkgConfig::SESSION)
 add_executable(stain-runtime host/main.cc host/platform.cc host/preferences.cc host/assets.cc host/texture.cc
-    host/activity.cc host/audio.cc host/bionic.cc host/looper.cc host/jni_vm.cc host/ime.cc host/java.cc
-    host/input.cc host/frames.cc host/connectivity.cc)
+    host/activity.cc host/audio.cc host/audio_device.cc host/bionic.cc host/looper.cc host/jni_vm.cc host/ime.cc host/java.cc
+    host/input.cc host/frames.cc host/connectivity.cc host/fmod.cc)
 target_link_libraries(stain-runtime PRIVATE platform stain_loader stain_display stain_session stain_blood)
 if(BUILD_TESTING)
     # Run explicitly on an idle machine. Timing is never a CTest gate.
@@ -75,9 +75,13 @@ if(BUILD_TESTING)
     stain_test(ime tests/ime.cc host/ime.cc host/jni_vm.cc)
     stain_test(activity tests/activity.cc host/activity.cc host/looper.cc host/jni_vm.cc host/ime.cc)
     target_link_libraries(activity PRIVATE stain_session)
-    stain_test(audio tests/test_audio.cc host/audio.cc)
+    stain_test(audio tests/test_audio.cc host/audio.cc host/audio_device.cc)
+    target_link_options(audio PRIVATE -Wl,--wrap=SDL_OpenAudioDeviceStream)
     stain_test(input tests/test_input.cc host/input.cc)
-    stain_test(java_adapter tests/java.cc host/java.cc host/jni_vm.cc host/ime.cc)
+    stain_test(java_adapter tests/java.cc host/java.cc host/jni_vm.cc host/ime.cc
+        host/fmod.cc host/audio_device.cc)
+    target_link_options(java_adapter PRIVATE -Wl,--wrap=SDL_PutAudioStreamData
+        -Wl,--wrap=SDL_OpenAudioDeviceStream)
     target_link_libraries(java_adapter PRIVATE stain_session stain_blood)
     stain_test(session tests/session.cc host/jni_vm.cc)
     target_link_libraries(session PRIVATE stain_session)

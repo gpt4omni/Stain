@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,7 @@ class Launcher(unittest.TestCase):
         self.assertFalse(self.config.parent.exists())
 
     def test_round_trip(self):
+        self.assertEqual(launcher.FPS_TARGETS[-1], 4000)
         program = "/path with spaces/stain"
         for scale in (launcher.MIN_SCALE, 75, 100):
             for fps in launcher.FPS_TARGETS:
@@ -90,7 +92,14 @@ class Launcher(unittest.TestCase):
             self.assertFalse(launcher.needs_download(program))
             (self.home / "verify-android").mkdir()
             self.assertTrue(launcher.needs_download(program))
-            (self.home / "stain/packages/current").mkdir(parents=True)
+            current = self.home / "stain/packages/current"
+            current.parent.mkdir(parents=True)
+            current.symlink_to("builds/123")
+            self.assertTrue(launcher.needs_download(program))
+            (current.parent / "builds/123").mkdir(parents=True)
+            for name in ("verified.txt", "base.apk", "libroblox.so"):
+                self.assertTrue(launcher.needs_download(program))
+                (current / name).write_text("placeholder")
             self.assertFalse(launcher.needs_download(program))
 
     @unittest.skipUnless(shutil.which("xvfb-run") and shutil.which("xauth"), "needs Xvfb and xauth")
@@ -131,7 +140,7 @@ def exercise_window():
             child = child.get_next_sibling()
 
     def interact():
-        from gi.repository import Gtk
+        from gi.repository import Gdk, Gtk
 
         app = Gtk.Application.get_default()
         try:
@@ -144,13 +153,50 @@ def exercise_window():
             assert not feedback.get_visible()
             controls = {w.get_text(): w.get_mnemonic_widget() for w in widgets(window.get_child())
                         if isinstance(w, Gtk.Label) and w.get_mnemonic_widget()}
+            hero = next(w for w in widgets(window.get_child()) if isinstance(w, Gtk.Picture))
+            assert hero.get_paintable() and hero.get_alternative_text() == "Stain"
+
+            def summary():
+                return [w.get_text() for w in widgets(window.get_child())
+                        if isinstance(w, Gtk.Label) and w.has_css_class("stat") and w.get_mapped()]
+
+            assert summary() == ["In-game", "100%", "Off"]
             assert window.get_default_widget() == controls["Open"]
+            keyboard = next(c for c in window.observe_controllers()
+                            if isinstance(c, Gtk.EventControllerKey)
+                            and c.get_propagation_phase() == Gtk.PropagationPhase.CAPTURE)
+            # Activation repeats on a new page must await a release.
+            key = Gdk.KEY_Return, 36, Gdk.ModifierType(0)
+            assert not keyboard.emit("key-pressed", *key)
             controls["Settings"].emit("clicked")
+            assert keyboard.emit("key-pressed", *key)
+            keyboard.emit("key-released", *key)
+            assert not keyboard.emit("key-pressed", *key)
+            keyboard.emit("key-released", *key)
+            for _ in range(2):
+                assert not keyboard.emit("key-pressed", Gdk.KEY_Left, 113, Gdk.ModifierType(0))
+            # Queued keyboard activations can arrive after switching pages.
+            with patch.object(os, "execve") as launch:
+                controls["Open"].emit("clicked")
+                launch.assert_not_called()
             controls["Render scale"].set_value(80)
             controls["Cancel"].emit("clicked")
+            controls["Save"].emit("clicked")
             assert not launcher.settings_path().exists()
+            assert summary() == ["In-game", "100%", "Off"]
             controls["Settings"].emit("clicked")
             assert controls["Render scale"].get_value() == 100
+            # Deliver a keyboard activation after canceling and reopening.
+            # Split the two signals explicitly to avoid a timing-dependent test.
+            save = controls["Save"]
+            pause = save.connect("activate", lambda b: b.stop_emission_by_name("activate"))
+            save.activate()
+            save.disconnect(pause)
+            controls["Cancel"].emit("clicked")
+            controls["Settings"].emit("clicked")
+            save.emit("clicked")
+            assert not launcher.settings_path().exists()
+            assert window.get_default_widget() == save
             controls["Render scale"].set_value(75)
             controls["FPS target"].set_selected(launcher.FPS_TARGETS.index(2000))
             controls["Performance data"].set_selected(launcher.MODES.index("profile"))
@@ -159,8 +205,18 @@ def exercise_window():
             assert feedback.get_visible() and "save settings" in feedback.get_text()
             assert window.get_default_widget() == controls["Save"]
             assert not launcher.settings_path().exists()
-            controls["Save"].emit("clicked")
+            # Double-clicking Save must not click Open in the same spot.
+            stack = window.get_child().get_first_child()
+            clicks = next(c for c in stack.observe_controllers() if isinstance(c, Gtk.GestureClick))
+            with patch.object(clicks, "set_state") as claim:
+                clicks.emit("pressed", 1, 100, 100)
+                controls["Save"].emit("clicked")
+                clicks.emit("pressed", 2, 100, 100)
+                claim.assert_called_once_with(Gtk.EventSequenceState.CLAIMED)
+                clicks.emit("pressed", 1, 200, 100)
+                claim.assert_called_once()
             assert not feedback.get_visible()
+            assert summary() == ["2,000 FPS", "75%", "Detailed profile"]
             assert window.get_default_widget() == controls["Open"]
             with patch.object(os, "execve", side_effect=FileNotFoundError) as attempt:
                 controls["Open"].emit("clicked")
@@ -169,17 +225,54 @@ def exercise_window():
             assert feedback.get_visible() and "open Stain" in feedback.get_text()
             assert not (Path.home() / "arguments").exists()
             (Path.home() / "verify-android").mkdir()
+            with patch.object(subprocess, "Popen", side_effect=PermissionError):
+                controls["Open"].emit("clicked")
+            assert feedback.get_visible() and "start the installer" in feedback.get_text()
+            assert controls["Open"].get_sensitive() and controls["Settings"].get_sensitive()
             with patch.object(subprocess, "Popen") as spawn, patch.object(GLib, "timeout_add") as timer:
-                spawn.return_value.poll.side_effect = [None, 1, 0]
+                spawn.return_value.poll.side_effect = [None, 1]
                 controls["Open"].emit("clicked")
                 check_sync = timer.call_args.args[1]
                 assert spawn.call_args.args[0] == [str(program), "sync"]
                 assert check_sync() and not controls["Open"].get_sensitive()
+                controls["Open"].emit("clicked")
+                controls["Settings"].emit("clicked")
+                spawn.assert_called_once()
+                timer.assert_called_once()
+                assert summary() == ["Downloading and verifying Roblox…"]
+                assert any(w.get_accessible_role() == Gtk.AccessibleRole.STATUS and w.get_mapped()
+                           for w in widgets(window.get_child()))
                 assert not check_sync() and controls["Open"].get_sensitive()
+                assert summary() == ["2,000 FPS", "75%", "Detailed profile"]
                 assert feedback.get_visible() and "retry" in feedback.get_text()
                 controls["Open"].emit("clicked")
                 assert not feedback.get_visible()
-            # The successful retry replaces the launcher with the fake player.
+                # A completed sync may still have a pending poll when the
+                # user closes the launcher and immediately reopens it.
+                spawn.return_value.poll.side_effect = None
+                spawn.return_value.poll.return_value = 0
+                check_sync = timer.call_args.args[1]
+                with patch.object(os, "execve") as launch:
+                    window.close()
+                    app.activate()
+                    reopened = app.get_active_window()
+                    assert reopened is not window
+                    assert not check_sync()
+                    # GTK can detach a window without a close request.
+                    # Cancel only its own running install, exactly once.
+                    spawn.return_value.poll.return_value = None
+                    reopened.get_default_widget().emit("clicked")
+                    check_sync = timer.call_args.args[1]
+                    with patch.object(os, "killpg") as stop:
+                        reopened.destroy()
+                        app.activate()
+                        reopened = app.get_active_window()
+                        stop.assert_called_once_with(spawn.return_value.pid, signal.SIGTERM)
+                    spawn.return_value.poll.return_value = 0
+                    assert not check_sync()
+                    launch.assert_not_called()
+                reopened.get_default_widget().emit("clicked")
+            # An explicit Open in the new window replaces it with the fake player.
             timer.call_args.args[1]()
         finally:
             # Only a successful exec reaches the fake player's exit code.

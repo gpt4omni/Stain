@@ -1,6 +1,7 @@
 #include "activity.h"
 #include "profile.h"
 #include "assets.h"
+#include "audio_device.h"
 #include "display.h"
 #include "java.h"
 #include "jni_vm.h"
@@ -126,6 +127,7 @@ int run(int argc,char** argv){
     int w=1280,h=720;
     auto window=stain_display(&w,&h);
     if(!window){fputs("stain: window creation failed\n",stderr);return 1;}
+    stain::audio::init();
     auto refresh = stain_display_refresh_rate();
     stain_looper_set_refresh_rate(refresh);
     stain_configure(files.c_str());

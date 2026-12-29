@@ -4,6 +4,7 @@
 
 #include <barrier>
 #include <cassert>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -78,9 +79,10 @@ int main() {
     auto raw = open_asset(manager, sky, 3);
     assert(raw && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
     stain_assets_set_etc1_fallback(true);
+    size_t n = 0;
+    assert(stain_asset_view(sky, nullptr, &n) && n == sizeof(texture));
     auto converted = open_asset(manager, sky, 3);
     const void* data = nullptr;
-    size_t n = 0;
     assert(stain_asset_view(sky, &data, &n) && n == sizeof(texture));
     assert(converted && buffer(converted) == data && buffer(raw) != data);
     assert(static_cast<const uint8_t*>(data)[28] == 0xf0);
@@ -121,6 +123,25 @@ int main() {
     auto check = lookup<int(const char*, int)>("access");
     using Stat = int(const char*, struct stat*);
     auto info = lookup<Stat>("stat"), link_info = lookup<Stat>("lstat");
+    stain_assets_set_etc1_fallback(true);
+    struct stat tex{};
+    const char* sky_path = "assets/android/textures/sky/test.tex";
+    assert(check(sky_path, R_OK) == 0 && info(sky_path, &tex) == 0);
+    assert(tex.st_size == sizeof(texture) && link_info(sky_path, &tex) == 0);
+    stain_assets_set_etc1_fallback(false);
+    // Metadata-only descriptors cannot read. A relative asset is a regular
+    // file even though its internal descriptor is reopened through procfs.
+    auto checked_open = lookup<int(const char*, int)>("__open_2");
+    int handle = checked_open(sky_path, O_PATH | O_NOFOLLOW);
+    assert(handle >= 0 && fstat(handle, &tex) == 0 && S_ISREG(tex.st_mode));
+    assert(tex.st_size == sizeof(texture) && (fcntl(handle, F_GETFL) & O_PATH));
+    char ignored;
+    assert(read(handle, &ignored, 1) == -1 && errno == EBADF && close(handle) == 0);
+    handle = open_file(sky_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    assert(handle >= 0 && (fcntl(handle, F_GETFL) & O_NONBLOCK));
+    assert(fcntl(handle, F_GETFD) == FD_CLOEXEC && close(handle) == 0);
+    assert(check(sky_path, R_OK | 8) == -1 && errno == EINVAL);
+
     // Ordinary host names and both Android aliases select the same file.
     std::ofstream("local.txt") << "local";
     struct stat local{}, mapped{};
@@ -245,6 +266,23 @@ int main() {
     assert(info(relative.c_str(), &st) == -1);
     assert(info("./exe/cacert.pem", &st) == 0 && st.st_size == 5);
     assert(info("exe/cacert.pem", &st) == 0 && st.st_size == 5);
+
+    // When the saved cap already matches, Android aliases still need
+    // translation from the temporary file through the atomic rename.
+    std::ofstream(files / relative) << settings("144", volume);
+    stain_configure(files.c_str());
+    rename_file = lookup<int(const char*, const char*)>("rename");
+    for (auto path : {"/data/data/com.roblox.client/files" / relative,
+                      "/data/user/0/com.roblox.client/files" / relative}) {
+        const auto pending = path.string() + ".RBX01234567";
+        const auto xml = settings("144", ++volume);
+        int fd = open_file(pending.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        assert(fd >= 0 && write(fd, xml.data(), xml.size()) == ssize_t(xml.size()) && close(fd) == 0);
+        assert(rename_file(pending.c_str(), path.c_str()) == 0);
+        std::string saved;
+        std::getline(std::ifstream(files / relative), saved);
+        assert(saved == xml);
+    }
     fs::current_path(original);
     fs::remove_all(root);
 }

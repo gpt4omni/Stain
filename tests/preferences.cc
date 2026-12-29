@@ -22,9 +22,10 @@ static std::string read(const fs::path& file) {
 }
 
 int main() {
-    for (auto s : {"", "0", "060", " 90", "30.0", "-1", "29", "2001", "3000000000000", "999 "})
+    for (auto s : {"", "0", "060", " 90", "30.0", "-1", "29", "4001", "3000000000000", "999 "})
         assert(parse(s) == 0);
     assert(parse("30") == 30 && parse("2000") == 2000 && parse("144") == 144);
+    assert(parse("4000") == 4000);
     char scratch[] = "/tmp/stain-prefs-XXXXXX";
     assert(mkdtemp(scratch));
     fs::path root(scratch);

@@ -15,24 +15,44 @@ using namespace std::literals;
 constexpr auto tag = R"(<int name="FramerateCap">)"sv;
 constexpr auto fresh = R"(<roblox version="4"><Item class="UserGameSettings"><Properties><int name="FramerateCap">-1</int></Properties></Item></roblox>)"sv;
 
+template <class Operation>
+auto retry(Operation op) {
+    auto result = op();
+    while (result < 0 && errno == EINTR) result = op();
+    return result;
+}
+
 struct File {
     int fd;
+    File(const char* path, int mode) : fd(retry([&] {
+        return open(path, mode | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    })) {}
     ~File() { if (fd >= 0) close(fd); }
 
     bool read(std::string& text) const {
         struct stat st{};
-        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        if (retry([&] { return fstat(fd, &st); }) || !S_ISREG(st.st_mode) ||
+            st.st_uid != geteuid() || st.st_nlink != 1 ||
             st.st_size <= 0 || st.st_size > 256 * 1024) return false;
         text.resize(st.st_size);
-        return pread(fd, text.data(), text.size(), 0) == st.st_size;
+        for (size_t pos = 0; pos < text.size();) {
+            auto count = retry([&] { return pread(fd, text.data() + pos, text.size() - pos, pos); });
+            if (count <= 0) return false;
+            pos += count;
+        }
+        return true;
     }
 
-    bool write_tail(std::string_view text, size_t pos) const {
-        const ssize_t size = text.size() - pos;
-        const auto written = pwrite(fd, text.data() + pos, size, pos);
-        if (written < 0) return false;
-        if (written != size) { errno = EIO; return false; }
-        return !ftruncate(fd, text.size());
+    bool write_tail(std::string_view text, size_t pos, size_t old_size) const {
+        while (pos < text.size()) {
+            auto count = retry([&] { return pwrite(fd, text.data() + pos, text.size() - pos, pos); });
+            if (count < 0) return false;
+            if (count == 0) { errno = EIO; return false; }
+            pos += count;
+        }
+        // A complete pwrite already extends a file. Only a shorter
+        // replacement can leave bytes from the preceding generation.
+        return text.size() >= old_size || !retry([&] { return ftruncate(fd, text.size()); });
     }
 };
 
@@ -55,7 +75,7 @@ void Preferences::configure(const std::filesystem::path& files, unsigned fps) {
     if (!fps) return;
     file = files / "appData/GlobalBasicSettings_13.xml";
     std::string text;
-    File settings{open(file.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+    File settings(file.c_str(), O_RDONLY);
     if (settings.fd < 0 && errno == ENOENT) text = fresh;
     else if (!settings.read(text)) text.clear();
     const auto current = cap(text);
@@ -85,7 +105,7 @@ int Preferences::commit(const char* from, const char* to) {
     if (!suffix.starts_with(".RBX") || suffix.find('/') != suffix.npos) return std::rename(from, to);
 
     std::lock_guard guard(mutex);
-    File pending{open(from, O_RDWR | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)};
+    File pending(from, O_RDWR);
     if (pending.fd < 0) return -1;
     auto next = std::make_shared<std::string>();
     if (!pending.read(*next)) { errno = EIO; return -1; }
@@ -94,10 +114,10 @@ int Preferences::commit(const char* from, const char* to) {
         const auto pos = value.data() - next->data();
         auto text = *next;
         text.replace(pos, value.size(), original);
-        if (!pending.write_tail(text, pos) || std::rename(from, to)) {
+        if (!pending.write_tail(text, pos, next->size()) || std::rename(from, to)) {
             // Keep a retry from mistaking the restored cap for a menu change.
             const int error = errno;
-            pending.write_tail(*next, pos);
+            pending.write_tail(*next, pos, text.size());
             errno = error;
             return -1;
         }

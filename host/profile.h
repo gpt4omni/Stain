@@ -73,11 +73,19 @@ struct Snapshot {
     bool game_loaded{};
     const char* join_status = "unknown";
     std::optional<uint64_t> join_duration_ms;
+    uint64_t vulkan_presents{}, egl_presents{};
+    std::chrono::steady_clock::time_point last_present{};
+    int output_width{}, output_height{};
+    int logical_width{}, logical_height{};
+    int applied_scale_pct{};
 };
 
 void start(const char* build_code);
+// The UI thread selects the native window backend and publishes the report.
+enum class Backend { Unknown, Wayland, X11 };
+void set_display(Backend);
 // The frame meter serializes these three operations under its sampling lock.
-void interval(uint32_t us) noexcept;
+void interval(uint32_t us, std::chrono::steady_clock::time_point completion = {}) noexcept;
 void buffer_mismatch() noexcept;
 bool cut(bool finish) noexcept;
 // Only the UI thread publishes, outside the sampling lock. Profile rows

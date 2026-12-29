@@ -1,5 +1,6 @@
 #include "texture.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -55,6 +56,9 @@ int main() {
     // endpoints, then the lower BC1 index when assigning selectors.
     expect({0xa5,0x86,0x8f,0x20,0x1f,0x6d,0xb9,0x34}, {0xd3,0xbc,0xfe,0x4a,0x50,0x50,0x50,0x50});
     expect({0x2a,0x2a,0x2a,0x96,0x78,0xfa,0xef,0x66}, {0x51,0x8c,0,0,0xc7,0x45,0x46,0x15});
+    // Only the bottom-right texel uses the darker endpoint. Its mask
+    // has just bit 30 set, the last possible row-major tie breaker.
+    expect({0x88,0x88,0x88,0xfc,0x80,0,0x80,0}, {0xb6,0xb5,0,0,0,0,0,0x40});
     // Partial blocks replicate both the last column and the last row.
     expect({0x33,0x74,0x29,0x0c,0x39,0x3c,0xbb,0x9c}, {0x78,0x5b,0x63,0x2b,0xf5,5,5,5}, 3, 2);
 
@@ -86,6 +90,27 @@ int main() {
     assert(converted[76] == 8 && converted[88] == 8);
     assert(converted[80] == 0 && converted[92] == 0);
 
+    // Every partial block uses only visible selectors. Change both ETC1
+    // planes outside the image, then check the replicated BC1 edges.
+    for (uint8_t mode = 0; mode < 4; ++mode) {
+        Block source{0x33,0x74,0x29,uint8_t(0x0c | mode),0x39,0x3c,0xbb,0x9c};
+        for (unsigned w = 1; w <= 4; ++w) for (unsigned h = 1; h <= 4; ++h) {
+            auto altered = source;
+            for (unsigned x = 0; x < 4; ++x) for (unsigned y = 0; y < 4; ++y) {
+                if (x < w && y < h) continue;
+                unsigned i = 4 * x + y;
+                altered[5 - i / 8] ^= 1 << (i % 8);
+                altered[7 - i / 8] ^= 1 << (i % 8);
+            }
+            auto a = stain::etc1_to_bc1(image(source, w, h));
+            auto b = stain::etc1_to_bc1(image(altered, w, h));
+            assert(a && b && !std::memcmp(a.get() + 68, b.get() + 68, 8));
+            auto index = [&](unsigned x, unsigned y) { return (a[72 + y] >> (2 * x)) & 3; };
+            for (unsigned y = 0; y < 4; ++y) for (unsigned x = 0; x < 4; ++x)
+                assert(index(x, y) == index(std::min(w - 1, x), std::min(h - 1, y)));
+        }
+    }
+
     // In the 1x1 mip only texel zero is visible. The other fifteen
     // selectors must not affect the endpoints.
     auto small = image({0xf0,0,0x0f,0,0xff,0xff,0,0});
@@ -93,6 +118,17 @@ int main() {
     put(small, 40, 1);
     auto red = stain::etc1_to_bc1(small);
     assert(red && red[68] == 0 && red[69] == 0xf8 && red[70] == 0 && red[71] == 0xf8);
+
+    // A transparent BC1 block and both ETC2 punch-through variants
+    // have the same byte count as ETC1. Preserve the original alpha
+    // and avoid treating sRGB-encoded bytes as linear RGB.
+    for (unsigned format : {0x83f1, 0x9276, 0x9277, 0x9275}) {
+        auto other = image({8,8,16,16,0xff,0xff,0,0});
+        put(other, 28, format);
+        if (format != 0x9275) put(other, 32, 0x1908); // GL_RGBA
+        auto saved = other;
+        assert(!stain::etc1_to_bc1(other) && other == saved);
+    }
 
     for (size_t n = 0; n < ktx.size(); ++n)
         assert(!stain::etc1_to_bc1({ktx.data(), n}));

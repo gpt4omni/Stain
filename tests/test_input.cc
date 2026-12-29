@@ -37,6 +37,15 @@ jboolean on_key(JNIEnv*, jobject obj, jlong code, jobject e) {
     CHECK(get(e, "getDeviceId").i == 1 && get(e, "getSource").i == 0x101);
     CHECK(get(e, "getAction").i == action);
     auto time = get(e, "getEventTime", "()J").j;
+    if (calls >= 6) {
+        CHECK(calls < 8 && action == calls - 6);
+        CHECK(get(e, "getScanCode").i == 33 && get(e, "getKeyCode").i == 34);
+        CHECK(!get(e, "getRepeatCount").i && !get(e, "getFlags").i);
+        if (!action) start = time;
+        CHECK(get(e, "getDownTime", "()J").j == start && time == start + 1010 * action);
+        ++calls;
+        return true;
+    }
     if (!calls) {
         start = time;
         CHECK(get(e, "getMetaState").i == 0x200041 && get(e, "getModifiers").i == 0x41);
@@ -57,7 +66,7 @@ struct Sample {
     jlong time, down;
     float x, y, dx, dy, sx, sy, pressure;
 } sample;
-int motions;
+int motions, motion_meta;
 jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint history,
                     jint device, jint source, jint action, jlong time, jlong down, jint flags,
                     jint meta, jint button, jint buttons, jint classification, jint edges,
@@ -83,6 +92,7 @@ jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint
     sample = {source, action, button, buttons, count, get(e, "getPointerId", "(I)I").i,
         get(e, "getToolType", "(I)I").i, time, down,
         axis(0), axis(1), axis(27), axis(28), axis(10), axis(9), axis(2)};
+    motion_meta = meta;
     ++motions;
     return true;
 }
@@ -104,17 +114,34 @@ void keyboard() {
     e.key.raw = 17;
     e.key.mod = SDL_KMOD_LSHIFT | SDL_KMOD_NUM;
     send(e, SDL_EVENT_KEY_DOWN);
+    // A key pressed during bootstrap keeps its Android repeat count and
+    // down time even if the direct callbacks become available mid-hold.
+    StainDirectInput api{};
+    api.key = [](JNIEnv*, jclass, jboolean, jint, jint, jboolean) { CHECK(false); };
     e.key.repeat = true;
     send(e, SDL_EVENT_KEY_DOWN);
-    send(e, SDL_EVENT_KEY_DOWN);
+    send(e, SDL_EVENT_KEY_DOWN, &api);
     e.key.mod = 0;
     e.key.repeat = false;
-    send(e, SDL_EVENT_KEY_UP);
+    send(e, SDL_EVENT_KEY_UP, &api);
     e.key.scancode = SDL_SCANCODE_ESCAPE;
     send(e, SDL_EVENT_KEY_DOWN);
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST);
     send(e, SDL_EVENT_KEY_UP);
     CHECK(calls == 6);
+
+    // GameActivity also supplies gameplay keys if the direct key callback
+    // is unavailable. The entire hold gets a single down and up.
+    api.key = nullptr;
+    e.key.scancode = SDL_SCANCODE_F;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    for (int i = 0; i < 100; ++i) {
+        e.key.repeat = i != 0;
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+    }
+    e.key.repeat = false;
+    send(e, SDL_EVENT_KEY_UP, &api);
+    CHECK(calls == 8);
 }
 
 void mouse() {
@@ -427,6 +454,109 @@ void camera() {
         focused = true;
     }
 
+    // A one-unit logical shrink may keep the 25% render target. A
+    // click already in SDL's queue may also arrive after this notification.
+    for (bool queued : {false, true}) {
+        const int before = warps;
+        window = {320, 180, 320.f / 1281, 180.f / 721, 4.f};
+        button.button.x = 1280;
+        button.button.y = 720;
+        if (!queued) send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        window = {320, 180, .25f, .25f, 4.f};
+        send(resized, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, &api);
+        if (queued) send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        CHECK(relative && warps == before + 1 && restored.x == 1279 && restored.y == 719);
+        send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+        CHECK(sample.x == 1279 && sample.y == 719);
+        send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+        CHECK(!relative && restored.x == 1279 && restored.y == 719);
+    }
+    // Keep a valid subpixel click at the edge. Losing focus during
+    // a further shrink releases the button without moving the pointer.
+    button.button.x = 1279.75f;
+    button.button.y = 719.5f;
+    const int before = warps;
+    for (bool queued_release : {false, true}) {
+        focused = true;
+        window = {320, 180, .25f, .25f, 4.f};
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        CHECK(sample.x == 1279.75f && sample.y == 719.5f && warps == before);
+        window = {160, 90, .25f, .25f, 4.f};
+        focused = false;
+        send(resized, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, &api);
+        // Wayland can queue a release before SDL dispatches the focus loss.
+        if (queued_release) send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+        send(lost, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+        CHECK(!relative && !sample.buttons && sample.x == 639 && sample.y == 359 && warps == before);
+    }
+    window = {1280, 720, 2, 2};
+
+    // Keep small increments after a long turn, even when a single
+    // Wayland fixed-point step is smaller than one float ULP.
+    focused = true;
+    stain_input_camera(true);
+    motion.motion.xrel = 65;
+    motion.motion.yrel = -65;
+    for (int i = 0; i < 1024; ++i) send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    motion.motion.xrel = 1.f / 256;
+    motion.motion.yrel = -1.f / 256;
+    for (int i = 0; i < 256; ++i) send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 640 + 2 * 66561 && sample.y == 360 - 2 * 66561);
+    CHECK(sample.dx == 1.f / 128 && sample.dy == -1.f / 128);
+    stain_input_camera(false);
+
+    // A center-lock request can arrive during an existing GameActivity
+    // drag. Its motion and release still need absolute coordinates.
+    for (int held : {SDL_BUTTON_LEFT, SDL_BUTTON_MIDDLE, SDL_BUTTON_X1, SDL_BUTTON_X2}) {
+        button.button.button = held;
+        button.button.x = 10;
+        button.button.y = 20;
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN);
+        CHECK(sample.action == 11 && sample.x == 20 && sample.y == 40);
+        stain_input_camera(true);
+        CHECK(!relative);
+        motion.motion.x = 11;
+        motion.motion.y = 22;
+        send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+        CHECK(sample.action == 2 && sample.x == 22 && sample.y == 44);
+        button.button.x = 12;
+        button.button.y = 24;
+        send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+        CHECK(sample.action == 1 && sample.x == 24 && sample.y == 48);
+        stain_input_camera(true);
+        CHECK(relative);
+        stain_input_camera(false);
+        CHECK(!relative);
+    }
+
+    // Events queued in relative mode keep their mouse ID and SDL's
+    // clamped x/y even after the right release restores the pointer.
+    focused = true;
+    button.button.button = SDL_BUTTON_RIGHT;
+    button.button.x = 18;
+    button.button.y = 27;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    motion.motion.which = wheel.wheel.which = button.button.which = 7;
+    motion.motion.x = wheel.wheel.mouse_x = button.button.x = 639;
+    motion.motion.y = wheel.wheel.mouse_y = button.button.y = 359;
+    motion.motion.xrel = 2.5f;
+    motion.motion.yrel = -3.f;
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(sample.x == 36 && sample.y == 54 && sample.dx == 5 && sample.dy == -6);
+    send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+    CHECK(sample.x == 36 && sample.y == 54);
+    button.button.button = SDL_BUTTON_LEFT;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    CHECK(sample.x == 36 && sample.y == 54);
+    window = {20, 30, 2, 2};
+    send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+    CHECK(sample.x == 18 && sample.y == 28);
+    window = {1280, 720, 2, 2};
+    button.button.which = 0;
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    CHECK(sample.x == 1278 && sample.y == 718);
+
     focused = false;
     stain_input_camera(true);
     CHECK(!relative);
@@ -437,11 +567,14 @@ void game_keys() {
     static constexpr Key checks[] = {
         {SDL_SCANCODE_W, 17, 51}, {SDL_SCANCODE_A, 30, 29},
         {SDL_SCANCODE_S, 31, 47}, {SDL_SCANCODE_D, 32, 32},
+        {SDL_SCANCODE_E, 18, 33}, {SDL_SCANCODE_F, 33, 34},
         {SDL_SCANCODE_SPACE, 57, 62}, {SDL_SCANCODE_LALT, 56, 57},
         {SDL_SCANCODE_LSHIFT, 42, 59}, {SDL_SCANCODE_RCTRL, 97, 114},
         {SDL_SCANCODE_ESCAPE, 1, 111}, {SDL_SCANCODE_UP, 103, 19},
         {SDL_SCANCODE_SLASH, 53, 76}, {SDL_SCANCODE_0, 11, 7},
-        {SDL_SCANCODE_F11, 87, 141}, {SDL_SCANCODE_KP_1, 79, 145}
+        {SDL_SCANCODE_F11, 87, 141}, {SDL_SCANCODE_KP_1, 79, 145},
+        {SDL_SCANCODE_KP_COMMA, 121, 159}, {SDL_SCANCODE_KP_LEFTPAREN, 179, 162},
+        {SDL_SCANCODE_KP_RIGHTPAREN, 180, 163}
     };
     static bool held[SDL_SCANCODE_COUNT];
     static int events;
@@ -478,6 +611,78 @@ void game_keys() {
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
     CHECK(!held[SDL_SCANCODE_W] && !held[SDL_SCANCODE_A]);
     CHECK(events == 2 * int(std::size(checks)) + 6);
+
+    // Disconnect one keyboard mid-chord. Keep the other keyboard's hold
+    // and modifier state, even when a later key up has an aggregate ID.
+    e.key.which = 1;
+    e.key.scancode = SDL_SCANCODE_LSHIFT;
+    e.key.mod = SDL_KMOD_LSHIFT | SDL_KMOD_NUM;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    e.key.scancode = SDL_SCANCODE_E;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    e.key.which = 2;
+    e.key.scancode = SDL_SCANCODE_RCTRL;
+    e.key.mod |= SDL_KMOD_RCTRL;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    SDL_Event unplug{};
+    unplug.kdevice.which = 1;
+    send(unplug, SDL_EVENT_KEYBOARD_REMOVED, &api);
+    CHECK(!held[SDL_SCANCODE_E] && !held[SDL_SCANCODE_LSHIFT] && held[SDL_SCANCODE_RCTRL]);
+    SDL_Event move{};
+    send(move, SDL_EVENT_MOUSE_MOTION, &api);
+    CHECK(motion_meta == 0x205000);
+    e.key.which = 0;
+    e.key.mod = 0;
+    send(e, SDL_EVENT_KEY_UP, &api);
+    CHECK(!held[SDL_SCANCODE_RCTRL]);
+
+    // A new device can use the key immediately after an editor's keyboard
+    // disconnects without delivering its final up.
+    e.key.scancode = SDL_SCANCODE_F;
+    e.key.which = 1;
+    send(e, SDL_EVENT_KEY_DOWN, &api, true);
+    send(unplug, SDL_EVENT_KEYBOARD_REMOVED, &api);
+    e.key.which = 2;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    CHECK(held[SDL_SCANCODE_F]);
+    send(e, SDL_EVENT_KEY_UP, &api);
+    CHECK(!held[SDL_SCANCODE_F]);
+
+    // Hold E while moving. Each send advances the clock by 10 ms. Two
+    // seconds of desktop key repeat and text must leave the hold intact.
+    const int before = events;
+    e.key.scancode = SDL_SCANCODE_W;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    e.key.scancode = SDL_SCANCODE_E;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    SDL_Event text{};
+    text.text.text = "e";
+    for (int i = 0; i < 100; ++i) {
+        e.key.repeat = i != 0; // also ignore a duplicate unmarked down
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+        send(text, SDL_EVENT_TEXT_INPUT, &api);
+        CHECK(held[SDL_SCANCODE_W] && held[SDL_SCANCODE_E] && events == before + 2);
+    }
+    e.key.repeat = false;
+    send(e, SDL_EVENT_KEY_UP, &api, true); // editor opened during the hold
+    CHECK(held[SDL_SCANCODE_W] && !held[SDL_SCANCODE_E]);
+    e.key.scancode = SDL_SCANCODE_W;
+    send(e, SDL_EVENT_KEY_UP, &api);
+    CHECK(events == before + 4);
+
+    for (auto type : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_MINIMIZED,
+                      SDL_EVENT_WINDOW_HIDDEN, SDL_EVENT_WINDOW_DESTROYED}) {
+        const int start = events;
+        e.key.scancode = SDL_SCANCODE_E;
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+        send(e, type, &api);
+        CHECK(!held[SDL_SCANCODE_E] && events == start + 2);
+        e.key.repeat = true;
+        send(e, SDL_EVENT_KEY_DOWN, &api);
+        e.key.repeat = false;
+        send(e, SDL_EVENT_KEY_UP, &api);
+        CHECK(events == start + 2);
+    }
 }
 
 void direct_events() {
@@ -514,18 +719,19 @@ void direct_events() {
     CHECK(keys == 1 && pressed && !repeated);
     e.key.repeat = true;
     send(e, SDL_EVENT_KEY_DOWN, &api);
-    CHECK(keys == 2 && pressed && repeated);
+    CHECK(keys == 1 && pressed && !repeated);
     send(e, SDL_EVENT_KEY_DOWN, &api, true);
     send(e, SDL_EVENT_KEY_UP, &api, true);
-    CHECK(keys == 3 && !pressed && !repeated);
+    CHECK(keys == 2 && !pressed && !repeated);
 
     // A key pressed while editing must not leak to gameplay after blur.
     e.key.repeat = false;
     send(e, SDL_EVENT_KEY_DOWN, &api, true);
+    send(e, SDL_EVENT_KEY_DOWN, &api); // duplicate without the repeat flag
     e.key.repeat = true;
     send(e, SDL_EVENT_KEY_DOWN, &api);
     send(e, SDL_EVENT_KEY_UP, &api);
-    CHECK(keys == 3);
+    CHECK(keys == 2);
     e.key.repeat = false;
     send(e, SDL_EVENT_KEY_DOWN, &api);
 
@@ -562,7 +768,7 @@ void direct_events() {
     send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
     CHECK(buttons == 3 && pressed && index == 2);
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
-    CHECK(buttons == 6 && !pressed && keys == 5);
+    CHECK(buttons == 6 && !pressed && keys == 4);
     send(e, SDL_EVENT_MOUSE_BUTTON_UP, &api);
     CHECK(buttons == 6);
 

@@ -45,9 +45,14 @@ struct Mapping {
         return true;
     }
 
+    void close_file() {
+        if (fd >= 0) close(fd);
+        fd = -1;
+    }
+
     ~Mapping() {
         if (data) munmap(const_cast<uint8_t*>(data), size);
-        if (fd >= 0) close(fd);
+        close_file();
     }
 };
 
@@ -160,6 +165,9 @@ struct AAssetManager {
             std::string filename(path);
             filename.resize(filename.rfind('/') + 1);
             cache.load((filename + "deflated.bin").c_str(), offset);
+            // Only the APK needs an open descriptor for future guest readers.
+            // The optional cache mapping keeps its bytes after close().
+            cache.close_file();
         }
         profile::add(Stage::AssetIndex, entries.size());
         return true;
@@ -327,10 +335,10 @@ bool stain_assets_init(const char* path) {
 }
 
 bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
-    if (!manager || !name || !data || !bytes) return false;
+    if (!manager || !name || !bytes) return false;
     auto entry = manager->view(name);
     if (!entry) return false;
-    *data = entry->guest_data();
+    if (data) *data = entry->guest_data();
     *bytes = entry->zip.size;
     return true;
 }
