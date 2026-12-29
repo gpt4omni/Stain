@@ -130,6 +130,22 @@ test "a new load and leave can keep a prior game or return to a fresh menu" {
     }
 }
 
+test "arrow mode combines with display options and cannot repeat" {
+    for command in ["play", "meter", "profile", "smoke"] {
+        assert valid([command.clone(), "--arrows", "camera"])
+        assert valid([command.clone(), "--scale", "75", "--fps", "240", "--arrows", "game"])
+        assert valid([command.clone(), "--arrows", "game", "--scale", "75", "--fps", "240"])
+        assert valid([command.clone(), "--fps", "240", "--arrows", "camera", "--scale", "75"])
+        assert !valid([command.clone(), "--arrows", "game", "--scale", "75", "--arrows", "camera"])
+        assert !valid([command.clone(), "--fps", "240", "--arrows", "camera", "--arrows", "game"])
+        assert !valid([command.clone(), "--fps", "240", "--scale", "75", "--arrows"])
+        for value in ["", "0", "Game", "game ", "--fps", "camera game"] {
+            assert !valid([command.clone(), "--arrows", value.clone()])
+        }
+    }
+    assert !valid(["launcher", "--arrows", "game"])
+}
+
 test "frame targets and scale can be combined in either order" {
     for command in ["play", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--fps", "30"])

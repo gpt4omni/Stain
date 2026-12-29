@@ -10,12 +10,13 @@ struct StainDirectInput {
     void (*button)(JNIEnv*, jclass, jfloat, jfloat, jboolean, jint);
     void (*wheel)(JNIEnv*, jclass, jfloat, jfloat, jfloat);
     void (*key)(JNIEnv*, jclass, jboolean, jint, jint, jboolean);
+    void (*pan)(JNIEnv*, jclass, jfloat, jfloat, jfloat, jfloat) = nullptr;
 };
 
 // Pass every event, including key releases consumed by an active text editor.
 void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
                         const StainDirectInput* direct, bool ime_consumed);
-// On the SDL thread, mirror the engine's first-person or shift lock request.
-void stain_input_camera(bool locked_center);
+// On the SDL thread, advance arrow turns and mirror the engine's camera lock.
+void stain_input_camera(bool locked_center, const StainDirectInput* direct = nullptr);
 bool stain_input_call(jobject receiver, const char* name, const char* signature,
                       const jvalue* args, jvalue& result);

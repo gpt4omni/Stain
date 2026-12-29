@@ -111,11 +111,18 @@ int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, st
 int vkGetPhysicalDeviceSurfaceCapabilities2KHR(VkPhysicalDevice, const void*, Capabilities2*);
 }
 
+enum class Visibility : uint8_t { Visible, Minimized, Hidden };
+enum class ResizeHint : uint8_t { Idle, Pending, Sent };
+
+// Publish resize hints together with the chain and the deferred image notices.
+// Never hold this lock across a driver call, event callback or frame sampling.
+std::mutex measured_chain;
+
 struct Display {
     SDL_Window* window = nullptr;
     bool ready = false;
     bool focused = false;
-    bool hidden = false;
+    Visibility visibility = Visibility::Visible;
     bool mouse_inside = false;
     bool cursor_hidden = false;
     stain::Viewport viewport;
@@ -125,15 +132,15 @@ struct Display {
     // The render thread must not observe half of a resize.
     std::atomic<stain::Extent> pixels{};
     std::atomic<stain::Extent> output{};
-    std::atomic<uint64_t> swapchain{};
+    uint64_t swapchain{};
     std::atomic<bool> acquire_notified{}, acquire_pending{};
+    std::atomic<ResizeHint> resize_hint{ResizeHint::Idle};
     std::vector<uint32_t> pending_images;
-    std::atomic<stain::Extent> swap_pixels{};
-    std::atomic<stain::Extent> notified_pixels{};
-    std::atomic<stain::Extent> retry_pixels{};
-    std::atomic<stain::Extent> retry_origin{};
+    stain::Extent swap_pixels{}, retry_pixels{}, retry_origin{};
     Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
+    std::atomic<Uint64> zoom_until{};
+    std::atomic<unsigned> zoom_attempt{};
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
     const char* wsi = nullptr;
     const char* create_wsi = nullptr;
@@ -188,7 +195,8 @@ void update_cursor() {
     // actual pointer focus on our window before hiding its system cursor.
     const bool pointer_only = screen.platform == EGL_PLATFORM_WAYLAND_KHR &&
                               !SDL_HasKeyboard() && SDL_GetMouseFocus() == screen.window;
-    bool hide = screen.ready && screen.mouse_inside && (screen.focused || pointer_only);
+    bool hide = screen.ready && screen.visibility == Visibility::Visible &&
+                screen.mouse_inside && (screen.focused || pointer_only);
     if (hide && !screen.cursor_hidden && SDL_CursorVisible()) {
         screen.cursor_hidden = SDL_HideCursor();
     } else if (!hide && screen.cursor_hidden && SDL_ShowCursor()) {
@@ -207,18 +215,24 @@ void cursor_event(Uint32 type) {
             break; // Re-evaluate whether this is a pointer-only seat.
         case SDL_EVENT_WINDOW_HIDDEN:
         case SDL_EVENT_WINDOW_MINIMIZED:
-            screen.hidden = true;
+            if (screen.visibility != Visibility::Hidden)
+                screen.visibility = type == SDL_EVENT_WINDOW_HIDDEN ? Visibility::Hidden : Visibility::Minimized;
             screen.focused = screen.mouse_inside = false;
             break;
-        case SDL_EVENT_WINDOW_SHOWN:
         case SDL_EVENT_WINDOW_MAXIMIZED:
         case SDL_EVENT_WINDOW_RESTORED:
-            screen.hidden = false;
+            // Like the activity, wait for SHOWN after an unmap. A hidden
+            // window can change size and focus before it becomes visible.
+            if (screen.visibility == Visibility::Hidden) return;
+            [[fallthrough]];
+        case SDL_EVENT_WINDOW_SHOWN:
+            screen.visibility = Visibility::Visible;
             screen.focused = SDL_GetKeyboardFocus() == screen.window;
             screen.mouse_inside = SDL_GetMouseFocus() == screen.window;
             break;
         default: return;
     }
+    if (!screen.focused) screen.zoom_until = 0;
     update_cursor();
 }
 
@@ -291,15 +305,16 @@ bool sync_pixels(SDL_WindowID id) {
         if (id) screen.viewport.resize(layout.width, layout.height);
         // Several resizes can precede the next present. Remember the active
         // chain's original extent only if it matched a render target.
-        auto active = screen.swap_pixels.load();
+        std::lock_guard lock(measured_chain);
+        auto active = screen.swap_pixels;
         if (active == previous) screen.retry_origin = previous;
-        else if (active != screen.retry_origin.load()) screen.retry_origin.store({});
+        else if (active != screen.retry_origin) screen.retry_origin = {};
         screen.retry_pixels = previous;
-        screen.pixels = pixels;
         // A tiled window can return to the same floating size while retaining
         // its original swapchain. Each actual transition needs a fresh hint.
-        screen.notified_pixels.store({});
+        screen.resize_hint = active == pixels ? ResizeHint::Idle : ResizeHint::Pending;
         screen.acquire_notified = false;
+        screen.pixels = pixels;
     }
     if (id && on_event) {
         SDL_Event resized{};
@@ -344,14 +359,14 @@ int extensions(const char* layer, uint32_t* count, Extension* items) {
 int create_instance(const InstanceInfo* requested, const VkAllocationCallbacks* alloc,
                     VkInstance* instance) {
     InstanceInfo info = *requested;
-    std::vector<const char*> names;
+    std::vector<const char*> names(info.extension_count);
     for (uint32_t i = 0; i < info.extension_count; ++i) {
         auto name = info.extensions[i];
         if (!std::strcmp(name, android_wsi)) {
             if (!screen.wsi) return -7; // VK_ERROR_EXTENSION_NOT_PRESENT
             name = screen.wsi;
         }
-        names.push_back(name);
+        names[i] = name;
     }
     info.extensions = names.data();
     return vkCreateInstance(&info, alloc, instance);
@@ -391,10 +406,6 @@ int capabilities2(VkPhysicalDevice device, const void* info, Capabilities2* caps
     return result;
 }
 
-// Keep the active chain, its deferred image notices and the meter in sync.
-// Never hold this lock across a driver call or frame sampling.
-std::mutex measured_chain;
-
 // Time only the host call, including any driver waits. This is wall time on
 // the calling thread, not a GPU timestamp or a measurement of scanout.
 template<profile::Stage stage, class Call, class... Args>
@@ -413,7 +424,9 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
         auto bytes = static_cast<const std::byte*>(info);
         std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
         std::lock_guard lock(measured_chain);
-        auto replaced = screen.swap_pixels.exchange(requested);
+        auto replaced = screen.swap_pixels;
+        screen.swap_pixels = requested;
+        screen.swapchain = *out;
         screen.pending_images.clear();
         screen.acquire_pending = false;
         // Some drivers report SUBOPTIMAL on every acquire. Rebuilding at
@@ -422,13 +435,15 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
         // A replacement queued before the resize may arrive after its hint.
         // Share one retry between the last target and the original extent.
         // An unrelated replacement also consumes the retry.
-        if (screen.notified_pixels.load() == screen.pixels.load()) {
-            auto previous = screen.retry_pixels.exchange({});
-            auto origin = screen.retry_origin.exchange({});
-            if (previous.width && (requested == previous || requested == origin))
-                screen.notified_pixels.store({});
-        } else if (replaced != requested) screen.retry_origin.store({});
-        screen.swapchain = *out;
+        if (screen.resize_hint == ResizeHint::Sent) {
+            bool retry = screen.retry_pixels.width &&
+                         (requested == screen.retry_pixels || requested == screen.retry_origin);
+            screen.retry_pixels = screen.retry_origin = {};
+            if (!retry) return result;
+        } else if (replaced != requested) screen.retry_origin = {};
+        auto pixels = screen.pixels.load();
+        screen.resize_hint = pixels.width && pixels != requested
+                           ? ResizeHint::Pending : ResizeHint::Idle;
     }
     return result;
 }
@@ -440,7 +455,7 @@ constexpr int suboptimal = 1000001003; // VK_SUBOPTIMAL_KHR
 // the hint until the driver has consumed this exact image and its waits.
 void remember_image(uint64_t chain, uint32_t image, bool degraded) {
     std::lock_guard lock(measured_chain);
-    if (!chain || chain != screen.swapchain.load() || screen.acquire_notified) return;
+    if (!chain || chain != screen.swapchain || screen.acquire_notified) return;
     auto& pending = screen.pending_images;
     auto it = std::find(pending.begin(), pending.end(), image);
     if (degraded) {
@@ -454,12 +469,12 @@ void remember_image(uint64_t chain, uint32_t image, bool degraded) {
 
 // Claim the notice before entering WSI. A different thread can reacquire the
 // same image while the present is returning. Do not hold a lock in the driver.
-uint32_t take_notice(const PresentInfo* p) {
+[[gnu::cold]] uint32_t take_notice(const PresentInfo* p) {
     if (!p || !p->swaps || !p->indices) return UINT32_MAX;
     std::lock_guard lock(measured_chain);
     auto& pending = screen.pending_images;
     for (uint32_t i = 0; i < p->count; ++i) {
-        if (p->swaps[i] != screen.swapchain.load()) continue;
+        if (p->swaps[i] != screen.swapchain) continue;
         auto it = std::find(pending.begin(), pending.end(), p->indices[i]);
         if (it == pending.end()) continue;
         pending.erase(it);
@@ -469,7 +484,7 @@ uint32_t take_notice(const PresentInfo* p) {
     return UINT32_MAX;
 }
 
-int finish_notice(const PresentInfo& p, uint32_t i, int result) {
+[[gnu::cold]] int finish_notice(const PresentInfo& p, uint32_t i, int result) {
     if (result == -1 || result == -2) {
         // Out-of-memory leaves the image and synchronization untouched.
         remember_image(p.swaps[i], p.indices[i], true);
@@ -478,7 +493,7 @@ int finish_notice(const PresentInfo& p, uint32_t i, int result) {
     if ((result && result != suboptimal) ||
         (p.results && p.results[i] && p.results[i] != suboptimal)) return result;
     std::lock_guard lock(measured_chain);
-    if (p.swaps[i] != screen.swapchain.load() || screen.acquire_notified) return result;
+    if (p.swaps[i] != screen.swapchain || screen.acquire_notified) return result;
     screen.acquire_notified = true;
     screen.pending_images.clear();
     screen.acquire_pending = false;
@@ -492,10 +507,27 @@ int finish_notice(const PresentInfo& p, uint32_t i, int result) {
     if (p && p->count == 1 && p->swaps &&
         (!p->results || !*p->results || *p->results == suboptimal)) {
         std::lock_guard guard(measured_chain);
-        if (*p->swaps && *p->swaps == screen.swapchain.load())
-            size = screen.swap_pixels.load();
+        if (*p->swaps && *p->swaps == screen.swapchain)
+            size = screen.swap_pixels;
     }
     stain_meter_present(version, size.width, size.height, StainPresenter::Vulkan);
+}
+
+// Pace real, successful window presents only. The driver, viewport lock
+// and frame meter are finished before any sleep. Leave slower frames alone.
+[[gnu::noinline]] void pace_zoom(Uint64 until) {
+    auto now = SDL_GetTicksNS();
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (now >= until || game.phase != StainFrameState::Phase::Game || game.attempt != screen.zoom_attempt) {
+        screen.zoom_until.compare_exchange_strong(until, 0);
+        return;
+    }
+    static thread_local Uint64 previous{};
+    if (auto wait = stain::framerate::zoom_wait_ns(until, previous, now)) {
+        SDL_DelayNS(wait);
+        now = SDL_GetTicksNS();
+    }
+    previous = now;
 }
 
 int present(void* queue, const void* info) {
@@ -508,14 +540,16 @@ int present(void* queue, const void* info) {
     if (result != 0 && result != suboptimal) return result;
     if (stain_meter_present) measure_present(p);
     else stain_present();
+    if (auto until = screen.zoom_until.load(std::memory_order_acquire)) pace_zoom(until);
     // Wayland permits a successful present of the previous-size buffer.
     // Notify the client once, after the driver consumed the image and waits.
-    auto pixels = screen.pixels.load();
-    if (pixels != screen.swap_pixels.load() && pixels != screen.notified_pixels.load() && p && p->swaps) {
-        auto active = screen.swapchain.load();
+    if (screen.resize_hint == ResizeHint::Pending && p && p->swaps) {
+        std::lock_guard lock(measured_chain);
+        if (screen.resize_hint != ResizeHint::Pending) return result;
+        auto active = screen.swapchain;
         for (uint32_t i = 0; i < p->count; ++i) {
             if (!active || active != p->swaps[i]) continue;
-            screen.notified_pixels = pixels;
+            screen.resize_hint = ResizeHint::Sent;
             if (p->results && !p->results[i]) p->results[i] = suboptimal;
             return suboptimal;
         }
@@ -633,10 +667,12 @@ EGLSurface track_window_surface(EGLSurface surface) {
 
 EGLBoolean bind_window(EGLDisplay display, EGLSurface draw, EGLSurface read, EGLContext context) {
     auto ok = eglMakeCurrent(display, draw, read, context);
-    // EGL starts with one refresh per swap. At high targets request zero
-    // on the first window bind only. EGL clamps to the config's minimum.
+    // EGL starts with one refresh per swap. Use the current monitor at
+    // first window bind only. EGL clamps the interval to its allowed minimum.
     // Rebinding a context must preserve the game's own interval changes.
-    if (ok && context && screen.egl_window.first_bind(draw) && !eglSwapInterval(display, 0))
+    if (ok && context && screen.egl_window.first_bind(draw) &&
+        stain::framerate::skip_egl_wait(stain::framerate::target(), screen.refresh_rate.load()) &&
+        !eglSwapInterval(display, 0))
         (void)eglGetError();
     return ok;
 }
@@ -691,6 +727,7 @@ void swapped(EGLSurface surface) {
     if (!screen.egl_window.current(surface)) return;
     if (stain_meter_present) measure_swap();
     else stain_present();
+    if (auto until = screen.zoom_until.load(std::memory_order_acquire)) pace_zoom(until);
 }
 
 EGLBoolean swap(EGLDisplay d, EGLSurface surface) {
@@ -720,7 +757,7 @@ Proc egl_proc(const char* symbol) {
     SYMBOL(eglDestroySurface, destroy_surface);
     SYMBOL(eglTerminate, terminate_display);
     SYMBOL(eglQuerySurface, query_surface);
-    if (stain::framerate::target() > 240) {
+    if (stain::framerate::target()) {
         SYMBOL(eglMakeCurrent, bind_window);
     }
     SYMBOL(eglGetProcAddress, egl_proc);
@@ -879,12 +916,13 @@ std::vector<float> stain_display_refresh_rates() {
     if (auto modes = SDL_GetFullscreenDisplayModes(display, nullptr)) {
         for (auto m = modes; *m; ++m) {
             auto hz = (*m)->refresh_rate;
-            if (hz > 0 && std::isfinite(hz)) rates.push_back(hz);
+            if (hz <= 0 || !std::isfinite(hz)) continue;
+            // Many resolutions share one rate. Retain only distinct values.
+            auto pos = std::lower_bound(rates.begin(), rates.end(), hz);
+            if (pos == rates.end() || *pos != hz) rates.insert(pos, hz);
         }
         SDL_free(modes);
     }
-    std::sort(rates.begin(), rates.end());
-    rates.erase(std::unique(rates.begin(), rates.end()), rates.end());
     return rates;
 }
 
@@ -893,7 +931,15 @@ unsigned stain_display_revision() { return revision.load(); }
 void stain_display_client_ready(bool ready) {
     if (!screen.window) return;
     screen.ready = ready;
+    if (!ready) screen.zoom_until = 0;
     update_cursor();
+}
+
+void stain_zoom_transition() {
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (game.phase != StainFrameState::Phase::Game) return;
+    screen.zoom_attempt = game.attempt;
+    screen.zoom_until = stain::framerate::zoom_deadline(stain::framerate::target(), SDL_GetTicksNS());
 }
 
 void stain_on_event(void (*handler)(const SDL_Event&)) { on_event = handler; }
@@ -939,12 +985,10 @@ bool stain_pump() {
                            event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
             if (refresh && screen.viewport.destination())
                 screen.viewport.pending.resized(SDL_GetTicks());
-            // A focus callback can dispatch a newer configure while SDL is
-            // draining the batch. Recheck the first pointer after each
-            // window callback, even if the batch began with pointer input.
-            if (!checked_size || refresh || (!window && !checked_pointer) ||
-                event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-                event.type == SDL_EVENT_WINDOW_RESIZED)
+            // A window callback can dispatch a newer configure while SDL
+            // drains the batch. Refresh before the next window callback or
+            // pointer burst, but reuse one size for consecutive pointers.
+            if (window || !checked_pointer || !checked_size)
                 checked_size = sync_pixels(main_id);
             checked_pointer = !window;
         }
@@ -1012,7 +1056,7 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
     }
     // Re-evaluate on early focus changes. Pointer-only seats can be active
     // without keyboard focus. A captured pointer cannot unminimize a window.
-    const bool idle = screen.hidden || (!screen.focused && !screen.mouse_inside);
+    const bool idle = screen.visibility != Visibility::Visible || (!screen.focused && !screen.mouse_inside);
     const auto target = stain::framerate::target();
     const bool in_game = target > 500 &&
         stain::join::state.load(std::memory_order_relaxed).phase == StainFrameState::Phase::Game;
@@ -1068,14 +1112,15 @@ void stain_display_close() {
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;
     screen.window = nullptr;
-    screen.swapchain = 0;
-    screen.pending_images.clear();
-    screen.acquire_pending = screen.acquire_notified = false;
-    screen.swap_pixels.store({});
-    screen.notified_pixels.store({});
-    screen.retry_pixels.store({});
-    screen.retry_origin.store({});
-    screen.pixels.store({});
+    {
+        std::lock_guard lock(measured_chain);
+        screen.swapchain = 0;
+        screen.pending_images.clear();
+        screen.acquire_pending = screen.acquire_notified = false;
+        screen.swap_pixels = screen.retry_pixels = screen.retry_origin = {};
+        screen.resize_hint = ResizeHint::Idle;
+        screen.pixels.store({});
+    }
     screen.logical = {};
     screen.output.store({});
     screen.render_percent = 100;

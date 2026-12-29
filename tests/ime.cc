@@ -95,7 +95,9 @@ bool SDL_UpdateWindowSurface(SDL_Window*) {
 int main() {
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_RENDER_DRIVER);
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_FRAMEBUFFER_ACCELERATION);
+    assert(!stain_ime_active());
     stain_ime_focus(stain_env(), 0, nullptr);
+    assert(stain_ime_active());
     stain_ime_present(true);
     assert(!surface);
     insert("abcdefghijklmno\U0001F311");
@@ -184,7 +186,7 @@ int main() {
     assert(surface && edits == 7 && position == 1);
     stain_ime_blur();
     stain_ime_present(true);
-    assert(!surface && renderer_attempts > 0);
+    assert(!surface && renderer_attempts > 0 && !stain_ime_active());
 
     direct = true;
     int before = renderer_attempts, old_surfaces = borrowed, old_updates = updates;

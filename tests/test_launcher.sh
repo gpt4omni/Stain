@@ -5,9 +5,10 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
-export STAIN_BOOT_TRACE=1 STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
-export STAIN_FPS_TARGET=600 STAIN_TRACE_FILE=/wrong
-unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
+# Strip inherited Stain variables even when an old value is not valid UTF-8.
+export STAIN_BOOT_TRACE=$'\xff' STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
+export STAIN_FPS_TARGET=600 STAIN_ARROW_KEYS=game STAIN_TRACE_FILE=/wrong
+unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_ARROWS EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
 cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
@@ -34,6 +35,7 @@ root="$HOME/data with spaces/stain"
 [[ ! -v STAIN_JNI_TRACE && ! -v STAIN_BOOT_TRACE ]]
 [[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
 [[ ${STAIN_FPS_TARGET-unset} == "${EXPECTED_FPS-unset}" ]]
+[[ ${STAIN_ARROW_KEYS-unset} == "${EXPECTED_ARROWS-unset}" ]]
 if [[ -v EXPECTED_TRACE ]]; then
     [[ $STAIN_TRACE_FILE == "$root/profiles/"*.jsonl && ! -e $STAIN_TRACE_FILE ]]
     [[ -v STAIN_METER ]]
@@ -76,6 +78,7 @@ root="$XDG_DATA_HOME/stain"
 [[ $(./stain --help) == *"stain report game"* ]]
 [[ $(./stain --help) == *"reports persist after exit"* ]]
 [[ $(./stain --help) == *"--scale N"* ]]
+[[ $(./stain --help) == *"--arrows camera|game"* ]]
 [[ $(./stain) == launcher && $(./stain launcher) == launcher ]]
 [[ $(./stain analyze before after) == "before after" ]]
 for bad in 24 101 75.5 "75 --other" 18446744073709551691; do
@@ -85,6 +88,8 @@ for bad in 24 101 75.5 "75 --other" 18446744073709551691; do
 done
 if ./stain smoke --scale 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'stain play --scale 75' message
+if ./stain play --arrows raw 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q 'camera or game' message
 if ./stain report game 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No gameplay sample' message
 if ./stain report unknown 2>message; then exit 1; else [[ $? == 2 ]]; fi
@@ -109,6 +114,8 @@ PY
 [[ $(./stain) == launcher ]]
 [[ $(EXPECTED_FPS=2000 EXPECTED_SCALE=25 ./stain play --scale 25 --fps 2000) == started ]]
 [[ $(EXPECTED_FPS=4000 ./stain play --fps 4000) == started ]]
+[[ $(EXPECTED_FPS=240 EXPECTED_ARROWS=game EXPECTED_SCALE=75 ./stain play --scale 75 --fps 240 --arrows game) == started ]]
+[[ $(./stain play --arrows camera) == started ]]
 [[ $(./stain play) == started ]]
 [[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
 [[ $(./stain play --scale 100) == started ]]

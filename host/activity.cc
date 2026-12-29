@@ -16,8 +16,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -424,6 +426,9 @@ int stain_activity_start(void* handle, const char* apk, const char* files, const
         app.mouse_locked = exported<decltype(app.mouse_locked)>(
             handle, input, "nativeGetMainWindowIsMouseLockedCenter", false);
     app.direct.key = exported<decltype(app.direct.key)>(handle, gl, "nativePassKeyEvent");
+    const char* arrows = std::getenv("STAIN_ARROW_KEYS");
+    if (!arrows || std::string_view(arrows) != "game")
+        app.direct.pan = exported<decltype(app.direct.pan)>(handle, input, "nativePassMousePan", false);
     app.surface = stain_java_surface();
     using Init = jlong (*)(JNIEnv*, jobject, jstring, jstring, jstring, jobject, jbyteArray, jobject);
     auto init = exported<Init>(handle, game, "initializeNativeCode");
@@ -536,7 +541,7 @@ void stain_activity_tick() {
             app.mouse_locked = nullptr;
             locked = JNI_FALSE;
         }
-        stain_input_camera(locked == JNI_TRUE);
+        stain_input_camera(locked == JNI_TRUE, &app.direct);
     }
     if (app.ready) {
         stain::profile::Scope session_time(stain::profile::Stage::Session);

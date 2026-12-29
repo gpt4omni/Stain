@@ -1,5 +1,7 @@
 // Synthetic SDL events and GameActivity receivers. No display or devices needed.
 #include "input.h"
+#include "ime.h"
+#include "join.h"
 #include "display.h"
 #include "jni_vm.h"
 #include <SDL3/SDL.h>
@@ -98,9 +100,9 @@ jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint
 }
 
 void send(SDL_Event& e, SDL_EventType type, const StainDirectInput* direct = nullptr,
-          bool ime_consumed = false) {
+          bool ime_consumed = false, Uint64 timestamp = 0) {
     static Uint64 now;
-    e.common.timestamp = now += 10000000;
+    e.common.timestamp = timestamp ? timestamp : (now += 10000000);
     e.type = type;
     stain_direct_input(e, &activity, handle, direct, ime_consumed);
     jvalue v{};
@@ -562,6 +564,263 @@ void camera() {
     CHECK(!relative);
 }
 
+// Camera arrows use elapsed time and the player's own mouse response.
+// Keep the nanosecond clock independent of SDL key repeat and frame rate.
+Uint64 ticks = 10000000000;
+bool editing;
+void arrow_camera() {
+    using Phase = StainFrameState::Phase;
+    auto& state = stain::join::state;
+    static double distance;
+    static int pans, presses, releases;
+    StainDirectInput api{};
+    api.key = [](JNIEnv*, jclass, jboolean down, jint scan, jint android, jboolean repeat) {
+        CHECK(!repeat);
+        CHECK((scan == 105 && android == 21) || (scan == 106 && android == 22) ||
+              (scan == 103 && android == 19) || (scan == 108 && android == 20) ||
+              (scan == 75 && android == 148));
+        if (down) ++presses;
+        else ++releases;
+    };
+    api.pan = [](JNIEnv*, jclass, float x, float y, float dx, float dy) {
+        CHECK(std::isfinite(x) && std::isfinite(y) && dx != 0 && !dy);
+        ++pans;
+        distance += dx;
+    };
+    const auto left = SDL_SCANCODE_LEFT, right = SDL_SCANCODE_RIGHT;
+    auto key = [&](SDL_Scancode sc, bool down, SDL_Keymod mod = 0, bool repeat = false, Uint64 lag = 0) {
+        SDL_Event e{};
+        e.key.which = sc == left ? 1 : 2;
+        e.key.scancode = sc;
+        e.key.mod = mod;
+        e.key.repeat = repeat;
+        send(e, down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, &api, editing, ticks - lag);
+    };
+    auto tick = [&](Uint64 elapsed) {
+        ticks += elapsed;
+        stain_input_camera(false, &api);
+    };
+    auto raw = [&](SDL_Scancode sc, SDL_Keymod mod = 0) {
+        int count = presses;
+        key(sc, true, mod);
+        tick(10000000);
+        key(sc, false);
+        CHECK(presses == count + 1 && releases == presses && !pans);
+    };
+    SDL_Event event{};
+    send(event, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    for (auto phase : {Phase::Startup, Phase::Menu, Phase::Joining, Phase::Left, Phase::Failed}) {
+        state.store({phase});
+        raw(left);
+    }
+    key(right, true);
+    state.store({Phase::Game, 0, 1});
+    key(right, false);
+    CHECK(presses == releases);
+    for (auto mod : {SDL_KMOD_LCTRL, SDL_KMOD_RALT, SDL_KMOD_LGUI, SDL_KMOD_RSHIFT, SDL_KMOD_MODE})
+        raw(right, mod);
+    for (auto sc : {SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_KP_4}) raw(sc);
+    auto pan = api.pan;
+    api.pan = nullptr;
+    raw(right);
+    api.pan = pan;
+    // Modifier changes between opposing presses must never mix key turns
+    // and pan turns. Keep each game key paired through its own release.
+    const int before = presses;
+    key(left, true, SDL_KMOD_LSHIFT);
+    key(right, true);
+    tick(10000000);
+    key(left, false);
+    key(right, false);
+    key(right, true);
+    key(left, true, SDL_KMOD_LCTRL);
+    tick(10000000);
+    key(left, false);
+    key(right, false);
+    CHECK(!pans && presses == before + 3 && releases == presses);
+    const int count = presses;
+    editing = true;
+    key(left, true);
+    editing = false;
+    key(left, true);
+    tick(10000000);
+    key(left, false);
+    CHECK(!pans);
+
+    // Half a second at 50–8000 polls/sec. End midway between polls.
+    for (auto sc : {left, right}) {
+        for (int polls : {25, 120, 1000, 4000}) {
+            distance = 0;
+            key(sc, true, SDL_KMOD_NUM);
+            Uint64 interval = 500000000 / polls;
+            for (int i = 1; i < polls; ++i) {
+                if (i % 20 == 0) key(sc, true, 0, true);
+                tick(interval);
+            }
+            ticks += interval;
+            key(sc, false);
+            CHECK(std::abs(distance * 17.5 - (sc == right ? 60 : -60)) < .001);
+            const int sent = pans;
+            tick(10000000);
+            CHECK(pans == sent);
+        }
+    }
+    // Opposing arrows pause the turn. Removing just one resumes the other.
+    distance = 0;
+    key(right, true);
+    ticks += 10000000;
+    key(left, true);
+    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+    tick(500000000);
+    event.kdevice.which = 2;
+    send(event, SDL_EVENT_KEYBOARD_REMOVED, &api);
+    tick(10000000);
+    key(left, false);
+    key(right, false);
+    CHECK(std::abs(distance) < .001);
+
+    // A stall cannot produce a giant turn. Short taps still flush on key-up.
+    key(right, true);
+    tick(2000000000);
+    key(right, false);
+    CHECK(std::abs(distance * 17.5 - 6) < .001);
+    distance = 0;
+    key(left, true);
+    ticks += 125000;
+    key(left, false);
+    CHECK(std::abs(distance * 17.5 + .015) < .00001);
+
+    // A short tap queued in one SDL batch still pans for its actual hold.
+    distance = 0;
+    key(right, true, 0, false, 12000000);
+    key(right, false, 0, false, 2000000);
+    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+    // A stale timestamp must not underflow into a large camera jump.
+    key(left, true);
+    tick(10000000);
+    key(left, false, 0, false, 1000000);
+    CHECK(std::abs(distance) < .001);
+    key(left, true);
+    key(right, true);
+    tick(10000000);
+    key(left, false);
+    tick(10000000);
+    key(right, false);
+    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+
+    // A held turn must never resume in chat or a new game, or after focus
+    // loss even when SDL repeats the old press after restoring the window.
+    pans = 0;
+    key(left, true);
+    stain_input_camera(false, nullptr);
+    tick(10000000);
+    key(left, false);
+    key(right, true);
+    editing = true;
+    tick(10000000);
+    editing = false;
+    tick(10000000);
+    key(right, false);
+    key(left, true);
+    state.store({Phase::Game, 0, 2});
+    tick(10000000);
+    key(left, false);
+    for (auto type : {SDL_EVENT_WINDOW_HIDDEN, SDL_EVENT_WINDOW_MINIMIZED,
+                      SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_DESTROYED}) {
+        key(right, true);
+        ticks += 10000000;
+        send(event, type, &api);
+        send(event, SDL_EVENT_WINDOW_FOCUS_GAINED, &api);
+        key(right, true, 0, true);
+        tick(10000000);
+        key(right, false);
+    }
+    CHECK(!pans && count == presses && count == releases);
+    state.store({});
+}
+
+int transitions;
+void zoom_edges() {
+    using Phase = StainFrameState::Phase;
+    auto& state = stain::join::state;
+    StainDirectInput api{};
+    api.key = [](JNIEnv*, jclass, jboolean, jint, jint, jboolean) {};
+    api.move = [](JNIEnv*, jclass, float, float, float, float) {};
+    api.button = [](JNIEnv*, jclass, float, float, jboolean, jint) {};
+    api.wheel = [](JNIEnv*, jclass, float, float, float dy) { CHECK(std::isfinite(dy)); };
+    focused = true;
+    auto wheel = [&](float dy, bool flipped = false) {
+        SDL_Event e{};
+        e.wheel.windowID = 1;
+        e.wheel.y = dy;
+        if (flipped) e.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
+        send(e, SDL_EVENT_MOUSE_WHEEL, &api);
+    };
+    auto lock = [&](bool center, int ms = 1) {
+        ticks += ms * 1000000ull;
+        stain_input_camera(center, &api);
+    };
+
+    // Neither home scrolling nor ordinary free-pointer zoom counts.
+    state.store({Phase::Menu});
+    wheel(1);
+    lock(true);
+    wheel(-1);
+    lock(false);
+    state.store({Phase::Game, 0, 1});
+    wheel(1);
+    lock(false);
+    wheel(-1);
+    lock(true);
+    lock(false);
+    CHECK(!transitions);
+
+    // Free pointer requires a matching edge. Shift Lock stays centered.
+    wheel(1);
+    lock(false);
+    lock(true);
+    lock(true);
+    CHECK(transitions == 1);
+    wheel(-1);
+    wheel(1);
+    lock(true);
+    SDL_Event e{};
+    e.key.scancode = SDL_SCANCODE_LSHIFT;
+    e.key.mod = SDL_KMOD_LSHIFT;
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    wheel(1);
+    e.key.mod = 0;
+    send(e, SDL_EVENT_KEY_UP, &api);
+    editing = true;
+    wheel(-1);
+    editing = false;
+    wheel(NAN);
+    CHECK(transitions == 3);
+    wheel(.5f, true);
+    lock(false);
+    CHECK(transitions == 4);
+
+    // A delayed or unrelated relock must not inherit a pending wheel.
+    wheel(1);
+    lock(true, 301);
+    lock(false);
+    wheel(1);
+    state.store({Phase::Game, 0, 2});
+    lock(true);
+    lock(false);
+    wheel(1);
+    send(e, SDL_EVENT_KEY_DOWN, &api);
+    send(e, SDL_EVENT_KEY_UP, &api);
+    lock(true);
+    lock(false);
+    wheel(1);
+    send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    lock(true);
+    lock(false);
+    CHECK(transitions == 4);
+    state.store({});
+}
+
 void game_keys() {
     struct Key { SDL_Scancode sc; int scan, android; };
     static constexpr Key checks[] = {
@@ -800,6 +1059,9 @@ void direct_events() {
 }
 } // namespace
 
+void stain_zoom_transition() { ++transitions; }
+Uint64 SDL_GetTicksNS() { return ticks; }
+bool stain_ime_active() { return editing; }
 JNIEnv* stain_env() { return nullptr; }
 jobject stain_object(const char* cls) {
     ++objects;
@@ -849,5 +1111,7 @@ int main() {
     camera();
     game_keys();
     direct_events();
+    arrow_camera();
+    zoom_edges();
     CHECK(objects == 2);
 }

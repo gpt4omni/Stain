@@ -36,7 +36,7 @@ struct Editor {
     int cursor = 0;
     jlong id = 0;
     bool all = false;
-    bool active = false;
+    std::atomic<bool> active{};
     bool composing = false;
     bool replace_only = false;
 
@@ -101,6 +101,10 @@ void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial) {
     // Insert relies on a zero-filled tail. Discard bytes after the
     // terminator so the next edit cannot bring them back.
     if (length < n) explicit_bzero(editor.bytes + length, n - length);
+}
+
+bool stain_ime_active() {
+    return editor.active.load(std::memory_order_relaxed);
 }
 
 void stain_ime_blur() {

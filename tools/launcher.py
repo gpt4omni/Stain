@@ -4,8 +4,8 @@
 import json
 import os
 from pathlib import Path
+import stat
 import sys
-import tempfile
 from typing import NamedTuple
 
 
@@ -18,17 +18,24 @@ RECORDINGS = {
     "profile": ("Detailed profile", "View details with “stain analyze”."),
 }
 MODES = tuple(RECORDINGS)
+ARROW_MODES = {
+    "camera": ("Camera", "Turn using your mouse sensitivity."),
+    "game": ("Game keys", "Let the game handle both keys."),
+}
+ARROWS = tuple(ARROW_MODES)
 
 
 class Settings(NamedTuple):
     scale: int = 100
     fps: int = 0
     mode: str = "play"
+    arrows: str = "camera"
 
     def valid(self):
         return (type(self.scale) is int and MIN_SCALE <= self.scale <= 100
                 and type(self.fps) is int and self.fps in FPS_TARGETS
-                and type(self.mode) is str and self.mode in MODES)
+                and type(self.mode) is str and self.mode in MODES
+                and type(self.arrows) is str and self.arrows in ARROWS)
 
     def command(self, stain):
         if not self.valid():
@@ -36,6 +43,8 @@ class Settings(NamedTuple):
         argv = [stain, self.mode, "--scale", str(self.scale)]
         if self.fps:
             argv.extend(["--fps", str(self.fps)])
+        if self.arrows == "game":
+            argv.extend(["--arrows", "game"])
         return argv
 
 
@@ -46,16 +55,21 @@ def settings_path():
     return base / "stain" / "launcher.json"
 
 
-def needs_download(stain):
-    # Only the two portable packages include a self-contained verifier.
-    if not Path(stain).with_name("verify-android").is_dir():
-        return False
+def needs_download():
+    # Keep first-run and repair progress visible on native installs too.
+    # This only controls feedback. The native launcher checks the receipt.
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     current = data / "stain/packages/current"
-    # A partial installation also triggers sync. Keep its progress visible.
-    # The native launcher still validates the receipt before playing.
-    required = ("verified.txt", "base.apk", "libroblox.so")
-    return not (current.is_symlink() and all((current / name).is_file() for name in required))
+    if not current.is_symlink():
+        return True
+    try:
+        for name in ("verified.txt", "base.apk", "libroblox.so"):
+            info = (current / name).lstat()
+            if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                return True
+    except OSError:
+        return True
+    return False
 
 
 def load_settings(path):
@@ -76,6 +90,8 @@ def load_settings(path):
 
 
 def save_settings(path, settings):
+    import tempfile
+
     if not settings.valid():
         raise ValueError("Invalid launch settings")
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -114,7 +130,6 @@ window.stain.solid-csd { border: 1px solid #383838; box-shadow: none; }
 .stain .setting { font-weight: 700; font-size: 1.07em; }
 .stain .hint { color: #b4b4ba; }
 .stain.large-text .hint, .stain.large-text .error { font-size: 0.8em; }
-.stain.large-text .heading { font-size: 1.3em; }
 .stain .value { color: #ff465d; font-weight: 700; }
 .stain button.action {
   background: #111113; color: #fafafa; border: 1px solid #525257; border-radius: 4px;
@@ -258,10 +273,11 @@ def build_window(app, stain, player_env):
     launch, edit = actions(home, "Open", "Settings", "media-playback-start-symbolic",
                            "applications-system-symbolic")
 
-    preferences = column(6 if compact else 16)
+    preferences = column(6 if compact else 10)
     preferences.add_css_class("page")
     stack.add_child(preferences)
-    preferences.append(label("Settings", "heading"))
+    heading = label("Settings", "heading")
+    preferences.append(heading)
 
     def setting(name, hint, control, accessory=None):
         row = Gtk.Box(spacing=10 if compact else 18, vexpand=True)
@@ -302,10 +318,16 @@ def build_window(app, stain, player_env):
     show_percent(scale)
     setting("Render scale", "Lower values render fewer pixels on Wayland.", scale, value)
     preferences.append(scale)
-    choices, hints = zip(*RECORDINGS.values())
-    recording = Gtk.DropDown.new_from_strings(choices)
-    show_hint = setting("Performance data", hints[0], recording)
-    recording.connect("notify::selected", lambda r, _: show_hint(hints[r.get_selected()]))
+
+    def choice(name, options):
+        choices, hints = zip(*options.values())
+        control = Gtk.DropDown.new_from_strings(choices)
+        show_hint = setting(name, hints[0], control)
+        control.connect("notify::selected", lambda c, _: show_hint(hints[c.get_selected()]))
+        return control
+
+    recording = choice("Performance data", RECORDINGS)
+    arrows = choice("Left/right arrows", ARROW_MODES)
     save, cancel = actions(preferences, "Save", "Cancel", None, None)
 
     def show_home(*_):
@@ -322,6 +344,7 @@ def build_window(app, stain, player_env):
         fps.set_selected(FPS_TARGETS.index(settings.fps))
         scale.set_value(settings.scale)
         recording.set_selected(MODES.index(settings.mode))
+        arrows.set_selected(ARROWS.index(settings.arrows))
         stack.set_visible_child(preferences)
         window.set_default_widget(save)
         fps.grab_focus()
@@ -333,7 +356,7 @@ def build_window(app, stain, player_env):
     def apply(*_):
         nonlocal settings
         updated = Settings(round(scale.get_value()), FPS_TARGETS[fps.get_selected()],
-                           MODES[recording.get_selected()])
+                           MODES[recording.get_selected()], ARROWS[arrows.get_selected()])
         try:
             save_settings(path, updated)
         except OSError:
@@ -350,7 +373,7 @@ def build_window(app, stain, player_env):
             error("Could not open Stain. Check the installation.")
 
     def start(*_):
-        if not needs_download(stain):
+        if not needs_download():
             play()
             return
 
@@ -474,30 +497,70 @@ def build_window(app, stain, player_env):
             held.add(code)
         return False
 
-    keyboard = Gtk.EventControllerKey()
-    keyboard.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-    keyboard.connect("key-pressed", key_down)
-    keyboard.connect("key-released", lambda _, key, code, state: held.discard(code))
-    window.connect("notify::is-active", lambda *_: held.clear())
-    window.add_controller(keyboard)
+    def guard_keys(widget):
+        keyboard = Gtk.EventControllerKey()
+        keyboard.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keyboard.connect("key-pressed", key_down)
+        keyboard.connect("key-released", lambda _, key, code, state: held.discard(code))
+        widget.add_controller(keyboard)
+
+    # Each dropdown popup receives keys on its own surface. Keep Enter
+    # and Escape held until release even when the first press closes it.
+    popups = set()
+
+    def watch_popup(win, _):
+        focus = win.get_focus()
+        native = focus and focus.get_native()
+        if isinstance(native, Gtk.Popover) and native not in popups:
+            popups.add(native)
+            guard_keys(native)
+
+    def lost_focus(win, _):
+        # Opening a popup can deactivate the window for part of a frame.
+        if not win.is_active():
+            GLib.idle_add(lambda: None if win.is_active() else held.clear())
+
+    guard_keys(window)
+    window.connect("notify::focus-widget", watch_popup)
+    window.connect("notify::is-active", lost_focus)
     keys = Gtk.ShortcutController()
     keys.add_shortcut(Gtk.Shortcut.new(Gtk.ShortcutTrigger.parse_string("Escape"),
                                       Gtk.CallbackAction.new(escape)))
     window.add_controller(keys)
+
+    # Another activation can keep the application alive. Break the signal
+    # and controller callbacks that would retain the entire closed window.
+    def release(application, removed):
+        if removed == window:
+            window.remove_controller(keys)
+            stack.remove_controller(clicks)
+            for button in (launch, edit, save, cancel):
+                button.disconnect_by_func(clicked)
+            pending.clear()
+            application.disconnect(release_handler)
+
+    release_handler = app.connect("window-removed", release)
     show_home()
-    if compact:
-        # Leave room for two lines of feedback without shrinking any controls.
+    if areas:
+        # Large fonts can exceed the screen width even on a tall monitor.
+        # Reserve two lines of feedback plus the alert's vertical margins.
         width = window.measure(Gtk.Orientation.HORIZONTAL, -1).minimum
         height = window.measure(Gtk.Orientation.VERTICAL, width).minimum
-        height += 2 * rate_stat.measure(Gtk.Orientation.VERTICAL, -1).minimum
-        if any(area.width < width or area.height < height for area in areas):
+        height += 16 + 2 * rate_stat.measure(Gtk.Orientation.VERTICAL, -1).minimum
+        available = min(area.height for area in areas)
+        if height > available or any(area.width < width for area in areas):
+            window.add_css_class("compact")
             window.add_css_class("large-text")
+            mode_stat.set_wrap(True)
+            home.set_spacing(12)
             preferences.set_spacing(4)
-            # Let the logo yield space to the alert. The hidden Settings page
-            # would otherwise impose its full minimum height on the home page.
+        if height > available:
+            # Let the logo and Settings heading yield space to the alert.
+            # Each page should only impose its own minimum height.
+            heading.set_visible(False)
             hero.set_size_request(-1, 96)
             stack.set_vhomogeneous(False)
-            window.props.default_height = min(area.height for area in areas)
+            window.props.default_height = available
     return window
 
 

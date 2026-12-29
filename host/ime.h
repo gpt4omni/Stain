@@ -7,6 +7,7 @@ union SDL_Event;
 using StainEdit = void (*)(JNIEnv*, jclass, jlong, jstring, jboolean, jint);
 void stain_ime_focus(JNIEnv*, jlong, jbyteArray);
 void stain_ime_blur();
+bool stain_ime_active();
 bool stain_ime_event(const SDL_Event&, JNIEnv*, jclass, StainEdit);
 
 // Main thread. The composition indicator never receives actual text.

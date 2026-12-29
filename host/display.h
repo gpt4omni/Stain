@@ -26,6 +26,8 @@ bool stain_display_focused();
 // Once the client draws its pointer, suppress the OS cursor over the active
 // window. Call from the SDL thread when the activity starts or stops rendering.
 void stain_display_client_ready(bool ready);
+// The input adapter confirmed a first-person or center-locked wheel zoom.
+void stain_zoom_transition();
 // Current monitor mode, in Hz. Returns zero if the refresh rate is unknown.
 float stain_display_refresh_rate();
 // Main thread only. Sorted rates reported for the window's current monitor.

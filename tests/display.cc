@@ -13,6 +13,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <barrier>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -443,6 +444,35 @@ static void test_stale_replacements(SDL_Window* main) {
         test_swapchain(active, true);
         test_swapchain(create_test_chain(637, 496), false);
     }
+
+    // Race the presenter against each SDL resize. A present during publication
+    // must not trigger a second hint for the same transition. The last present
+    // always runs after the resize completes.
+    resize(960, 540);
+    active = create_test_chain(960, 540);
+    constexpr int moves = 128;
+    std::barrier phase(2);
+    std::thread renderer([&] {
+        for (int i = 0; i < moves; ++i) {
+            int hints = 0;
+            auto draw = [&] {
+                int result = present(nullptr, &info);
+                CHECK(!result || result == suboptimal);
+                hints += result == suboptimal;
+            };
+            phase.arrive_and_wait();
+            for (int j = 0; j < 2048; ++j) draw();
+            phase.arrive_and_wait();
+            draw();
+            CHECK(hints == 1);
+        }
+    });
+    for (int i = 0; i < moves; ++i) {
+        phase.arrive_and_wait();
+        resize(i % 2 ? 637 : 1100, i % 2 ? 496 : 716);
+        phase.arrive_and_wait();
+    }
+    renderer.join();
 }
 
 static void test_egl(void* window, SDL_Window* main) {
@@ -659,11 +689,27 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(SDL_CursorVisible());
     stain_display_client_ready(true);
     CHECK(!SDL_CursorVisible());
-    send(id, SDL_EVENT_WINDOW_MINIMIZED);
-    CHECK(SDL_CursorVisible());
-    send(id, SDL_EVENT_WINDOW_MOUSE_ENTER);
-    CHECK(SDL_CursorVisible());
-    send(id, SDL_EVENT_WINDOW_FOCUS_GAINED);
+    auto regain = [&] {
+        send(id, SDL_EVENT_WINDOW_MOUSE_ENTER);
+        send(id, SDL_EVENT_WINDOW_FOCUS_GAINED);
+    };
+    for (auto restore : {SDL_EVENT_WINDOW_RESTORED, SDL_EVENT_WINDOW_MAXIMIZED, SDL_EVENT_WINDOW_SHOWN}) {
+        send(id, SDL_EVENT_WINDOW_MINIMIZED);
+        CHECK(SDL_CursorVisible());
+        regain(); // a delayed focus gain cannot unminimize the window
+        CHECK(SDL_CursorVisible());
+        send(id, restore);
+        regain();
+        CHECK(!SDL_CursorVisible());
+    }
+    send(id, SDL_EVENT_WINDOW_HIDDEN);
+    for (auto type : {SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_RESTORED, SDL_EVENT_WINDOW_MAXIMIZED}) {
+        send(id, type);
+        regain();
+        CHECK(SDL_CursorVisible());
+    }
+    send(id, SDL_EVENT_WINDOW_SHOWN);
+    regain();
     CHECK(!SDL_CursorVisible());
 }
 
@@ -727,6 +773,8 @@ static void test_drag_batch(SDL_WindowID id) {
             received.push_back(int(e.motion.xrel));
         } else if (e.type == SDL_EVENT_KEY_DOWN) {
             received.push_back(3);
+        } else if (e.type == SDL_EVENT_KEY_UP) {
+            received.push_back(5);
         }
     });
     auto push = [id](SDL_EventType type, float delta = 0) {
@@ -734,8 +782,10 @@ static void test_drag_batch(SDL_WindowID id) {
         e.type = type;
         e.button.windowID = id;
         if (type == SDL_EVENT_MOUSE_MOTION) e.motion.xrel = delta;
-        else if (type == SDL_EVENT_KEY_DOWN) e.key.scancode = SDL_SCANCODE_W;
-        else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN || type == SDL_EVENT_MOUSE_BUTTON_UP)
+        else if (type == SDL_EVENT_KEY_DOWN || type == SDL_EVENT_KEY_UP) {
+            e.key.scancode = SDL_SCANCODE_W;
+            e.key.timestamp = SDL_MS_TO_NS(10);
+        } else if (type == SDL_EVENT_MOUSE_BUTTON_DOWN || type == SDL_EVENT_MOUSE_BUTTON_UP)
             e.button.button = SDL_BUTTON_RIGHT;
         CHECK(SDL_PushEvent(&e));
     };
@@ -756,6 +806,17 @@ static void test_drag_batch(SDL_WindowID id) {
     push(SDL_EVENT_WINDOW_FOCUS_GAINED);
     push(SDL_EVENT_MOUSE_MOTION, 93);
     CHECK(stain_pump() && received == std::vector<int>({4, 93}));
+
+    // A close inside a buffered drag must flush a deferred key release,
+    // stop the pump and discard the remaining motion.
+    received.clear();
+    stain_display_client_ready(true);
+    push(SDL_EVENT_MOUSE_BUTTON_DOWN);
+    push(SDL_EVENT_KEY_DOWN);
+    push(SDL_EVENT_KEY_UP);
+    push(SDL_EVENT_WINDOW_CLOSE_REQUESTED);
+    push(SDL_EVENT_MOUSE_MOTION, 94);
+    CHECK(!stain_pump() && received == std::vector<int>({1, 3, 5}));
     stain_on_event(nullptr);
 }
 
@@ -853,6 +914,37 @@ static void test_decorations() {
     check("Hyprland", true);
 }
 
+static void test_zoom_pacing() {
+    using namespace stain::framerate;
+    constexpr std::uint64_t start = 1'000'000'000;
+    CHECK(!zoom_deadline(0, start) && !zoom_deadline(500, start));
+    CHECK(!zoom_wait_ns(0, 0, start));
+    const auto end = zoom_deadline(501, start);
+    CHECK(end == start + zoom_duration_ns);
+    CHECK(zoom_wait_ns(end, 0, start) == zoom_period_ns);
+    CHECK(zoom_wait_ns(end, start, start + 500'000) == zoom_period_ns - 500'000);
+    CHECK(!zoom_wait_ns(end, start, start + 2 * zoom_period_ns)); // already slower
+    CHECK(zoom_wait_ns(end, end - 1000, end - 200) == 200);
+    CHECK(!zoom_wait_ns(end, end - 1000, end));
+    // A second qualified wheel event extends the window from that event.
+    const auto extended = zoom_deadline(4000, end - 1);
+    CHECK(zoom_wait_ns(extended, start, end) == zoom_period_ns - 1);
+    CHECK(!zoom_wait_ns(extended, end, extended + 1));
+}
+
+static void test_egl_pacing() {
+    using stain::framerate::skip_egl_wait;
+    CHECK(!skip_egl_wait(0, 60));
+    CHECK(!skip_egl_wait(60, 59.94f));
+    CHECK(!skip_egl_wait(144, 143.86f));
+    CHECK(!skip_egl_wait(120, 144));
+    CHECK(skip_egl_wait(90, 60));
+    CHECK(skip_egl_wait(240, 144));
+    CHECK(!skip_egl_wait(240, 0));
+    CHECK(skip_egl_wait(241, 0));
+    CHECK(skip_egl_wait(300, 360));
+}
+
 // Simulate a driver that still reports the last swapped buffer during a
 // resize. The SDL callback below is the only point at which we query EGL.
 static void test_cached_egl_size() {
@@ -948,8 +1040,8 @@ static void test_resize_during_focus() {
     stain_display_output_pixels(&w, &h);
     CHECK(w == 1100 && h == 716);
 
-    // SDL can expose or change the scale after a reentrant configure,
-    // before either a size notification or the next pointer event.
+    // A window state change can follow a reentrant configure before
+    // either a size notification or the next pointer event.
     static int requested = 1100, seen;
     static Uint32 refresh;
     stain_on_event([](const SDL_Event& e) {
@@ -962,7 +1054,10 @@ static void test_resize_during_focus() {
             seen = requested;
         }
     });
-    for (auto type : {SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED}) {
+    for (auto type : {SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+                      SDL_EVENT_WINDOW_ENTER_FULLSCREEN, SDL_EVENT_WINDOW_LEAVE_FULLSCREEN,
+                      SDL_EVENT_WINDOW_DISPLAY_CHANGED, SDL_EVENT_WINDOW_RESTORED,
+                      SDL_EVENT_WINDOW_FOCUS_LOST}) {
         ++requested;
         refresh = type;
         SDL_Event focus{};
@@ -973,6 +1068,7 @@ static void test_resize_during_focus() {
         CHECK(SDL_PushEvent(&focus));
         CHECK(stain_pump() && seen == requested);
     }
+    test_drag_batch(main_id);
     stain_display_close();
     stain_display_output_pixels(&w, &h);
     CHECK(w == 0 && h == 0 && stain_window_size().pixel_width == 0);
@@ -982,6 +1078,8 @@ static void test_resize_during_focus() {
 int main(int argc, char** argv) {
     test_profile_dispatch();
     test_idle_viewport();
+    test_zoom_pacing();
+    test_egl_pacing();
     test_extents();
     test_present_count();
     test_buffer_meter();
@@ -1024,7 +1122,6 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         test_wait();
         test_key_repeat(main_id);
-        test_drag_batch(main_id);
     }
     int expected_scale = 0;
     for (int i = 1; i < argc; ++i) {

@@ -6,7 +6,7 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.4.0 · Roblox for Linux x86-64
+Stain 0.5.0 · Roblox for Linux x86-64
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain meter [options]         Start Roblox and record frame statistics
@@ -25,6 +25,8 @@ Stain 0.4.0 · Roblox for Linux x86-64
   --fps N     Request 30 to 4000 FPS for this launch (default in-game setting).
   --scale N   Wayland render scale for one launch, 25 to 100% (default 100%).
               Lower values render fewer pixels and may soften the image.
+  --arrows camera|game   Left and right turn with mouse sensitivity (default)
+                         or pass through to the game as keys.
 """
 }
 
@@ -99,6 +101,7 @@ priv fn number(value: str) -> bool {
 }
 
 priv fn valid_option(flag: str, value: str) -> bool {
+    if flag == "--arrows" { return value == "camera" || value == "game" }
     let n = std.num.parse_u64(value) ?? return false
     if value != "$n" { return false }
     match flag {
@@ -108,13 +111,23 @@ priv fn valid_option(flag: str, value: str) -> bool {
     }
 }
 
+priv fn valid_options(args: Vec<str>) -> bool {
+    if args.len() % 2 == 0 || args.len() > 7 { return false }
+    for i in 0..(args.len() / 2) {
+        let flag = args[2 * i + 1]
+        if !valid_option(flag, args[2 * i + 2]) { return false }
+        for j in 0..i {
+            if flag == args[2 * j + 1] { return false }
+        }
+    }
+    true
+}
+
 priv fn valid(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
     let n = args.len()
     match args[0] {
-        "play" | "meter" | "profile" | "smoke" => n == 1 ||
-            ((n == 3 || n == 5) && valid_option(args[1], args[2]) &&
-                (n == 3 || (args[1] != args[3] && valid_option(args[3], args[4])))),
+        "play" | "meter" | "profile" | "smoke" => valid_options(args),
         "launcher" | "sync" | "doctor" | "help" | "--help" => n == 1,
         "analyze" => n <= 3,
         "report" => n == 1 || (n == 2 && args[1] == "game"),
@@ -126,8 +139,8 @@ priv fn valid(args: Vec<str>) -> bool {
 
 priv fn selected(root: str) -> str needs { std.sys.Fs } {
     let link = std.sys.Fs.read_link("$root/current") ?? ""
-    let parts = link.split("/")
-    if parts.len() != 2 || parts[0] != "builds" || !number(parts[1]) { return "" }
+    let code = link.strip_prefix("builds/") ?? return ""
+    if !number(code) { return "" }
     let dir = "$root/$link"
     let expected = std.sys.Fs.read_text("$dir/verified.txt") ?? return ""
     let actual = ""
@@ -208,12 +221,10 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         return 1
     }
     let command = args[0]
-    let env = std.sys.Env.snapshot()
-    for (key, _) in std.sys.Env.vars() {
-        if key.starts_with("STAIN_") {
-            env = env.unset(key)
-        }
-    }
+    // Drop launch overrides in one pass, including values that aren't UTF-8.
+    let entries = std.sys.Env.vars_bytes()
+    entries.retain(|entry| !std.bytes.starts_with(entry.key.view_of(), "STAIN_"))
+    let env = std.sys.EnvMap.from_entries_in(std.sys.EnvCase.host(), entries)?
     let smoke = command == "smoke"
     let profile = if smoke { "$root/smoke" } else { "$root/player" }
     let xdg = if smoke { "$profile/xdg" } else { root.clone() }
@@ -221,13 +232,12 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     env = env.set("XDG_CACHE_HOME", "$xdg/cache")?
     env = env.set("XDG_CONFIG_HOME", "$xdg/config")?
     env = env.set("XDG_STATE_HOME", "$xdg/state")?
-    for i in 1..args.len() {
-        if args[i] == "--scale" && args[i + 1] != "100" {
-            env = env.set("STAIN_RENDER_SCALE", args[i + 1])?
-        }
-        if args[i] == "--fps" {
-            env = env.set("STAIN_FPS_TARGET", args[i + 1])?
-        }
+    for i in 0..((args.len() - 1) / 2) {
+        let flag = args[2 * i + 1]
+        let value = args[2 * i + 2]
+        if flag == "--scale" && value != "100" { env = env.set("STAIN_RENDER_SCALE", value)? }
+        if flag == "--fps" { env = env.set("STAIN_FPS_TARGET", value)? }
+        if flag == "--arrows" && value == "game" { env = env.set("STAIN_ARROW_KEYS", value)? }
     }
     let argv = runtime_args(binary, build, profile, args)
     if command == "assets" { return execute(argv, env) }
@@ -281,9 +291,9 @@ priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
-        if args.contains("--scale") || args.contains("--fps") {
+        if args.contains("--scale") || args.contains("--fps") || args.contains("--arrows") {
             std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 4000.")
-            std.sys.Stdio.eprintln("Try stain play --scale 75 --fps 240.")
+            std.sys.Stdio.eprintln("--arrows takes camera or game. Try stain play --scale 75 --fps 240 --arrows game.")
         } else {
             std.sys.Stdio.eprintln(help())
         }

@@ -51,6 +51,7 @@ int leave_messages, deferred_leave;
 int frame_settings, camera_queries;
 bool request_camera, camera_centered, fail_lock, hold_right;
 bool have_mouse_wheel = true;
+bool have_pan = true, can_pan;
 float current_hz = 144.f;
 std::vector<float> display_rates{59.94f, 60.f, 144.f};
 std::string rate_trace;
@@ -527,7 +528,11 @@ void stain_java_focus(jobject self) { focused_activity = self; }
 bool stain_display_focused() { return display_focus; }
 float stain_display_refresh_rate() { return current_hz; }
 std::vector<float> stain_display_refresh_rates() { return display_rates; }
-void stain_input_camera(bool center) { if (!hold_right) camera_centered = center; }
+void stain_input_camera(bool center, const StainDirectInput* direct) {
+    assert(direct);
+    can_pan = direct->pan != nullptr;
+    if (!hold_right) camera_centered = center;
+}
 void stain_display_client_ready(bool ready) {
     assert(dispatch);
     trace += ready ? '>' : '<';
@@ -575,6 +580,8 @@ void* stain_symbol(void*, const char* symbol) {
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativePassMouseButton"))
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jboolean, jint>);
+    if (s == "Java_com_roblox_engine_jni_NativeInputInterface_nativePassMousePan" && have_pan)
+        return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativePassMouseWheel") && have_mouse_wheel)
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativeRetryInit")) return reinterpret_cast<void*>(retry);
@@ -606,6 +613,7 @@ void* stain_symbol(void*, const char* symbol) {
 }
 
 int main() {
+    assert(unsetenv("STAIN_ARROW_KEYS") == 0);
     test_editor();
     assert(setenv("STAIN_VERSION_NAME", "2.749.1427", 1) == 0);
     fail_platform = true;
@@ -692,7 +700,7 @@ int main() {
     assert(trace == "FAD");
     stain_activity_tick();
     assert(trace == "FAD>GWBDM");
-    assert(camera_queries == 1 && camera_centered);
+    assert(camera_queries == 1 && camera_centered && can_pan);
     request_camera = false;
     stain_activity_engine_ready();
     stain_activity_tick();
@@ -845,6 +853,20 @@ int main() {
     trace.clear();
     stain_activity_stop();
     assert(!leave_messages && trace == "M<Q-PXET");
+
+    // A missing pan API or an explicit Game keys choice keeps raw arrows.
+    for (bool available : {false, true}) {
+        have_pan = available;
+        if (available) assert(setenv("STAIN_ARROW_KEYS", "game", 1) == 0);
+        observer = nullptr;
+        can_pan = true;
+        assert(start() == 0);
+        stain_activity_engine_ready();
+        stain_activity_tick();
+        assert(!can_pan);
+        stain_activity_stop();
+    }
+    assert(unsetenv("STAIN_ARROW_KEYS") == 0);
 
     // Missing a direct pointer callback leaves GameActivity in control.
     observer = nullptr;

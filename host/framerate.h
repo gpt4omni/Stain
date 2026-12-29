@@ -1,5 +1,7 @@
 #pragma once
+#include <algorithm>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
 #include <string_view>
 
@@ -19,6 +21,26 @@ inline unsigned target() {
         return value ? parse(value) : 0u;
     }();
     return fps;
+}
+
+// Keep high targets unlocked even if SDL has no refresh estimate. Compare
+// lower requests against the monitor's nominal Hz (e.g. 59.94 counts as 60).
+constexpr bool skip_egl_wait(unsigned fps, float hz) {
+    return fps > 240 || (hz > 0 && fps > hz + 0.5f);
+}
+
+// At very high frame rates the avatar fade can stall at a first-person
+// boundary. A wheel zoom that enters or uses center lock opens this window.
+constexpr std::uint64_t zoom_duration_ns = 550'000'000;
+constexpr std::uint64_t zoom_period_ns = 1'000'000'000 / 240;
+constexpr std::uint64_t zoom_deadline(unsigned fps, std::uint64_t now) {
+    return fps > 500 ? now + zoom_duration_ns : 0;
+}
+
+constexpr std::uint64_t zoom_wait_ns(std::uint64_t until, std::uint64_t previous, std::uint64_t now) {
+    if (now >= until) return 0;
+    const auto due = std::max(previous, until - zoom_duration_ns) + zoom_period_ns;
+    return due > now ? std::min(due, until) - now : 0;
 }
 
 // The renderer can queue main-thread work without a wake. Check four

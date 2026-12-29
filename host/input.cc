@@ -1,4 +1,6 @@
 #include "input.h"
+#include "ime.h"
+#include "join.h"
 #include "profile.h"
 #include "display.h"
 #include "jni_vm.h"
@@ -146,7 +148,7 @@ jint meta_state(SDL_Keymod mod) {
 }
 
 struct HeldKey {
-    enum Route { Idle, Bootstrap, Fallback, Direct, Editor } route;
+    enum Route { Idle, Bootstrap, Fallback, Direct, Consumed, Pan } route;
     SDL_KeyboardID keyboard;
     jint repeats;
     SDL_Keymod modifier;
@@ -181,11 +183,15 @@ struct Event {
     float dx{}, dy{}, hscroll{}, vscroll{};
 };
 
-// No JNI allocation per event. An event is readable only during its callback.
+// Only the SDL event thread dispatches input and advances the camera.
+// Keep its held keys and pointer state out of each worker's TLS.
+HeldKey keys[SDL_SCANCODE_COUNT];
+Motion mouse, touch;
+
+// No JNI allocation per event. Only the callback's thread can read it.
 thread_local const Event* current;
-thread_local HeldKey keys[SDL_SCANCODE_COUNT];
 thread_local SDL_Keymod modifiers;
-thread_local Motion mouse, touch;
+constexpr auto chord = SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE;
 thread_local bool mouse_direct, cursor_restored;
 struct Camera {
     // Keep subpixel deltas from disappearing during long turns.
@@ -194,6 +200,34 @@ struct Camera {
     bool centered;
 };
 thread_local Camera camera;
+
+// First person and Shift Lock share the same center-lock bit. Shift Lock
+// keeps it set across zooms. With a free pointer require an actual lock
+// shortly after a zoom-in, so regular scrolling leaves pacing alone.
+struct {
+    Uint64 until;
+    unsigned attempt;
+} zoom;
+
+void arm_zoom(float dy) {
+    zoom = {};
+    if ((!camera.centered && dy < 0) || mouse.buttons || !SDL_GetKeyboardFocus() ||
+        (modifiers & chord) || stain_ime_active()) return;
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (game.phase != StainFrameState::Phase::Game) return;
+    if (camera.centered) stain_zoom_transition();
+    else zoom = {SDL_GetTicksNS() + 300'000'000, game.attempt};
+}
+
+void check_zoom() {
+    const auto pending = zoom;
+    zoom = {};
+    if (!pending.until || mouse.buttons || (modifiers & chord) ||
+        SDL_GetTicksNS() > pending.until || !SDL_GetKeyboardFocus() || stain_ime_active()) return;
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (game.phase == StainFrameState::Phase::Game && game.attempt == pending.attempt)
+        stain_zoom_transition();
+}
 
 void* native(const char* name, const char* signature) {
     if (auto ptr = stain_native("com/google/androidgamesdk/GameActivity", name, signature))
@@ -221,7 +255,7 @@ struct Target {
     }
 
     void key(const HeldKey& k, KeyCode code, bool down, jint unicode, bool canceled = false) const {
-        if (k.route == HeldKey::Editor) return;
+        if (k.route == HeldKey::Consumed || k.route == HeldKey::Pan) return;
         if (k.route == HeldKey::Direct && direct && direct->key) {
             direct->key(stain_env(), direct->graphics, down, code.scan, code.android, JNI_FALSE);
             return;
@@ -263,6 +297,87 @@ struct Target {
     }
 };
 
+SDL_FPoint mouse_scale(const StainWindowSize& size, bool direct) {
+    // Direct engine callbacks use density-independent units. Android
+    // MotionEvent coordinates (including touch) remain surface pixels.
+    const float factor = direct ? size.dp_per_pixel : 1.f;
+    return {size.scale_x * factor, size.scale_y * factor};
+}
+
+// Only unmodified horizontal arrows in a loaded game can start a pan.
+// The SDL thread owns the whole hold, including its final partial interval.
+struct {
+    Uint64 last;
+    unsigned attempt;
+} pan;
+
+bool panning() {
+    return keys[SDL_SCANCODE_LEFT].route == HeldKey::Pan ||
+           keys[SDL_SCANCODE_RIGHT].route == HeldKey::Pan;
+}
+
+void stop_panning() {
+    for (auto sc : {SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT})
+        if (keys[sc].route == HeldKey::Pan) keys[sc].route = HeldKey::Consumed;
+}
+
+// An entire tap can arrive in the same event batch. Use SDL's original
+// edge times, on the same clock as the intervening camera ticks.
+Uint64 pan_time(const SDL_KeyboardEvent& e) {
+    const auto now = SDL_GetTicksNS();
+    return e.timestamp && e.timestamp < now ? e.timestamp : now;
+}
+
+void advance_pan(const StainDirectInput* direct, Uint64 now, bool flush) {
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (!direct || !direct->pan || game.phase != StainFrameState::Phase::Game ||
+        game.attempt != pan.attempt || stain_ime_active()) {
+        stop_panning();
+        return;
+    }
+    if (now <= pan.last) return;
+    const auto elapsed = now - pan.last;
+    // Batch at most half a millisecond, flushing unconditionally on edges.
+    if (!flush && elapsed < 500'000) return;
+    pan.last = now;
+    const int direction = (keys[SDL_SCANCODE_RIGHT].route == HeldKey::Pan) -
+                          (keys[SDL_SCANCODE_LEFT].route == HeldKey::Pan);
+    if (!direction) return;
+    // At sensitivity 1 the native camera turns 120 degrees per second for
+    // a held arrow and 17.5 degrees per pan unit. Pan uses the live mouse
+    // slider, independent of pixel density. Limit the first step after a stall.
+    constexpr float rate = 120.f / 17.5f;
+    const float delta = direction * rate * (std::min<Uint64>(elapsed, 50'000'000) * 1.e-9f);
+    const auto size = stain_window_size();
+    const auto scale = mouse_scale(size, true);
+    const auto& p = mouse.points[0];
+    const float x = mouse.count ? p.x * scale.x : size.pixel_width * .5f * size.dp_per_pixel;
+    const float y = mouse.count ? p.y * scale.y : size.pixel_height * .5f * size.dp_per_pixel;
+    direct->pan(stain_env(), direct->input, x, y, delta, 0.f);
+}
+
+bool start_pan(const StainDirectInput& direct, const SDL_KeyboardEvent& e) {
+    if (e.scancode != SDL_SCANCODE_LEFT && e.scancode != SDL_SCANCODE_RIGHT) return false;
+    // Never combine a native arrow's fixed speed with an opposite pan.
+    // A modified chord belongs to the game until the keys are released.
+    if (!direct.pan || (e.mod & chord)) {
+        stop_panning();
+        return false;
+    }
+    const auto opposite = e.scancode == SDL_SCANCODE_LEFT ? SDL_SCANCODE_RIGHT : SDL_SCANCODE_LEFT;
+    const auto other = keys[opposite].route;
+    if (other != HeldKey::Idle && other != HeldKey::Pan && other != HeldKey::Consumed) return false;
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (game.phase != StainFrameState::Phase::Game || stain_ime_active()) return false;
+    auto now = pan_time(e);
+    if (panning()) {
+        now = std::max(now, pan.last);
+        advance_pan(&direct, now, true);
+    }
+    pan = {now, game.attempt};
+    return true;
+}
+
 void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consumed) {
     modifiers = e.mod;
     auto code = keycode(e.scancode);
@@ -274,8 +389,9 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
         // Keep the original path until release. Even an unmarked duplicate
         // down after text entry ends must not begin a gameplay hold.
         auto route = HeldKey::Bootstrap;
-        if (ime_consumed) route = HeldKey::Editor;
+        if (ime_consumed) route = HeldKey::Consumed;
         else if (target.direct) route = target.direct->key ? HeldKey::Direct : HeldKey::Fallback;
+        if (route == HeldKey::Direct && start_pan(*target.direct, e)) route = HeldKey::Pan;
         key = {route, e.which, 0, key_modifier(e), target.time};
     } else if (down) {
         // Gameplay needs a single press even if GameActivity handles it.
@@ -284,6 +400,7 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
         ++key.repeats;
     }
 
+    if (!down && key.route == HeldKey::Pan) advance_pan(target.direct, pan_time(e), true);
     SDL_Keycode ch = 0;
     if (!ime_consumed && (key.route == HeldKey::Bootstrap || key.route == HeldKey::Fallback)) {
         ch = SDL_GetKeyFromScancode(e.scancode, e.mod, false);
@@ -310,16 +427,10 @@ void cancel_keys(const Target& target, SDL_KeyboardID which = 0) {
     for (int i = 0; i < SDL_SCANCODE_COUNT; ++i) {
         auto& key = keys[i];
         if (key.route == HeldKey::Idle || (which && key.keyboard != which)) continue;
+        if (key.route == HeldKey::Pan) pan.last = SDL_GetTicksNS();
         target.key(key, keycode(SDL_Scancode(i)), false, 0, true);
         key = {};
     }
-}
-
-SDL_FPoint mouse_scale(const StainWindowSize& size, bool direct) {
-    // Direct engine callbacks use density-independent units. Android
-    // MotionEvent coordinates (including touch) remain surface pixels.
-    const float factor = direct ? size.dp_per_pixel : 1.f;
-    return {size.scale_x * factor, size.scale_y * factor};
 }
 
 SDL_FPoint touch_scale() {
@@ -495,22 +606,29 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
 
 } // namespace
 
-void stain_input_camera(bool locked_center) {
+void stain_input_camera(bool locked_center, const StainDirectInput* direct) {
+    if (panning()) advance_pan(direct, SDL_GetTicksNS(), false);
     // The native also reports some right drags as center locks. Preserve
     // the drag's anchor until button-up and then follow the next poll.
     // Keep GameActivity gestures absolute until their final release.
     if ((mouse.buttons & 2) || (mouse.buttons && !mouse_direct)) return;
+    const bool centered = camera.centered;
     if (locked_center && !camera.window) capture_camera(SDL_GetKeyboardFocus(), true);
     if (!locked_center) release_camera(true);
+    if (!centered && camera.centered) check_zoom();
 }
 
 void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
                         const StainDirectInput* direct, bool ime_consumed) {
     stain::profile::Scope input_time(stain::profile::Stage::Input);
     Target target{activity, handle, uptime(event.common.timestamp), direct};
+    if (ime_consumed && panning()) stop_panning();
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
+        if (ime_consumed || event.key.scancode == SDL_SCANCODE_LSHIFT ||
+            event.key.scancode == SDL_SCANCODE_RSHIFT || event.key.scancode == SDL_SCANCODE_ESCAPE)
+            zoom = {};
         keyboard(target, event.key, ime_consumed);
         break;
     case SDL_EVENT_KEYBOARD_REMOVED:
@@ -518,6 +636,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
+        zoom = {};
         mouse_button(target, event.button);
         break;
     case SDL_EVENT_MOUSE_MOTION: {
@@ -551,7 +670,11 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         mouse_position(w.mouse_x, w.mouse_y, api != nullptr, w.which);
         if (api) {
             const auto p = mouse.position(0);
-            if (w.y) api->wheel(stain_env(), api->input, p.x, p.y, w.y * sign);
+            const float dy = w.y * sign;
+            if (dy && std::isfinite(dy)) {
+                arm_zoom(dy);
+                api->wheel(stain_env(), api->input, p.x, p.y, dy);
+            }
             return;
         }
         target.motion(mouse, Scroll, 0, 0, 0, w.x * sign, w.y * sign);
@@ -570,6 +693,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_DESTROYED:
+        zoom = {};
         release_camera(false);
         cancel_keys(target);
         if (mouse.buttons) {
