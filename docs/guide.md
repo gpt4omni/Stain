@@ -109,10 +109,11 @@ return the pointer to the start of the drag. In first person and Shift
 Lock, Stain follows the game's request to keep the pointer centered.
 Switching away from the game releases the pointer.
 
-By default, **←** and **→** turn the camera at a speed that follows
-your in-game **Camera Sensitivity**. To use the keys for steering or
-other game controls, choose **Settings → Left/right arrows → Game keys**
-in Stain and save. For one launch, use `stain play --arrows game`.
+By default, holding **←** or **→** on its own turns the camera at a speed
+that follows your in-game **Camera Sensitivity**, including in Shift Lock.
+For steering or other game controls, choose
+**Settings → Left/right arrows → Game keys** in Stain and save.
+For one launch, use `stain play --arrows game`.
 The up and down arrows keep their usual behavior.
 
 In a game, press **Esc** and open **Settings → Display & Graphics**.
@@ -133,9 +134,9 @@ power consumption. A target of 2,000 FPS allows 0.5 ms per frame.
 At targets above 500 FPS, the avatar can stay visible in first person
 or turn transparent after zooming out. Stain briefly limits rendering
 to 240 FPS so the fade can finish. The limit lasts 0.55 seconds after
-scrolling into first person or using the vertical wheel with the pointer
-centered, including Shift Lock. Each qualifying scroll restarts the timer.
-Your saved frame rate stays the same.
+you enter first person with the wheel or scroll vertically while the
+pointer is centered, including in Shift Lock. Each qualifying scroll
+restarts the timer. Your saved frame rate stays the same.
 
 The OpenGL ES fallback normally waits one display refresh per frame.
 When your target exceeds the display's reported refresh rate, Stain asks

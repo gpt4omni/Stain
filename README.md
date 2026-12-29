@@ -11,9 +11,10 @@
 </p>
 
 Stain runs the Android x86-64 edition of Roblox on Linux. Choose your
-FPS target and render scale, then hit **Open**. The launcher exits when
-the player starts. Together, the launcher binary and native host weigh
-**1.21 MiB**, excluding Roblox and bundled dependencies.
+FPS target and render scale in **Settings**, then select **Save** and
+**Open**. The launcher exits when the player starts. Together, the
+launcher binary and native host weigh **1.21 MiB**, excluding Roblox
+and bundled dependencies.
 
 [Blood](https://github.com/anomalyco/blood) powers the launcher, event loop,
 asset index, display calculations and frame meter. Native C and C++ adapters
@@ -70,17 +71,17 @@ If FUSE is unavailable, run `./Stain-0.5.0-x86_64.AppImage --appimage-extract-an
 
 ## Performance
 
-### 0.4.0 comparison
+Compared with 0.4.0 across 24 local runs, Stain 0.5.0 cut median RAM use
+by **24 MiB** in 1 Player Baseplate and **29 MiB** in Tower of Hell. It averaged
+**3,511 FPS** in Baseplate (+4.0%) and **1,464 FPS** in the tower (−3.1%).
 
-Stain 0.4.0 averaged over **3,300 FPS** in all three runs of **1 Player Baseplate**.
-In **Tower of Hell**, its median was **1,343 FPS**. Sober led on median FPS
-in both games. Stain had the highest median 1% low in both.
+![Stain 0.5.0 and 0.4.0 game submissions, 1% lows and resident memory](docs/benchmarks-0.5.svg)
 
-![Game benchmarks showing every trial and the median FPS for each client](docs/benchmarks.svg)
-
-We counted new game buffers submitted to Wayland. Your display can show
-fewer frames. Cordial ran near a 240 FPS ceiling between pauses.
-[See the setup, limits and all 18 runs](docs/benchmarks.md).
+We counted new game buffers submitted to Wayland on a Core i9-11900 and
+GTX 1080 Ti at 1280×720. Your display can show fewer frames. The averages
+include three pauses of about 4.7 seconds across the two versions.
+[See the test setup and individual runs](docs/benchmarks-0.5.md) or
+[read the earlier comparison with Sober and Cordial](docs/benchmarks.md).
 
 Stain reads uncompressed assets directly from the mapped APK. In a
 [warm-cache benchmark](docs/build.md#reproduce-the-asset-benchmark),
@@ -88,7 +89,8 @@ getting a view of 605 assets took **1.22 ms** with the mapped reader
 and **33.59 ms** with the ZIP reader.
 
 To measure your setup, choose **Settings → Performance data → Detailed profile**,
-play for at least a minute, then close the player and run one of the following.
+select **Save**, then **Open**. Play for at least a minute, close the player
+and run one of the following commands.
 
 ```sh
 flatpak run io.github.gpt4omni.Stain analyze

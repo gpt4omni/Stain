@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="992" height="494" viewBox="0 0 992 494" role="img" aria-labelledby="title desc">
+<title id="title">Frame submissions and resident memory across Stain releases</title>
+<desc id="desc">1 Player Baseplate, Stain 0.4.0, 3,375.6 average submitted FPS, 1,249.4 median 1% low, 938.1 MiB median RSS. 1 Player Baseplate, Stain 0.5.0, 3,510.8 average submitted FPS, 1,308.7 median 1% low, 913.8 MiB median RSS. Tower of Hell, Stain 0.4.0, 1,511.2 average submitted FPS, 475.3 median 1% low, 1,072.2 MiB median RSS. Tower of Hell, Stain 0.5.0, 1,464.2 average submitted FPS, 472.2 median 1% low, 1,042.8 MiB median RSS.</desc>
+<rect x="0" y="0" width="992" height="494" rx="16" fill="#09090b"/>
+<g font-family="DejaVu Sans,Arial,sans-serif">
+<path transform="translate(27,11) scale(.435)" fill="#e00020" d="M43 30H117L49 58L101 67V78L86 98H12L77 71L26 63V51Z"/>
+<text x="91" y="49" fill="#fafafa" font-size="28" font-weight="700" text-anchor="start">Stain 0.5.0 vs 0.4.0</text>
+<text x="958" y="46" fill="#bbbbc5" font-size="16" font-weight="700" text-anchor="end" letter-spacing="0.8">24 LAUNCHES    /    1280 × 720</text>
+<path d="M34 76.5H958" stroke="#303035" fill="none"/>
+<text x="34" y="110" fill="#bbbbc5" font-size="14" font-weight="700" text-anchor="start" letter-spacing="0.6">VERSION</text>
+<text x="148" y="110" fill="#a0a0ad" font-size="15" font-weight="400" text-anchor="middle">0</text>
+<text x="244" y="110" fill="#a0a0ad" font-size="15" font-weight="400" text-anchor="middle">1k</text>
+<text x="340" y="110" fill="#a0a0ad" font-size="15" font-weight="400" text-anchor="middle">2k</text>
+<text x="436" y="110" fill="#a0a0ad" font-size="15" font-weight="400" text-anchor="middle">3k</text>
+<text x="532" y="110" fill="#a0a0ad" font-size="15" font-weight="400" text-anchor="middle">4k</text>
+<text x="662" y="110" fill="#bbbbc5" font-size="14" font-weight="700" text-anchor="end" letter-spacing="0.6">AVG FPS</text>
+<text x="808" y="110" fill="#bbbbc5" font-size="14" font-weight="700" text-anchor="end" letter-spacing="0.6">1% LOW</text>
+<text x="958" y="110" fill="#bbbbc5" font-size="14" font-weight="700" text-anchor="end" letter-spacing="0.6">RSS MiB</text>
+<text x="34" y="151" fill="#fafafa" font-size="21" font-weight="700" text-anchor="start">1 Player Baseplate</text>
+<circle cx="793.00" cy="146.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<text x="807" y="151" fill="#bbbbc5" font-size="15" font-weight="400" text-anchor="start">One dot per launch</text>
+<text x="34" y="198" fill="#dddde4" font-size="18" font-weight="400" text-anchor="start">0.4.0</text>
+<rect x="148" y="183" width="384" height="16" rx="2" fill="#202026"/>
+<rect x="148" y="183" width="324.05" height="16" rx="2" fill="#61616d"/>
+<circle cx="445.90" cy="191.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="455.45" cy="191.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="476.59" cy="179.82" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="482.43" cy="187.28" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="484.51" cy="194.72" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="487.43" cy="202.18" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<text x="662" y="198" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">3,375.6</text>
+<text x="808" y="198" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">1,249.4</text>
+<text x="958" y="198" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">938.1</text>
+<text x="34" y="245" fill="#fafafa" font-size="18" font-weight="700" text-anchor="start">0.5.0</text>
+<rect x="148" y="230" width="384" height="16" rx="2" fill="#202026"/>
+<rect x="148" y="230" width="337.04" height="16" rx="2" fill="#e00020"/>
+<circle cx="472.40" cy="238.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="481.35" cy="223.10" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="486.29" cy="230.55" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="488.06" cy="238.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="490.32" cy="245.45" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="491.80" cy="252.90" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<text x="662" y="245" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">3,510.8</text>
+<text x="808" y="245" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">1,308.7</text>
+<text x="958" y="245" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">913.8</text>
+<text x="34" y="303" fill="#fafafa" font-size="21" font-weight="700" text-anchor="start">Tower of Hell</text>
+<path d="M34 271.5H958" stroke="#303035" fill="none"/>
+<text x="34" y="350" fill="#dddde4" font-size="18" font-weight="400" text-anchor="start">0.4.0</text>
+<rect x="148" y="335" width="384" height="16" rx="2" fill="#202026"/>
+<rect x="148" y="335" width="145.08" height="16" rx="2" fill="#61616d"/>
+<circle cx="283.80" cy="343.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="292.76" cy="328.10" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="293.03" cy="335.55" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="294.18" cy="343.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="296.80" cy="350.45" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="297.89" cy="357.90" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<text x="662" y="350" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">1,511.2</text>
+<text x="808" y="350" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">475.3</text>
+<text x="958" y="350" fill="#dddde4" font-size="21" font-weight="400" text-anchor="end">1,072.2</text>
+<text x="34" y="397" fill="#fafafa" font-size="18" font-weight="700" text-anchor="start">0.5.0</text>
+<rect x="148" y="382" width="384" height="16" rx="2" fill="#202026"/>
+<rect x="148" y="382" width="140.56" height="16" rx="2" fill="#e00020"/>
+<circle cx="272.14" cy="390.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="289.43" cy="375.10" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="289.67" cy="382.55" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="290.42" cy="390.00" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="293.89" cy="397.45" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<circle cx="295.83" cy="404.90" r="3.5" fill="#fafafa" stroke="#09090b" stroke-width="1.2"/>
+<text x="662" y="397" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">1,464.2</text>
+<text x="808" y="397" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">472.2</text>
+<text x="958" y="397" fill="#fafafa" font-size="21" font-weight="700" text-anchor="end">1,042.8</text>
+<path d="M34 425.5H958" stroke="#303035" fill="none"/>
+<text x="34" y="465" fill="#bbbbc5" font-size="16" font-weight="400" text-anchor="start">Bars include all pauses. The 1% low and resident memory (RSS) columns show medians across launches.</text>
+</g>
+</svg>
