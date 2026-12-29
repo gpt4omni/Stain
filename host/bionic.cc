@@ -4,7 +4,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <charconv>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -13,6 +12,7 @@
 #include <cstring>
 #include <cwchar>
 #include <limits>
+#include <locale.h>
 #include <malloc.h>
 #include <netdb.h>
 #include <new>
@@ -24,6 +24,18 @@
 #include <unistd.h>
 
 extern "C" int __xpg_strerror_r(int, char*, size_t);
+
+#if !__HAVE_FLOAT128
+// Older glibc headers hide these binary128 declarations from Clang. Android
+// x86-64 long double still needs the binary128 ABI provided by libc and libm.
+extern "C" {
+__float128 fmaf128(__float128, __float128, __float128) noexcept;
+__float128 powf128(__float128, __float128) noexcept;
+__float128 roundf128(__float128) noexcept;
+long long llroundf128(__float128) noexcept;
+__float128 strtof128_l(const char*, char**, locale_t) noexcept;
+}
+#endif
 
 namespace {
 // ABI constants follow AOSP bionic libc/include (LP64). All thread attributes
@@ -98,7 +110,7 @@ struct Sync {
         return first_use(obj);
     }
 
-    // Keep allocation and initializer setup out of ordinary lock and signal calls.
+    // Keep allocation and initializer setup out of ordinary lock and wait calls.
     [[gnu::cold]] static Result first_use(void* obj) {
         uint32_t flags;
         std::memcpy(&flags, obj, sizeof(flags));
@@ -129,9 +141,10 @@ using Rw = Sync<pthread_rwlock_t, pthread_rwlockattr_t, pthread_rwlock_init, pth
 
 // Bionic allows null pthread deadlines. Route those to the untimed operation,
 // and always use the same native object as the ordinary lock/unlock pair.
+// Share the deadline checks and first-use paths across the clock variants.
 template<class SyncType, auto Lock, auto ClockLock>
 struct TimedLock {
-    static int clocklock(void* obj, clockid_t clock, const timespec* deadline) {
+    [[gnu::noinline]] static int clocklock(void* obj, clockid_t clock, const timespec* deadline) {
         if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) return EINVAL;
         if (!deadline) return SyncType::template apply<Lock>(obj);
         return SyncType::template apply<ClockLock>(obj, clock, deadline);
@@ -145,6 +158,15 @@ using MutexLock = TimedLock<Mutex, pthread_mutex_lock, pthread_mutex_clocklock>;
 using ReadLock = TimedLock<Rw, pthread_rwlock_rdlock, pthread_rwlock_clockrdlock>;
 using WriteLock = TimedLock<Rw, pthread_rwlock_wrlock, pthread_rwlock_clockwrlock>;
 
+template<auto Pulse>
+int cond_pulse(void* cond) {
+    // A waiter publishes its native condition before releasing the mutex.
+    // An unused static initializer has nobody to wake and needs no allocation.
+    auto* c = slot<pthread_cond_t>(cond).load(std::memory_order_acquire);
+    return c ? Pulse(c) : 0;
+}
+
+[[gnu::noinline]]
 int wait_impl(void* cond, void* mutex, const timespec* deadline, const clockid_t* clock) {
     auto [c, cond_error] = Cond::get(cond);
     if (cond_error) return cond_error;
@@ -348,14 +370,16 @@ int resolve_address_impl(const char* host, const char* service, const Address* h
         hints.ai_socktype = hint->type;
         hints.ai_protocol = hint->protocol;
     }
-    // Android's get_port rejects out-of-range ports before resolving the host.
+    // Match get_port before libc can truncate a numeric service to 16 bits.
+    // strtol accepts leading whitespace and signs, as getaddrinfo does.
     if (service && *service) {
-        const char* end = service + std::strlen(service);
-        unsigned port;
-        auto [p, ec] = std::from_chars(service + (*service == '+'), end, port);
-        if (p == end) {
-            if (ec == std::errc::result_out_of_range) return (hints.ai_flags & AI_NUMERICSERV) ? 8 : 9;
-            if (ec == std::errc{} && port > UINT16_MAX) return 9; // EAI_SERVICE
+        char* end;
+        const long port = std::strtol(service, &end, 10);
+        if (!*end) {
+            // Bionic treats numbers outside nonnegative int range as names.
+            if (port < 0 || port > std::numeric_limits<int>::max())
+                return (hints.ai_flags & AI_NUMERICSERV) ? 8 : 9;
+            if (port > UINT16_MAX) return 9; // EAI_SERVICE
         }
     }
     addrinfo* head;
@@ -448,7 +472,7 @@ int set_term(int fd, int action, const void* settings) {
 
 long android_sysconf(int query) {
     // Numeric order from bionic's bits/sysconf.h. 0x56..0x5f are reserved.
-    static constexpr int names[] = {
+    static constexpr int16_t names[] = {
         _SC_ARG_MAX, _SC_BC_BASE_MAX, _SC_BC_DIM_MAX, _SC_BC_SCALE_MAX,
         _SC_BC_STRING_MAX, _SC_CHILD_MAX, _SC_CLK_TCK, _SC_COLL_WEIGHTS_MAX,
         _SC_EXPR_NEST_MAX, _SC_LINE_MAX, _SC_NGROUPS_MAX, _SC_OPEN_MAX,
@@ -561,8 +585,8 @@ void* stain_bionic(const char* name) {
     MAP(pthread_cond_timedwait, cond_timedwait);
     MAP(pthread_cond_clockwait, cond_clockwait);
     MAP(pthread_cond_timedwait_monotonic_np, cond_monotonic);
-    MAP(pthread_cond_signal, Cond::apply<pthread_cond_signal>);
-    MAP(pthread_cond_broadcast, Cond::apply<pthread_cond_broadcast>);
+    MAP(pthread_cond_signal, cond_pulse<pthread_cond_signal>);
+    MAP(pthread_cond_broadcast, cond_pulse<pthread_cond_broadcast>);
     MAP(pthread_rwlock_init, Rw::init);
     MAP(pthread_rwlock_destroy, Rw::destroy);
     MAP(pthread_rwlock_rdlock, Rw::apply<pthread_rwlock_rdlock>);

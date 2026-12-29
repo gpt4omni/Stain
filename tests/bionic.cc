@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <locale.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -61,6 +62,12 @@ void sync_test() {
     assert(init(m, nullptr) == 0);
     assert(lock(m) == 0 && trylock(m) == EBUSY);
     uint32_t cond[12]{2};  // Static CLOCK_MONOTONIC initializer.
+    // Empty pulses on a static condition must leave it lazy and must not
+    // turn into a pending notification for its first waiter.
+    const uint32_t untouched[12]{2};
+    assert(lookup<Op>("pthread_cond_signal")(cond) == 0);
+    assert(lookup<Op>("pthread_cond_broadcast")(cond) == 0);
+    assert(std::memcmp(cond, untouched, sizeof(cond)) == 0);
     auto timed = lookup<int(void*, void*, const timespec*)>("pthread_cond_timedwait");
     timespec past{};
     assert(timed(cond, m, &past) == ETIMEDOUT);
@@ -104,6 +111,9 @@ void deadline_test() {
     using Clock = int(void*, clockid_t, const timespec*);
     const timespec past{};
     uint32_t m[10]{}, rw[14]{};
+    assert(lookup<Clock>("pthread_mutex_clocklock")(m, CLOCK_PROCESS_CPUTIME_ID, nullptr) == EINVAL);
+    assert(lookup<Clock>("pthread_rwlock_clockrdlock")(rw, CLOCK_PROCESS_CPUTIME_ID, &past) == EINVAL);
+    assert(lookup<Clock>("pthread_rwlock_clockwrlock")(rw, CLOCK_PROCESS_CPUTIME_ID, nullptr) == EINVAL);
     assert(lookup<Op>("pthread_mutex_lock")(m) == 0);
     assert(lookup<Op>("pthread_rwlock_wrlock")(rw) == 0);
     // An expired deadline still succeeds on a free lock. These calls must
@@ -208,6 +218,12 @@ void address_test() {
     assert(state.load().flags == Resolver);
     // glibc silently truncates oversized decimal ports to 16 bits.
     assert(resolve("::1", "65536", &hint, &result) == 9 && !result);
+    assert(resolve("::1", " \t+65537", &hint, &result) == 9 && !result);
+    assert(resolve("::1", "-1", &hint, &result) == 8 && !result);
+    assert(resolve("::1", "18446744073709551616", &hint, &result) == 8 && !result);
+    assert(resolve("::1", " +65535", &hint, &result) == 0);
+    assert(result && ntohs(reinterpret_cast<sockaddr_in6*>(result->addr)->sin6_port) == 65535);
+    release(result);
     assert(state.load().flags == (Resolver | Failed));
     hint.protocol = IPPROTO_TCP;
     assert(resolve("::1", "8080", &hint, &result) == 12 && !result);
@@ -220,6 +236,23 @@ void address_test() {
     assert(!note(Failed, 3) && !state.load().flags); // Delayed response from a previous attempt.
     state.store({Phase::Game, 0, 4});
     assert(!note(Failed, 4) && !state.load().flags);
+}
+
+void long_double_test() {
+    using Quad = __float128;
+    assert(lookup<Quad(Quad, Quad, Quad)>("fmal")(0.5, 3, 0.5) == 2);
+    assert(lookup<Quad(Quad, Quad)>("powl")(2, 5) == 32);
+    assert(lookup<Quad(Quad)>("roundl")(-0.5) == -1);
+    assert(lookup<long long(Quad)>("llroundl")(0.5) == 1);
+
+    auto parse = lookup<Quad(const char*, char**, locale_t)>("strtold_l");
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+    assert(locale);
+    char* tail;
+    // The low bit is beyond the precision of x86-64 host long double.
+    Quad value = parse("0x1.0000000000000001p0x", &tail, locale);
+    assert(value - 1 == 0x1p-64 && *tail == 'x');
+    freelocale(locale);
 }
 }  // namespace
 
@@ -243,4 +276,5 @@ int main() {
     deadline_test();
     stdio_test();
     address_test();
+    long_double_test();
 }

@@ -5,8 +5,8 @@
 JavaVM* stain_vm();
 JNIEnv* stain_env();  // Attaches the calling thread.
 
-// Handles have stable identity for the host's lifetime. For class objects,
-// stain_class returns the name of the represented type.
+// Ordinary objects have stable identity for the host's lifetime. For class
+// objects, stain_class returns the name of the represented type.
 jobject stain_object(const char* slash_class);
 const char* stain_class(jobject object);
 
@@ -28,10 +28,11 @@ void* stain_native(const char* slash_class, const char* name, const char* signat
 jvalue stain_call(JNIEnv*, jobject receiver, const char* slash_class,
                   const char* name, const char* signature, const jvalue* args);
 
-// Drop the host's temporary string after a textbox update. NewGlobalRef and
-// borrowed JNI character buffers keep it alive until their matching releases.
+// Drop the host's temporary string. Explicit local copies, global references
+// and borrowed character buffers keep it alive until their matching releases.
 void stain_release_string(jstring value);
 
-// Java String.getBytes result. Release on DeleteLocalRef or when the source
-// temporary string retires, after any global refs and borrows are released.
+// A Java String.getBytes result lasts until DeleteLocalRef or the current
+// frame is popped. At the root, the source string stands in for the frame.
+// Explicit copies, global references and borrowed buffers can outlive either.
 jbyteArray stain_temporary_byte_array(jsize n, jstring source);

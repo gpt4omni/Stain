@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 
 namespace {
 using Symbols = std::unordered_map<std::string, void*>;
@@ -119,11 +120,12 @@ Libraries imports(Elf* elf, Resolver resolve, Libraries libraries) {
         // separate from the host's glibc handles.
         if (std::string_view(lib) == "libdl.so") continue;
         auto& exports = libraries[lib];
-        if (exports.contains(name)) continue;
+        std::string key(name);
+        if (exports.contains(key)) continue;
         void* addr = resolve ? resolve(lib, name) : nullptr;
         if (!addr) addr = ::dlsym(RTLD_DEFAULT, name);
         if (addr) {
-            exports.emplace(name, addr);
+            exports.emplace(std::move(key), addr);
         } else if (GELF_ST_BIND(sym.st_info) != STB_WEAK) {
             std::fprintf(stderr, "stain: unresolved import %s (%s)\n", name, lib);
             missing = true;
@@ -154,10 +156,16 @@ void* stain_load(const char* absolute_so, Resolver resolve) {
         std::unique_ptr<Elf, decltype(&elf_end)> elf(
             elf_begin(fileno(file.get()), ELF_C_READ_MMAP, nullptr), elf_end);
         state.libraries = imports(elf.get(), resolve, state.libraries);
+        // All names are owned now. Drop the parser view before dlopen maps the client.
+        elf.reset();
+        file.reset();
         state.initialized = true;
         linker::init();
-        for (const auto& [lib, symbols] : state.libraries)
+        for (auto& [lib, symbols] : state.libraries) {
             if (lib != "libdl.so") linker::load_library(lib.c_str(), symbols);
+            // The linker copies each symbol but retains the SONAME pointer.
+            symbols = Symbols{};
+        }
         void* handle = linker::dlopen(absolute_so, RTLD_NOW | RTLD_LOCAL);
         if (!handle) std::fprintf(stderr, "stain: %s\n", linker::dlerror());
         return handle;

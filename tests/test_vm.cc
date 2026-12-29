@@ -98,6 +98,12 @@ static void check_handle_storage(JNIEnv* e) {
     auto s = e->NewStringUTF(ascii.c_str());
     ascii[0] = 'z';
     auto utf = e->GetStringUTFChars(s, nullptr);
+    // Both region APIs must work before the first full UTF-16 view.
+    jchar region[2]{};
+    char bytes[2]{};
+    e->GetStringRegion(s, 4094, 2, region);
+    e->GetStringUTFRegion(s, 4094, 2, bytes);
+    CHECK(region[0] == 'x' && region[1] == 127 && bytes[0] == 'x' && bytes[1] == 127);
     auto chars = e->GetStringChars(s, nullptr);
     CHECK(e->GetStringLength(s) == 4096 && e->GetStringUTFLength(s) == 4096);
     CHECK(utf[0] == 'x' && chars[0] == 'x' && chars[4095] == 127);
@@ -180,6 +186,54 @@ static void check_temporary_bytes(JNIEnv* e) {
     CHECK(e->GetStringLength(persistent) == 7);
 }
 
+static void check_local_copies(JNIEnv* e) {
+    auto text = e->NewStringUTF("abc");
+    auto bytes = stain_temporary_byte_array(3, text);
+    e->DeleteLocalRef(e->NewLocalRef(bytes));
+    CHECK(e->GetArrayLength(bytes) == 3);
+
+    CHECK(e->PushLocalFrame(1) == JNI_OK);
+    auto copy = static_cast<jstring>(e->NewLocalRef(text));
+    stain_release_string(text);
+    CHECK(e->GetStringLength(copy) == 3);
+    CHECK(e->PopLocalFrame(bytes) == bytes);
+    CHECK(e->GetObjectRefType(text) == JNIInvalidRefType);
+    CHECK(e->GetArrayLength(bytes) == 3);
+    e->DeleteLocalRef(bytes);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
+
+    // A persistent source must not keep a popped frame's byte arrays.
+    text = e->NewStringUTF("xyz");
+    CHECK(e->PushLocalFrame(2) == JNI_OK);
+    bytes = stain_temporary_byte_array(3, text);
+    auto sibling = stain_temporary_byte_array(3, text);
+    CHECK(e->PopLocalFrame(bytes) == bytes);
+    CHECK(e->GetObjectRefType(sibling) == JNIInvalidRefType);
+    CHECK(e->GetArrayLength(bytes) == 3);
+    e->DeleteLocalRef(bytes);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
+
+    // A worker may turn the last global references into its own local copies.
+    bytes = stain_temporary_byte_array(3, text);
+    auto string_ref = e->NewGlobalRef(text);
+    auto bytes_ref = e->NewGlobalRef(bytes);
+    e->DeleteLocalRef(bytes);
+    stain_release_string(text);
+    std::thread worker([=] {
+        auto env = stain_env();
+        auto s = static_cast<jstring>(env->NewLocalRef(string_ref));
+        auto a = static_cast<jbyteArray>(env->NewLocalRef(bytes_ref));
+        env->DeleteGlobalRef(string_ref);
+        env->DeleteGlobalRef(bytes_ref);
+        CHECK(env->GetStringLength(s) == 3);
+        CHECK(env->GetArrayLength(a) == 3);
+        CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    worker.join();
+    CHECK(e->GetObjectRefType(text) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
+}
+
 static void check_local_cleanup(JNIEnv* e) {
     auto text = e->NewStringUTF("x");
     auto ordinary = e->NewByteArray(1);
@@ -219,6 +273,7 @@ static void check_local_cleanup(JNIEnv* e) {
     CHECK(e->GetObjectRefType(snapshot) == JNIInvalidRefType);
     release_ordinary();
     stain_release_string(text);
+    CHECK(e->GetObjectRefType(text) == JNIInvalidRefType);
 }
 
 // A thread may detach through a pthread destructor after C++ TLS teardown.
@@ -282,6 +337,7 @@ static void check_shared_array(JNIEnv* e) {
     auto cls = e->FindClass("java/lang/Class");
     auto array = e->NewObjectArray(1, cls, e->FindClass(fixture));
     auto shared = static_cast<jobjectArray>(e->NewGlobalRef(array));
+    CHECK(e->GetObjectRefType(shared) == JNIGlobalRefType);
     std::latch start(2);
     auto exchange = [&](JNIEnv* env, int offset) {
         auto first = env->FindClass(fixture);
@@ -300,6 +356,7 @@ static void check_shared_array(JNIEnv* e) {
     exchange(e, 0);
     worker.join();
     e->DeleteGlobalRef(shared);
+    CHECK(e->GetObjectRefType(array) == JNILocalRefType);
 }
 
 static void check_interning(JNIEnv* e) {
@@ -368,6 +425,7 @@ int main() {
     check_temporary_bytes(e);
     check_interning(e);
     check_threads(e, c);
+    check_local_copies(e);
     check_local_cleanup(e);
     check_late_detach(e, c);
     CHECK(!e->DefineClass(fixture, nullptr, nullptr, 0));

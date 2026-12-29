@@ -17,6 +17,9 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -46,7 +49,19 @@ extern "C" {
 bool stain_loop_pump() noexcept { return invoke_host<stain_pump>(); }
 float stain_loop_refresh() noexcept { return invoke_host<stain_display_refresh_rate>(); }
 void stain_loop_set_refresh(float hz) noexcept { invoke_host<stain_looper_set_refresh_rate>(hz); }
-void stain_loop_tick() noexcept { invoke_host<stain_activity_tick>(); }
+void stain_loop_tick() noexcept {
+    invoke_host<stain_activity_tick>();
+#if defined(__GLIBC__)
+    // Reclaim pages left by loading once per join, from the main loop
+    // outside client callbacks and frame presentation.
+    static unsigned trimmed_attempt;
+    auto state = stain_frame_state();
+    if (state.phase == StainFrameState::Phase::Game && state.attempt != trimmed_attempt) {
+        trimmed_attempt = state.attempt;
+        malloc_trim(0);
+    }
+#endif
+}
 void stain_loop_poll() noexcept { invoke_host<stain_activity_poll>(); }
 void stain_loop_checkpoint(bool finish) noexcept { invoke_host<stain_checkpoint>(finish); }
 bool stain_loop_wait() noexcept {
@@ -116,8 +131,11 @@ int run(int argc,char** argv){
     fs::current_path(files);
     setenv("STAIN_PACKAGE",package.c_str(),1);
     setenv("STAIN_VERSION_CODE",package.filename().c_str(),1);
-    std::ifstream metadata(package/"version.txt");
-    if(std::string version;std::getline(metadata,version))setenv("STAIN_VERSION_NAME",version.c_str(),1);
+    {
+        std::ifstream metadata(package/"version.txt");
+        std::string version;
+        if (std::getline(metadata, version)) setenv("STAIN_VERSION_NAME", version.c_str(), 1);
+    }
     stain_record(getenv("STAIN_METER"), !smoke);
     if (const char* trace = std::getenv("STAIN_TRACE_FILE"); !smoke && trace && *trace) {
         if (!stain::profile::enabled()) return 1;
