@@ -13,6 +13,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <cstdio>
@@ -826,6 +827,12 @@ static void test_key_repeat(SDL_WindowID id) {
 static bool defer_fullscreen = false;
 static int deferred_requests = 0;
 static Uint64 extra_time = 0;
+static std::atomic<Uint64> fixed_time{};
+extern "C" Uint64 __real_SDL_GetTicksNS();
+extern "C" Uint64 __wrap_SDL_GetTicksNS() {
+    auto now = fixed_time.load();
+    return now ? now : __real_SDL_GetTicksNS();
+}
 extern "C" Uint64 __real_SDL_GetTicks();
 extern "C" Uint64 __wrap_SDL_GetTicks() { return __real_SDL_GetTicks() + extra_time; }
 extern "C" bool __real_SDL_SetWindowFullscreen(SDL_Window*, bool);
@@ -1050,24 +1057,41 @@ static void test_wait() {
     stain_on_event([](const SDL_Event& e) {
         if (e.type == SDL_EVENT_USER) ++delivered;
     });
-    auto post = [] {
-        SDL_Event e{.type = SDL_EVENT_USER};
-        CHECK(SDL_PushEvent(&e));
+    // Start the worker before timing the burst. Creating a fresh native
+    // thread for each event can consume the whole tick under emulation.
+    constexpr int runs = 4;
+    std::barrier posted(2);
+    std::thread worker([&] {
+        for (int i = 0; i < runs * 2; ++i) {
+            posted.arrive_and_wait();
+            SDL_Event e{.type = SDL_EVENT_USER};
+            CHECK(SDL_PushEvent(&e));
+            posted.arrive_and_wait();
+        }
+    });
+    auto post = [&] {
+        posted.arrive_and_wait();
+        posted.arrive_and_wait();
     };
-    // Draining a worker notification must leave the next one eligible in
-    // the same tick. Allow a tick boundary while starting the second thread.
-    int bursts = 0;
-    for (int i = 0; i < 4; ++i) {
-        std::thread(post).join();
+    // Keep real worker notifications and eventfd polling. Control only the
+    // sampled tick time so even an emulated CPU exercises both boundaries.
+    const auto budget = tick_ns(0, false, false, false);
+    fixed_time = __real_SDL_GetTicksNS() + 1;
+    for (int i = 0; i < runs; ++i) {
+        post();
         CHECK(!stain_display_wait(-1) && delivered == 2 * i);
         CHECK(stain_pump() && delivered == 2 * i + 1);
-        std::thread(post).join();
-        if (!stain_display_wait(-1)) ++bursts;
-        else CHECK(!stain_display_wait(-1));
+        post();
+        fixed_time += (i % 2) ? budget : budget - 1;
+        // At the exact deadline, deliver on the following tick instead.
+        if (i % 2) CHECK(stain_display_wait(-1));
+        CHECK(!stain_display_wait(-1));
         CHECK(stain_pump() && delivered == 2 * i + 2);
+        fixed_time += budget;
         CHECK(stain_display_wait(-1));
     }
-    CHECK(bursts > 0);
+    worker.join();
+    fixed_time = 0;
     stain_on_event(nullptr);
 }
 
