@@ -85,6 +85,7 @@ class Arm64Packages(unittest.TestCase):
             with self.subTest(folder=folder), mock_host(pkg.HOST_MACHINE):
                 self.assertTrue(launcher.needs_download())
                 with patch.object(pkg, "VERIFIER", self.home / "absent"), \
+                        patch.object(pkg, "require_verifier"), \
                         patch.object(pkg, "sdk_identity", return_value=(pkg.SIGNERS, fields)):
                     pkg.install(root, [base])
                 self.assertFalse(launcher.needs_download())

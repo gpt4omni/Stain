@@ -23,6 +23,7 @@
 #include <latch>
 #include <string>
 #include <sys/eventfd.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -85,6 +86,26 @@ extern "C" int vkWaitForFences(void* device, uint32_t count, const uint64_t* han
     CHECK(timeout == expected_timeout && all == (timeout == UINT64_MAX));
     return queue_result;
 }
+extern "C" int vkQueueWaitIdle(void* queue) {
+    CHECK(queue == &queue_result);
+    return -4;
+}
+extern "C" int vkDeviceWaitIdle(void* device) {
+    CHECK(device == &frames);
+    return 0;
+}
+extern "C" int vkWaitSemaphores(void* device, const void* info, uint64_t timeout) {
+    CHECK(device == &frames && info == fences && timeout == expected_timeout);
+    return queue_result;
+}
+extern "C" int vkCreateGraphicsPipelines(void* device, uint64_t cache, uint32_t count, const void* infos,
+                                          const VkAllocationCallbacks* alloc, uint64_t* pipelines) {
+    CHECK(device == &frames && cache == UINT64_MAX && count == 2 && infos == &next_image);
+    CHECK(alloc == reinterpret_cast<const VkAllocationCallbacks*>(fences));
+    pipelines[0] = UINT64_MAX;
+    pipelines[1] = 7;
+    return 0;
+}
 
 template<typename T> T lookup(const char* name) {
     void* p = stain_graphics(name);
@@ -99,6 +120,11 @@ static void test_profile_dispatch() {
     bool previous = active.exchange(false);
     auto native_submit = lookup<decltype(&vkQueueSubmit)>("vkQueueSubmit");
     auto native_wait = lookup<decltype(&vkWaitForFences)>("vkWaitForFences");
+    auto native_queue_idle = lookup<decltype(&vkQueueWaitIdle)>("vkQueueWaitIdle");
+    auto native_device_idle = lookup<decltype(&vkDeviceWaitIdle)>("vkDeviceWaitIdle");
+    auto native_pipelines = lookup<decltype(&vkCreateGraphicsPipelines)>("vkCreateGraphicsPipelines");
+    auto native_semaphores = stain_graphics("vkWaitSemaphores");
+    auto native_khr = stain_graphics("vkWaitSemaphoresKHR");
     char dir[] = "/tmp/stain-dispatch-XXXXXX";
     CHECK(mkdtemp(dir));
     auto path = std::string(dir) + "/trace.jsonl";
@@ -109,11 +135,24 @@ static void test_profile_dispatch() {
     CHECK(trace && !unlink(path.c_str()) && !rmdir(dir));
     auto wait = lookup<decltype(&vkWaitForFences)>("vkWaitForFences");
     CHECK(wait != native_wait);
+    auto queue_idle = lookup<decltype(&vkQueueWaitIdle)>("vkQueueWaitIdle");
+    auto device_idle = lookup<decltype(&vkDeviceWaitIdle)>("vkDeviceWaitIdle");
+    auto pipelines = lookup<decltype(&vkCreateGraphicsPipelines)>("vkCreateGraphicsPipelines");
+    auto semaphores = lookup<decltype(&vkWaitSemaphores)>("vkWaitSemaphores");
+    CHECK(queue_idle != native_queue_idle && device_idle != native_device_idle);
+    CHECK(pipelines != native_pipelines && reinterpret_cast<void*>(semaphores) != native_semaphores);
+    CHECK(stain_graphics("vkWaitSemaphoresKHR") == native_khr);
+    CHECK(queue_idle(&queue_result) == -4 && device_idle(&frames) == 0);
+    uint64_t handles[2]{};
+    auto allocator = reinterpret_cast<const VkAllocationCallbacks*>(fences);
+    CHECK(pipelines(&frames, UINT64_MAX, 2, &next_image, allocator, handles) == 0);
+    CHECK(handles[0] == UINT64_MAX && handles[1] == 7);
     for (int status : {2, -4, 0}) { // VK_TIMEOUT, VK_ERROR_DEVICE_LOST, VK_SUCCESS
         queue_result = status;
         for (auto timeout : {UINT64_C(0), UINT64_C(1) << 32, UINT64_MAX}) {
             expected_timeout = timeout;
             CHECK(wait(&frames, 2, fences, timeout == UINT64_MAX, timeout) == status);
+            CHECK(semaphores(&frames, fences, timeout) == status);
         }
     }
     auto acquire = lookup<decltype(&vkAcquireNextImageKHR)>("vkAcquireNextImageKHR");
@@ -128,8 +167,12 @@ static void test_profile_dispatch() {
     stain::profile::publish({});
     std::string row;
     CHECK(std::getline(trace, row));
-    // Of the nine fence calls, three only polled with zero timeout.
+    // Three of the nine calls to each wait only polled with zero timeout.
     CHECK(row.find("\"fence_wait\":{\"count\":6,") != row.npos);
+    CHECK(row.find("\"semaphore_wait\":{\"count\":6,") != row.npos);
+    CHECK(row.find("\"queue_idle\":{\"count\":1,") != row.npos);
+    CHECK(row.find("\"device_idle\":{\"count\":1,") != row.npos);
+    CHECK(row.find("\"graphics_pipelines\":{\"count\":1,") != row.npos);
     CHECK(row.find("\"acquire_image\":{\"count\":1,") != row.npos);
     CHECK(row.find("\"submit\":{\"count\":2,") != row.npos);
     active = previous;
@@ -189,9 +232,49 @@ static void test_idle_viewport() {
     resize.using_egl();
     resize.poll(1050, commit);
     CHECK(commits == 4);
+
+    // A continuous drag has no 50 ms quiet period. The idle client still
+    // needs the latest viewport within 100 ms. An active renderer owns it.
+    enum class Renderer { Idle, Before, After };
+    for (auto mode : {Renderer::Idle, Renderer::Before, Renderer::After}) {
+        stain::VulkanResize drag;
+        drag.open();
+        auto present = [&] { CHECK(!drag.present([] { return 0; })); };
+        present();
+        int pending = -1, last = -1;
+        for (int ms = 0; ms <= 2100; ++ms) {
+            const bool frame = ms % 16 == 0;
+            if (frame && mode == Renderer::Before) present();
+            if (frame && ms < 2000) {
+                drag.resized(ms);
+                if (pending < 0) pending = ms;
+            }
+            drag.poll(ms, [&] {
+                CHECK(mode == Renderer::Idle && pending >= 0);
+                if (last < 0) CHECK(ms == 100);
+                last = ms;
+                pending = -1;
+            });
+            if (frame && mode == Renderer::After) present();
+            if (mode == Renderer::Idle && pending >= 0) CHECK(ms - pending < 100);
+        }
+        // The burst limit can win before the final 50 ms quiet deadline.
+        if (mode == Renderer::Idle) CHECK(last >= 2000 && last <= 1984 + 50);
+    }
 }
 
 static void test_extents() {
+    using stain::fixed_resolution;
+    CHECK((fixed_resolution("320x180") == stain::Extent{320, 180}));
+    CHECK((fixed_resolution("7680x4320") == stain::Extent{7680, 4320}));
+    CHECK((fixed_resolution("321x4320") == stain::Extent{321, 4320}));
+    CHECK((fixed_resolution("5120x721") == stain::Extent{5120, 721}));
+    for (auto value : {"", "native", "logical", "319x720", "1280x179", "7681x180",
+                       "320x4321", "0320x180", "320x0180", "+320x180", "320x+180",
+                       "320X180", " 320x180", "320x180 ", "320x180px", "320xx180",
+                       "320x", "320x180x2", "4294967616x180", "320x4294967476"})
+        CHECK(fixed_resolution(value) == stain::Extent{});
+
     constexpr stain::Extent dynamic{UINT32_MAX, UINT32_MAX};
     stain::SurfaceCapabilities caps{};
     caps.minimum = {64, 32};
@@ -544,7 +627,69 @@ static void test_stale_replacements(SDL_Window* main) {
     queue_result = acquire_result = 0;
 }
 
-static void test_egl(void* window, SDL_Window* main) {
+struct ExpectedLayout {
+    int percent = 0;
+    int width = 0, height = 0;
+    int output_scale = 0;
+
+    StainWindowSize check(SDL_Window* main) const {
+        int x, y, output_w, output_h, w, h;
+        CHECK(SDL_GetWindowSize(main, &x, &y));
+        CHECK(SDL_GetWindowSizeInPixels(main, &output_w, &output_h));
+        if (output_scale)
+            CHECK(output_w == x * output_scale && output_h == y * output_scale);
+        stain_display_logical_size(&w, &h);
+        CHECK(w == x && h == y);
+        stain_display_output_pixels(&w, &h);
+        CHECK(w == output_w && h == output_h);
+        stain_display_pixels(&w, &h);
+        auto size = stain_window_size();
+        CHECK(size.pixel_width == w && size.pixel_height == h);
+        CHECK(size.scale_x == float(w) / x && size.scale_y == float(h) / y);
+        const int scale = stain_render_percent();
+        CHECK(!percent || scale == percent);
+        CHECK(size.dp_per_pixel == 100.f / scale);
+        CHECK(w == ((width ? width : output_w) * scale + 50) / 100);
+        CHECK(h == ((height ? height : output_h) * scale + 50) / 100);
+        using Config = stain::android::Configuration;
+        auto config = Config::create();
+        CHECK(Config::density(config) == (160 * scale + 50) / 100);
+        CHECK(Config::width(config) == (w * 100 + scale / 2) / scale);
+        CHECK(Config::height(config) == (h * 100 + scale / 2) / scale);
+        Config::destroy(config);
+        return size;
+    }
+};
+
+// Deliver input in the same batch as the configure. The first pointer must
+// already map to the new logical dimensions, even at a fixed render extent.
+static void pump_stretched(SDL_Window* main) {
+    int x, y;
+    CHECK(SDL_GetWindowSize(main, &x, &y));
+    constexpr SDL_MouseID mouse = 1234;
+    SDL_Event move{};
+    move.type = SDL_EVENT_MOUSE_MOTION;
+    move.motion.windowID = SDL_GetWindowID(main);
+    move.motion.which = mouse;
+    move.motion.x = x * .25f;
+    move.motion.y = y * .75f;
+    static bool delivered;
+    delivered = false;
+    stain_on_event([](const SDL_Event& e) {
+        CHECK(e.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
+        if (e.type != SDL_EVENT_MOUSE_MOTION || e.motion.which != mouse) return;
+        auto size = stain_window_size();
+        CHECK(std::abs(e.motion.x * size.scale_x - size.pixel_width * .25f) < .001f);
+        CHECK(std::abs(e.motion.y * size.scale_y - size.pixel_height * .75f) < .001f);
+        delivered = true;
+    });
+    auto revision = stain_display_revision();
+    CHECK(SDL_PushEvent(&move) && stain_pump() && delivered);
+    CHECK(stain_display_revision() != revision && !(stain_display_revision() & 1));
+    stain_on_event(nullptr);
+}
+
+static void test_egl(void* window, SDL_Window* main, const ExpectedLayout& expected) {
     auto display = lookup<EGLDisplay (*)(void*)>("eglGetDisplay")(nullptr);
     CHECK(display);
     auto platform = lookup<PFNEGLGETPLATFORMDISPLAYPROC>("eglGetPlatformDisplay");
@@ -573,7 +718,7 @@ static void test_egl(void* window, SDL_Window* main) {
         EGLint w = 0, h = 0;
         CHECK(query(display, surface, EGL_WIDTH, &w));
         CHECK(query(display, surface, EGL_HEIGHT, &h));
-        auto size = stain_window_size();
+        auto size = expected.check(main);
         CHECK(w == size.pixel_width && h == size.pixel_height);
         return size;
     };
@@ -627,23 +772,19 @@ static void test_egl(void* window, SDL_Window* main) {
     if (!std::strcmp(SDL_GetCurrentVideoDriver(), "wayland")) {
         int w, h;
         CHECK(SDL_GetWindowSize(main, &w, &h));
-        auto resize = [&](int x, int y) {
-            CHECK(SDL_SetWindowSize(main, x, y) && SDL_SyncWindow(main) && stain_pump());
-            int logical_w, logical_h, output_w, output_h;
+        bool red = false;
+        auto draw = [&](int x, int y) {
+            int logical_w, logical_h;
             CHECK(SDL_GetWindowSize(main, &logical_w, &logical_h) && logical_w == x && logical_h == y);
-            CHECK(SDL_GetWindowSizeInPixels(main, &output_w, &output_h));
-            const int scale = stain_render_percent();
             auto size = check_size();
-            CHECK(size.pixel_width == (output_w * scale + 50) / 100);
-            CHECK(size.pixel_height == (output_h * scale + 50) / 100);
             // Alternate colors so the previous frame cannot satisfy the readback.
-            const bool large = x == 1100;
-            glClearColor(large, !large, 0, 1);
+            red = !red;
+            glClearColor(red, !red, 0, 1);
             glClear(GL_COLOR_BUFFER_BIT);
             GLubyte corner[4]{};
             glReadPixels(size.pixel_width - 1, size.pixel_height - 1, 1, 1,
                          GL_RGBA, GL_UNSIGNED_BYTE, corner);
-            CHECK(corner[0] == (large ? 255 : 0) && corner[1] == (large ? 0 : 255));
+            CHECK(corner[0] == (red ? 255 : 0) && corner[1] == (red ? 0 : 255));
             CHECK(swap(display, surface));
             // After the swap the driver must agree with the dimensions
             // returned by the bridge before that frame was rendered.
@@ -651,12 +792,35 @@ static void test_egl(void* window, SDL_Window* main) {
             CHECK(eglQuerySurface(display, surface, EGL_WIDTH, &native_w));
             CHECK(eglQuerySurface(display, surface, EGL_HEIGHT, &native_h));
             CHECK(size.pixel_width == native_w && size.pixel_height == native_h);
+            // A floating compositor can echo this size after the commit.
+            // Drain that configure before requesting the next transition.
+            CHECK(SDL_SyncWindow(main) && stain_pump());
+        };
+        auto resize = [&](int x, int y) {
+            CHECK(SDL_SetWindowSize(main, x, y) && SDL_SyncWindow(main));
+            if (expected.width) pump_stretched(main);
+            else CHECK(stain_pump());
+            draw(x, y);
         };
         // Replay the same tiled and floating sizes twice, including the odd
         // tile width that rounds differently at each tested render scale.
         for (int i = 0; i < 2; ++i) {
             resize(637, 496);
             resize(1100, 716);
+        }
+        if (expected.width) {
+            // A narrow split and a fullscreen surface have different aspect
+            // ratios. Only the viewport destination and input mapping change.
+            resize(503, 901);
+            SDL_Rect bounds;
+            CHECK(SDL_GetDisplayBounds(SDL_GetDisplayForWindow(main), &bounds));
+            for (bool fullscreen : {true, false}) {
+                CHECK(SDL_SetWindowFullscreen(main, fullscreen));
+                CHECK(SDL_SyncWindow(main));
+                pump_stretched(main);
+                CHECK(bool(SDL_GetWindowFlags(main) & SDL_WINDOW_FULLSCREEN) == fullscreen);
+                draw(fullscreen ? bounds.w : 503, fullscreen ? bounds.h : 901);
+            }
         }
         resize(w, h);
     }
@@ -782,6 +946,32 @@ static void test_cursor(SDL_WindowID id) {
     CHECK(!SDL_CursorVisible());
 }
 
+static void test_pump_snapshot() {
+    // More than the inline buffer. A callback can post another event, but
+    // must not keep this batch alive or displace any of the original events.
+    static int received;
+    constexpr int count = 97;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type != SDL_EVENT_USER) return;
+        CHECK(e.user.code == received++);
+        if (!e.user.code) {
+            SDL_Event next{};
+            next.type = SDL_EVENT_USER;
+            next.user.code = count;
+            CHECK(SDL_PushEvent(&next));
+        }
+    });
+    for (int i = 0; i < count; ++i) {
+        SDL_Event e{};
+        e.type = SDL_EVENT_USER;
+        e.user.code = i;
+        CHECK(SDL_PushEvent(&e));
+    }
+    CHECK(stain_pump() && received == count);
+    CHECK(stain_pump() && received == count + 1);
+    stain_on_event(nullptr);
+}
+
 static void test_key_repeat(SDL_WindowID id) {
     static std::string received;
     received.clear();
@@ -820,6 +1010,18 @@ static void test_key_repeat(SDL_WindowID id) {
     push(true, 1560, 2, SDL_SCANCODE_E);
     push(false, 1580, 2, SDL_SCANCODE_E);
     CHECK(stain_pump() && received == "dudududu");
+
+    // Split a synthetic up/down repeat across the inline buffer boundary.
+    received.clear();
+    for (int i = 0; i < 14; ++i) {
+        SDL_Event e{.type = SDL_EVENT_USER};
+        CHECK(SDL_PushEvent(&e));
+    }
+    push(true, 1600);
+    push(false, 1620);
+    push(true, 1620);
+    push(false, 1640);
+    CHECK(stain_pump() && received == "dru");
     stain_display_client_ready(false);
     stain_on_event(nullptr);
 }
@@ -828,9 +1030,14 @@ static bool defer_fullscreen = false;
 static int deferred_requests = 0;
 static Uint64 extra_time = 0;
 static std::atomic<Uint64> fixed_time{};
+static thread_local Uint64 after_read{};
 extern "C" Uint64 __real_SDL_GetTicksNS();
 extern "C" Uint64 __wrap_SDL_GetTicksNS() {
     auto now = fixed_time.load();
+    if (after_read) {
+        fixed_time = after_read;
+        after_read = 0;
+    }
     return now ? now : __real_SDL_GetTicksNS();
 }
 extern "C" Uint64 __real_SDL_GetTicks();
@@ -983,6 +1190,15 @@ static void test_drag_batch(SDL_WindowID id) {
     push(SDL_EVENT_MOUSE_MOTION, 7);
     CHECK(stain_pump());
     CHECK(received == std::vector<int>({1, 401, 3, -1500, 2, 7}));
+    // A relative-mode change must preserve motion beyond the inline buffer.
+    received.clear();
+    push(SDL_EVENT_MOUSE_BUTTON_DOWN);
+    for (int i = 0; i < 64; ++i) push(SDL_EVENT_MOUSE_MOTION, 100 + i);
+    push(SDL_EVENT_MOUSE_BUTTON_UP);
+    CHECK(stain_pump() && received.size() == 66);
+    CHECK(received.front() == 1 && received.back() == 2);
+    for (int i = 0; i < 64; ++i) CHECK(received[1 + i] == 100 + i);
+
     // A drag held from the previous pump ends on focus loss. Preserve
     // motion queued after the window has already regained focus.
     push(SDL_EVENT_MOUSE_BUTTON_DOWN);
@@ -1006,6 +1222,38 @@ static void test_drag_batch(SDL_WindowID id) {
     stain_on_event(nullptr);
 }
 
+static void test_background_wait() {
+    // The background limit is cached for the life of the process. Isolate
+    // it before SDL or any worker starts, keeping the default tests uncapped.
+    auto child = fork();
+    CHECK(child >= 0);
+    if (child) {
+        int status;
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+        return;
+    }
+    CHECK(!setenv("STAIN_BACKGROUND_FPS", "15", 1));
+    CHECK(stain_display(nullptr, nullptr) && stain_pump());
+    SDL_Event event{};
+    event.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    CHECK(SDL_PushEvent(&event));
+    event.type = SDL_EVENT_WINDOW_MOUSE_ENTER;
+    CHECK(SDL_PushEvent(&event) && stain_pump());
+    int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    int frame = dup(ready); // A second readable fd keeps either wait from sleeping.
+    CHECK(ready >= 0 && frame >= 0);
+    stain_display_client_ready(true);
+    fixed_time = 1'000'000'000;
+    CHECK(stain_pump());
+    fixed_time += 1'000'000;
+    CHECK(!stain_display_wait(ready)); // Still inside the 4 ms background tick.
+    event.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    CHECK(SDL_PushEvent(&event) && stain_pump());
+    CHECK(stain_display_wait(ready, frame)); // Same instant, foreground tick due.
+    stain_display_close();
+    _exit(0);
+}
+
 static void test_wait() {
     using stain::framerate::tick_ns;
     static_assert(tick_ns(0, true, false, true) == 1'000'000);
@@ -1018,26 +1266,33 @@ static void test_wait() {
     static_assert(tick_ns(2000, true, false, false) == 500'000);
     static_assert(tick_ns(2000, false, true, true) == 1'000'000);
     static_assert(tick_ns(2000, true, true, true) == 4'000'000);
+    // Keep real ppoll, wake sources and worker notifications. Freeze the
+    // sampled tick time so descheduling or emulation cannot move a boundary.
+    const auto budget = tick_ns(0, false, false, false);
+    fixed_time = __real_SDL_GetTicksNS() + 1;
     // A continuously readable source can trigger at most one early wake
     // before the scheduled guest tick. Waiting must leave the event intact.
     int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
     CHECK(ready >= 0);
     CHECK(!stain_display_wait(ready));
     CHECK(stain_display_wait(ready));
-    // A busy looper must not hide a newly ready frame until the next tick.
-    // Keep both sources readable and verify neither can cause a spin. Retry
-    // if the test itself was descheduled across the 1 ms tick boundary.
-    int frame = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
-    CHECK(frame >= 0);
-    int early_frames = 0;
-    for (int i = 0; i < 4; ++i) {
-        CHECK(!stain_display_wait(ready, frame));
-        if (!stain_display_wait(ready, frame)) {
-            ++early_frames;
-            CHECK(stain_display_wait(ready, frame));
+    // Advance time between entering ppoll and handling the readable fd.
+    // At and after the deadline, a single regular tick covers both jobs.
+    for (int delta : {-1, 0, 1}) {
+        after_read = fixed_time + budget + delta;
+        CHECK(stain_display_wait(ready) == (delta >= 0));
+        if (delta < 0) {
+            ++fixed_time;
+            CHECK(stain_display_wait(ready));
         }
     }
-    CHECK(early_frames > 0);
+    // A busy looper must not hide a newly ready frame until the next tick.
+    // Keep both sources readable and verify neither can cause a spin.
+    int frame = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    CHECK(frame >= 0);
+    CHECK(!stain_display_wait(ready, frame));
+    CHECK(!stain_display_wait(ready, frame));
+    CHECK(stain_display_wait(ready, frame));
     CHECK(!stain_display_wait(ready, ready));
     CHECK(stain_display_wait(ready, ready));
     eventfd_t value;
@@ -1073,10 +1328,6 @@ static void test_wait() {
         posted.arrive_and_wait();
         posted.arrive_and_wait();
     };
-    // Keep real worker notifications and eventfd polling. Control only the
-    // sampled tick time so even an emulated CPU exercises both boundaries.
-    const auto budget = tick_ns(0, false, false, false);
-    fixed_time = __real_SDL_GetTicksNS() + 1;
     for (int i = 0; i < runs; ++i) {
         post();
         CHECK(!stain_display_wait(-1) && delivered == 2 * i);
@@ -1184,6 +1435,21 @@ static void test_cached_egl_size() {
     CHECK(egl.resolve(EGL_TRUE, &window, EGL_WIDTH, &width, target) && width == 17);
 }
 
+static void test_fixed_fallback() {
+    // A fixed request cannot be stretched by the dummy driver. Fall back
+    // atomically, even if the user also requested a reduced render scale.
+    auto env = SDL_GetEnvironment();
+    CHECK(SDL_SetEnvironmentVariable(env, "STAIN_RESOLUTION", "1280x960", true));
+    CHECK(SDL_SetEnvironmentVariable(env, "STAIN_RENDER_SCALE", "73", true));
+    int w = 637, h = 496;
+    CHECK(stain_display(&w, &h) && stain_pump());
+    CHECK(w == 637 && h == 496 && stain_render_percent() == 100);
+    CHECK(stain_window_size().dp_per_pixel == 1.f);
+    stain_display_close();
+    SDL_UnsetEnvironmentVariable(env, "STAIN_RESOLUTION");
+    SDL_UnsetEnvironmentVariable(env, "STAIN_RENDER_SCALE");
+}
+
 // Re-entering SDL during a focus callback can change the window size even
 // after the first event in a batch. The next input needs the new geometry.
 static void test_resize_during_focus() {
@@ -1279,6 +1545,10 @@ static void test_resize_during_focus() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 1) {
+        CHECK(!setenv("SDL_VIDEO_DRIVER", "dummy", 1));
+        test_background_wait();
+    }
     test_profile_dispatch();
     test_idle_viewport();
     test_zoom_pacing();
@@ -1290,8 +1560,8 @@ int main(int argc, char** argv) {
     // The default test never opens a desktop window. Opt in on a private
     // Xvfb/Wayland display with --egl and/or --vulkan for real driver tests.
     if (argc == 1) {
-        setenv("SDL_VIDEO_DRIVER", "dummy", 1);
         test_decorations();
+        test_fixed_fallback();
         test_resize_during_focus();
     }
     int x = 640, y = 360;
@@ -1324,19 +1594,32 @@ int main(int argc, char** argv) {
     CHECK(stain_pump());
     if (argc == 1) {
         test_wait();
+        test_pump_snapshot();
         test_key_repeat(main_id);
         test_fullscreen_key(main_id);
     }
-    int expected_scale = 0;
+    ExpectedLayout expected;
+    bool egl = false, vulkan = false;
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--egl")) test_egl(window, SDL_GetWindowFromID(main_id));
-        else if (!std::strcmp(argv[i], "--vulkan")) test_vulkan(window);
+        if (!std::strcmp(argv[i], "--egl")) egl = true;
+        else if (!std::strcmp(argv[i], "--vulkan")) vulkan = true;
         else if (!std::strcmp(argv[i], "--expect-scale") && i + 1 < argc) {
-            expected_scale = std::atoi(argv[++i]);
-            CHECK(expected_scale >= 25 && expected_scale <= 100);
-        }
-        else return 2;
+            expected.percent = std::atoi(argv[++i]);
+            CHECK(expected.percent >= 25 && expected.percent <= 100);
+        } else if (!std::strcmp(argv[i], "--expect-resolution") && i + 2 < argc) {
+            expected.width = std::atoi(argv[++i]);
+            expected.height = std::atoi(argv[++i]);
+            CHECK(expected.width >= 320 && expected.width <= 7680);
+            CHECK(expected.height >= 180 && expected.height <= 4320);
+        } else if (!std::strcmp(argv[i], "--expect-output-scale") && i + 1 < argc) {
+            expected.output_scale = std::atoi(argv[++i]);
+            CHECK(expected.output_scale == 1 || expected.output_scale == 2);
+        } else return 2;
     }
+    auto main = SDL_GetWindowFromID(main_id);
+    const bool dynamic = !expected.width;
+    if (egl) test_egl(window, main, expected);
+    if (vulkan) test_vulkan(window);
     static int resizes;
     static bool popup_event;
     stain_on_event([](const SDL_Event& e) {
@@ -1364,7 +1647,6 @@ int main(int argc, char** argv) {
     CHECK(SDL_PushEvent(&event));
     CHECK(stain_pump() && !resizes); // stale queued pixel dimensions
     auto swapchain = create_test_chain(x, y);
-    auto main = SDL_GetWindowFromID(main_id);
     int tile_w, tile_h;
     CHECK(main && SDL_GetWindowSize(main, &tile_w, &tile_h));
     CHECK(main && SDL_SetWindowSize(main, 744, 417));
@@ -1373,30 +1655,12 @@ int main(int argc, char** argv) {
     SDL_FlushEvent(SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED);
     event.type = SDL_EVENT_WINDOW_DISPLAY_CHANGED;
     CHECK(SDL_PushEvent(&event));
-    CHECK(stain_pump() && resizes == 1);
-    int native_w, native_h, output_w, output_h, logical_w, logical_h;
-    CHECK(SDL_GetWindowSizeInPixels(main, &native_w, &native_h));
-    CHECK(SDL_GetWindowSize(main, &logical_w, &logical_h));
-    stain_display_output_pixels(&output_w, &output_h);
-    CHECK(output_w == native_w && output_h == native_h);
-    auto size = stain_window_size();
+    CHECK(stain_pump() && resizes == (dynamic ? 1 : 0));
+    auto size = expected.check(main);
     int w = size.pixel_width, h = size.pixel_height;
-    CHECK(w > 0 && h > 0 && w <= native_w && h <= native_h);
-    if (expected_scale) {
-        CHECK(stain_render_percent() == expected_scale && size.dp_per_pixel == 100.f / expected_scale);
-        CHECK(w == (native_w * expected_scale + 50) / 100);
-        CHECK(h == (native_h * expected_scale + 50) / 100);
-        using Config = stain::android::Configuration;
-        auto config = Config::create();
-        CHECK(Config::density(config) == (160 * expected_scale + 50) / 100);
-        CHECK(Config::width(config) == (w * 100 + expected_scale / 2) / expected_scale);
-        CHECK(Config::height(config) == (h * 100 + expected_scale / 2) / expected_scale);
-        Config::destroy(config);
-    }
-    CHECK(size.scale_x == float(w) / logical_w && size.scale_y == float(h) / logical_h);
-    CHECK(width(window) == w && height(window) == h && (w != x || h != y));
-    CHECK(stain_pump() && resizes == 1);
-    test_swapchain(swapchain, true);
+    CHECK(width(window) == w && height(window) == h && (w != x || h != y) == dynamic);
+    CHECK(stain_pump() && resizes == (dynamic ? 1 : 0));
+    test_swapchain(swapchain, dynamic);
     // Move back to the tile and then float again at the same size. The old
     // swapchain can survive both transitions while the client is idle.
     auto configure = [&](int logical_w, int logical_h) {
@@ -1408,7 +1672,7 @@ int main(int argc, char** argv) {
     test_swapchain(swapchain, false);
     configure(744, 417);
     CHECK(width(window) == w && height(window) == h);
-    test_swapchain(swapchain, true);
+    test_swapchain(swapchain, dynamic);
     // A background render thread can query the extent, pause across a burst
     // of configure events and only then create the old-size swapchain.
     event.type = SDL_EVENT_WINDOW_FOCUS_LOST;
@@ -1417,8 +1681,14 @@ int main(int argc, char** argv) {
     CHECK(SDL_SetWindowSize(main, 988, 515));
     CHECK(SDL_SetWindowSize(main, 1100, 716));
     CHECK(SDL_SyncWindow(main) && stain_pump());
-    CHECK(width(window) != w && height(window) != h);
-    test_swapchain(create_test_chain(w, h), true);
+    CHECK((width(window) != w) == dynamic && (height(window) != h) == dynamic);
+    CHECK(dynamic || !resizes);
+    expected.check(main);
+    test_swapchain(create_test_chain(w, h), dynamic);
+    // At a fixed target only a mismatched buffer (not the window resize)
+    // requests a replacement. A dynamic target already sent its hint above.
+    if (!dynamic && (w != 320 || h != 180))
+        test_swapchain(create_test_chain(320, 180), true);
     // Intentional lower-resolution replacements must not cause an endless
     // recreate loop when the target window has not changed.
     for (int i = 0; i < 3; ++i)

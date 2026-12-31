@@ -2,28 +2,23 @@
 
 import contextlib
 import errno
-import http.client
+import fcntl
 import io
 from pathlib import Path
 import socket
 import ssl
+import subprocess
+import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError, URLError
 
+from test_packages import http_body as response, listing
 from tools import packages as pkg
 
 
 URL = "https://download.pureapk.com/b/APK/example"
-
-
-def response(body, length):
-    stream = io.BytesIO(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode() + body)
-    reply = http.client.HTTPResponse(SimpleNamespace(makefile=lambda mode: stream))
-    reply.begin()
-    return reply
 
 
 class DownloadRetry(unittest.TestCase):
@@ -44,12 +39,88 @@ class DownloadRetry(unittest.TestCase):
         self.assertEqual(self.sleep.call_count, 2)
 
     def test_listing_retry_respects_cooldown(self):
-        from test_packages import listing
         body = listing()
         self.open.side_effect = [HTTPError(pkg.INDEX, 429, "Busy", {"Retry-After": "3"}, None),
                                  response(body, len(body))]
         self.assertEqual(pkg.latest_release()[:2], (42, "2.3.4"))
         self.sleep.assert_called_once_with(3)
+
+    def test_listing_stalls_use_short_socket_timeout(self):
+        self.open.side_effect = [URLError(TimeoutError()), TimeoutError(), response(listing())]
+        self.assertEqual(pkg.latest_release()[:2], (42, "2.3.4"))
+        self.assertEqual(self.sleep.call_args_list, [call(1), call(2)])
+        for request in self.open.call_args_list:
+            self.assertLessEqual(request.kwargs["timeout"], 10)
+        self.open.side_effect = [response(b"abc", 3)]
+        pkg.download_apk(URL, self.apk)
+        self.assertEqual(self.open.call_args.kwargs["timeout"], 45)
+
+    def test_empty_http_replies_retry_with_and_without_content_length(self):
+        for operation, data in ((pkg.latest_release, listing()), (lambda: pkg.download_apk(URL, self.apk), b"apk")):
+            empty = [response(b"", 0), response(b"")]
+            self.open.side_effect = [*empty, response(data)]
+            operation()
+            self.assertTrue(all(body.closed for body in empty))
+        self.assertEqual(self.apk.read_bytes(), b"apk")
+        self.assertEqual(self.sleep.call_count, 4)
+
+    def test_oversized_content_length_rejected_before_reading(self):
+        for operation, limit in ((pkg.latest_release, 4 * 1024**2),
+                                 (lambda: pkg.download_apk(URL, self.apk), pkg.MAX_APK)):
+            reply = response(b"tiny", limit + 1)
+            self.open.return_value = reply
+            with patch.object(reply, "read", side_effect=AssertionError("read oversized body")):
+                with self.assertRaises(pkg.MirrorError):
+                    operation()
+            self.assertTrue(reply.closed)
+        self.sleep.assert_not_called()
+        self.assertFalse(self.apk.exists())
+
+    def test_abrupt_tls_eof_and_network_reset_recover(self):
+        for error in (ssl.SSLEOFError("interrupted"), URLError(ssl.SSLEOFError("interrupted")),
+                      OSError(errno.ENETRESET, "network reset")):
+            with self.subTest(error=error):
+                self.assertEqual(pkg.failure(error)[0], "network")
+                self.open.side_effect = [error, response(b"complete", 8)]
+                pkg.download_apk(URL, self.apk)
+                self.assertEqual(self.apk.read_bytes(), b"complete")
+                self.apk.unlink()
+
+    def test_offline_read_is_final_and_does_not_modify_existing_destination(self):
+        self.apk.write_bytes(b"original")
+        for code in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH):
+            with self.subTest(code=code):
+                reply = response(b"", 20)
+                self.open.return_value = reply
+                with patch.object(reply, "read", side_effect=[b"partial", OSError(code, "offline")]):
+                    with self.assertRaises(OSError) as caught:
+                        pkg.download_apk(URL, self.apk)
+                self.assertEqual(pkg.failure(caught.exception)[0], "network")
+                self.assertTrue(reply.closed)
+                self.assertEqual(self.apk.read_bytes(), b"original")
+                self.assertEqual(list(self.apk.parent.iterdir()), [self.apk])
+                self.sleep.assert_not_called()
+
+    def test_cancellation_discards_partial_apk_without_retry(self):
+        reply = response(b"", 20)
+        self.open.return_value = reply
+        with patch.object(reply, "read", side_effect=[b"partial", SystemExit(143)]):
+            with self.assertRaises(SystemExit) as stopped:
+                pkg.download_apk(URL, self.apk)
+        self.assertEqual(stopped.exception.code, 143)
+        self.assertTrue(reply.closed)
+        self.assertEqual(list(self.apk.parent.iterdir()), [])
+        self.sleep.assert_not_called()
+
+    def test_concurrent_import_reports_busy_without_waiting_for_download(self):
+        root = self.apk.parent
+        with (root / ".update.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = subprocess.run([sys.executable, "-I", pkg.__file__, "import", "--root", root, "--", self.apk],
+                                    capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr.splitlines()[-1], "STAIN_INSTALL_ERROR=busy")
+        self.assertEqual(list(root.iterdir()), [root / ".update.lock"])
 
     def test_long_cooldown_and_permanent_dns_failure_are_final(self):
         for exc in (HTTPError(URL, 429, "Busy", {"Retry-After": "60"}, None),
@@ -80,6 +151,7 @@ class DownloadRetry(unittest.TestCase):
 
     def test_forbidden_and_certificate_failures_are_final(self):
         for error in (HTTPError(URL, 403, "Forbidden", {}, None),
+                      ssl.SSLError("TLS protocol error"),
                       ssl.SSLCertVerificationError("untrusted"),
                       URLError(ssl.SSLCertVerificationError("untrusted"))):
             with self.subTest(error=error):

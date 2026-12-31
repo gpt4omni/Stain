@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <string_view>
 
@@ -194,8 +196,11 @@ thread_local SDL_Keymod modifiers;
 constexpr auto chord = SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE;
 thread_local bool mouse_direct, cursor_restored;
 struct Camera {
-    // Keep subpixel deltas from disappearing during long turns.
-    struct { double x, y; } position;
+    // Accumulate the deltas already sent to the engine. A resize can
+    // change the two scales independently, including at a fixed resolution.
+    // Double precision keeps subpixel steps during long turns.
+    struct { double x, y; } travel;
+    StainWindowSize mapping;
     SDL_WindowID window;
     bool centered;
 };
@@ -211,7 +216,7 @@ struct {
 
 void arm_zoom(float dy) {
     zoom = {};
-    if ((!camera.centered && dy < 0) || mouse.buttons || !SDL_GetKeyboardFocus() ||
+    if ((!camera.centered && dy < 0) || mouse.buttons || !stain_display_focused() ||
         (modifiers & chord) || stain_ime_active()) return;
     const auto game = stain::join::state.load(std::memory_order_relaxed);
     if (game.phase != StainFrameState::Phase::Game) return;
@@ -223,7 +228,7 @@ void check_zoom() {
     const auto pending = zoom;
     zoom = {};
     if (!pending.until || mouse.buttons || (modifiers & chord) ||
-        SDL_GetTicksNS() > pending.until || !SDL_GetKeyboardFocus() || stain_ime_active()) return;
+        SDL_GetTicksNS() > pending.until || !stain_display_focused() || stain_ime_active()) return;
     const auto game = stain::join::state.load(std::memory_order_relaxed);
     if (game.phase == StainFrameState::Phase::Game && game.attempt == pending.attempt)
         stain_zoom_transition();
@@ -304,12 +309,53 @@ SDL_FPoint mouse_scale(const StainWindowSize& size, bool direct) {
     return {size.scale_x * factor, size.scale_y * factor};
 }
 
+// The display can publish a resize before its SDL notification. Recompute
+// the center or clamp the original click only when the mapping changes.
+bool update_anchor(const StainWindowSize& size) {
+    if (camera.window) {
+        auto& prior = camera.mapping;
+        if (prior.pixel_width == size.pixel_width && prior.pixel_height == size.pixel_height &&
+            prior.scale_x == size.scale_x && prior.scale_y == size.scale_y) return false;
+        prior = size;
+    }
+    auto adjust = [](float position, float pixels, float scale) {
+        // Recover integer window bounds without clipping subpixel clicks.
+        const float limit = std::round(pixels / scale);
+        if (camera.centered) return limit * .5f;
+        return std::max(0.f, position < limit ? position : limit - 1);
+    };
+    auto& p = mouse.points[0];
+    float x = adjust(p.x, size.pixel_width, size.scale_x);
+    float y = adjust(p.y, size.pixel_height, size.scale_y);
+    if (p.x == x && p.y == y) return false;
+    p.x = x;
+    p.y = y;
+    return true;
+}
+
 // Only unmodified horizontal arrows in a loaded game can start a pan.
 // The SDL thread owns the whole hold, including its final partial interval.
 struct {
     Uint64 last;
     unsigned attempt;
+    float rate;
 } pan;
+
+float arrow_rate() {
+    // At sensitivity 1 the original arrow turn was 120 degrees/second
+    // and a pan unit turns 17.5 degrees. The engine still applies its
+    // live mouse sensitivity. Only the arrow contribution is scaled.
+    constexpr float original = 120.f / 17.5f;
+    const char* text = std::getenv("STAIN_ARROW_SPEED");
+    if (text && *text != '0') {
+        const auto* end = text + std::string_view(text).size();
+        unsigned percent;
+        const auto [tail, error] = std::from_chars(text, end, percent);
+        if (error == std::errc{} && tail == end && percent >= 25 && percent <= 500)
+            return original * (percent / 100.f);
+    }
+    return 2.f * original;
+}
 
 bool panning() {
     return keys[SDL_SCANCODE_LEFT].route == HeldKey::Pan ||
@@ -343,12 +389,10 @@ void advance_pan(const StainDirectInput* direct, Uint64 now, bool flush) {
     const int direction = (keys[SDL_SCANCODE_RIGHT].route == HeldKey::Pan) -
                           (keys[SDL_SCANCODE_LEFT].route == HeldKey::Pan);
     if (!direction) return;
-    // At sensitivity 1 the native camera turns 120 degrees per second for
-    // a held arrow and 17.5 degrees per pan unit. Pan uses the live mouse
-    // slider, independent of pixel density. Limit the first step after a stall.
-    constexpr float rate = 120.f / 17.5f;
-    const float delta = direction * rate * (std::min<Uint64>(elapsed, 50'000'000) * 1.e-9f);
+    // Limit the first step after a stall, independently of pixel density.
+    const float delta = direction * pan.rate * (std::min<Uint64>(elapsed, 50'000'000) * 1.e-9f);
     const auto size = stain_window_size();
+    if (camera.window) update_anchor(size);
     const auto scale = mouse_scale(size, true);
     const auto& p = mouse.points[0];
     const float x = mouse.count ? p.x * scale.x : size.pixel_width * .5f * size.dp_per_pixel;
@@ -374,7 +418,8 @@ bool start_pan(const StainDirectInput& direct, const SDL_KeyboardEvent& e) {
         now = std::max(now, pan.last);
         advance_pan(&direct, now, true);
     }
-    pan = {now, game.attempt};
+    static const float rate = arrow_rate();
+    pan = {now, game.attempt, rate};
     return true;
 }
 
@@ -384,6 +429,9 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
     if (!code.scan) return;
     auto& key = keys[e.scancode];
     bool down = e.type == SDL_EVENT_KEY_DOWN;
+    // An unplugged keyboard can have a final release queued after another
+    // device took over the same key. SDL can also report an aggregate ID (0).
+    if (!down && key.keyboard && e.which && key.keyboard != e.which) return;
     if (key.route == HeldKey::Idle) {
         if (!down || e.repeat) return;
         // Keep the original path until release. Even an unmarked duplicate
@@ -412,8 +460,7 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
     if (!down) key = {};
 }
 
-// SDL can report keyboard removal without a final key up. Normal key ups
-// may come from SDL's aggregate keyboard, so only match IDs on removal.
+// SDL can report keyboard removal without a final key up.
 void cancel_keys(const Target& target, SDL_KeyboardID which = 0) {
     if (!which) modifiers = 0;
     else {
@@ -438,77 +485,40 @@ SDL_FPoint touch_scale() {
     return {float(size.pixel_width), float(size.pixel_height)};
 }
 
-// The display can publish a resize before its SDL notification. Move a
-// center lock by the change in window center, preserving the accumulated
-// turn. A right drag keeps the original click as its anchor.
-void center_camera(const StainWindowSize& size) {
-    auto& anchor = mouse.points[0];
-    const float x = size.pixel_width / (2 * size.scale_x);
-    const float y = size.pixel_height / (2 * size.scale_y);
-    camera.position.x += double(x) - anchor.x;
-    camera.position.y += double(y) - anchor.y;
-    anchor.x = x;
-    anchor.y = y;
-}
-
-bool clamp_anchor(const StainWindowSize& size);
-
 void mouse_position(float x, float y, bool direct, SDL_MouseID which) {
     const auto size = stain_window_size();
     mouse.count = 1;
     mouse.scale = mouse_scale(size, direct);
-    // Relative mode can report a centered or clamped absolute position.
-    // Keep the click, wheel and other buttons at the original drag point.
+    // Relative events can report a centered or clamped absolute position.
+    // Queued ones retain their device ID even after restoring the cursor.
     auto& p = mouse.points[0];
-    if (camera.centered) center_camera(size);
-    else if (!camera.window) {
-        // Queued relative events retain their device ID and SDL's
-        // clamped x/y. Keep the restored cursor until an absolute event.
-        if (cursor_restored && which && which != SDL_PEN_MOUSEID) clamp_anchor(size);
-        else {
-            cursor_restored = false;
-            p.x = x;
-            p.y = y;
-        }
+    if (camera.window || (cursor_restored && which && which != SDL_PEN_MOUSEID))
+        update_anchor(size);
+    else {
+        cursor_restored = false;
+        p.x = x;
+        p.y = y;
     }
     p.pressure = mouse.buttons ? 1.f : 0.f;
 }
 
-// An SDL click may predate a resize. Round the inverse mapping to
-// recover integer window bounds without clipping valid subpixel clicks.
-bool clamp_anchor(const StainWindowSize& size) {
-    auto clamp = [](float position, float pixels, float scale) {
-        const float limit = std::round(pixels / scale);
-        return std::max(0.f, position < limit ? position : limit - 1);
-    };
-    auto& p = mouse.points[0];
-    float x = clamp(p.x, size.pixel_width, size.scale_x);
-    float y = clamp(p.y, size.pixel_height, size.scale_y);
-    if (p.x == x && p.y == y) return false;
-    p.x = x;
-    p.y = y;
-    return true;
-}
-
 void capture_camera(SDL_Window* window, bool centered) {
-    if (camera.window || !window || SDL_GetKeyboardFocus() != window) return;
+    if (camera.window || !window) return;
+    // A center-lock poll has no event window ID. Focus may already belong
+    // to another SDL window before the game's focus loss is dispatched.
+    if (centered ? !stain_display_focused() : SDL_GetKeyboardFocus() != window) return;
     if (!SDL_SetWindowRelativeMouseMode(window, true)) return;
     camera.window = SDL_GetWindowID(window);
     camera.centered = centered;
-    const auto size = stain_window_size();
-    auto& anchor = mouse.points[0];
-    if (!centered && clamp_anchor(size))
+    const auto& anchor = mouse.points[0];
+    if (update_anchor(stain_window_size()) && !centered)
         SDL_WarpMouseInWindow(window, anchor.x, anchor.y);
-    camera.position = {anchor.x, anchor.y};
-    if (centered) center_camera(size);
 }
 
 void resize_camera() {
     if (!camera.window) return;
-    const auto size = stain_window_size();
-    auto& anchor = mouse.points[0];
-    if (camera.centered) center_camera(size);
-    else clamp_anchor(size);
+    update_anchor(stain_window_size());
+    const auto& anchor = mouse.points[0];
     // A release may already be queued before focus loss. Keep its
     // coordinates valid, but only warp while this window has focus.
     auto* window = SDL_GetWindowFromID(camera.window);
@@ -520,8 +530,7 @@ void resize_camera() {
 
 void release_camera(bool restore_cursor) {
     if (!camera.window) return;
-    if (camera.centered) center_camera(stain_window_size());
-    else if (!restore_cursor) clamp_anchor(stain_window_size()); // Lost focus before resize.
+    update_anchor(stain_window_size());
     if (auto* window = SDL_GetWindowFromID(camera.window)) {
         // SDL restores the last warp position when leaving relative mode.
         // Never move the pointer after focus has passed to another window.
@@ -543,7 +552,9 @@ void cancel_buttons(const Target& target, SDL_MouseButtonFlags held = 0) {
     if (!released) return;
     if ((released & 2) && !camera.centered) release_camera(true);
     const auto* api = target.pointer();
-    mouse.scale = mouse_scale(stain_window_size(), api != nullptr);
+    const auto size = stain_window_size();
+    if (camera.window) update_anchor(size);
+    mouse.scale = mouse_scale(size, api != nullptr);
     if (!api && released == mouse.buttons) {
         target.motion(mouse, Cancel);
         mouse = {};
@@ -682,9 +693,9 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
             if (camera.window) {
                 // Android captured pointers have an unbounded position in
                 // addition to their delta. SDL's absolute x/y stop at edges.
-                camera.position.x += m.xrel;
-                camera.position.y += m.yrel;
-                p = {float(camera.position.x * mouse.scale.x), float(camera.position.y * mouse.scale.y)};
+                camera.travel.x += dx;
+                camera.travel.y += dy;
+                p = {float(p.x + camera.travel.x), float(p.y + camera.travel.y)};
             }
             api->move(stain_env(), api->input, p.x, p.y, dx, dy);
             return;
@@ -698,16 +709,19 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         // SDL already applies the desktop's scroll direction. Negating
         // FLIPPED deltas here would undo natural scrolling on Wayland.
         const auto* api = target.pointer();
+        // Only GameActivity accepts horizontal scrolling. Ignore empty
+        // events before they can move the pointer used by a later pan.
+        const float sx = !api && std::isfinite(w.x) ? w.x : 0.f;
+        const float sy = std::isfinite(w.y) ? w.y : 0.f;
+        if (!sx && !sy) return;
         mouse_position(w.mouse_x, w.mouse_y, api != nullptr, w.which);
         if (api) {
             const auto p = mouse.position(0);
-            if (w.y && std::isfinite(w.y)) {
-                arm_zoom(w.y);
-                api->wheel(stain_env(), api->input, p.x, p.y, w.y);
-            }
+            arm_zoom(sy);
+            api->wheel(stain_env(), api->input, p.x, p.y, sy);
             return;
         }
-        target.motion(mouse, Scroll, 0, 0, 0, w.x, w.y);
+        target.motion(mouse, Scroll, 0, 0, 0, sx, sy);
         break;
     }
     case SDL_EVENT_FINGER_DOWN:

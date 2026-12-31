@@ -30,13 +30,19 @@ std::atomic<bool> pending{};
 namespace {
 std::mutex mutex;
 bool enabled{};
-bool changed{};
-std::optional<std::string> queued;
+std::atomic<bool> changed{};
+struct Page {
+    std::string url;
+    jlong owner{};
+};
+std::optional<Page> queued;
 pid_t child = -1;
 int channel = -1;
 jlong account = 0;
 using Clock = std::chrono::steady_clock;
+constexpr auto close_interval = 4ms;
 Clock::time_point next_check{};
+std::optional<Clock::time_point> kill_at;
 
 std::filesystem::path helper() {
     // AppImage's native host lives under usr/lib/stain, outside usr/bin.
@@ -51,11 +57,27 @@ std::filesystem::path helper() {
     return std::filesystem::is_regular_file(script, error) ? script : std::filesystem::path{};
 }
 
+void begin_close() {
+    if (channel < 0) return;
+    // EOF tells the helper to quit and discards any pending selection. Keep
+    // its PID until it exits so a replacement never overlaps the old window.
+    close(std::exchange(channel, -1));
+    next_check = {};
+    kill_at = Clock::now() + 100ms;
+}
+
 bool reap(std::string* selection = nullptr) {
     int status = 0;
     if (child < 0) return true;
     auto pid = waitpid(child, &status, WNOHANG);
-    if (!pid || (pid < 0 && errno == EINTR)) return false;
+    if (!pid) {
+        if (kill_at && Clock::now() >= *kill_at) {
+            kill(child, SIGKILL);
+            kill_at.reset();
+        }
+        return false;
+    }
+    if (pid < 0 && errno == EINTR) return false;
     if (pid > 0 && WIFEXITED(status) && WEXITSTATUS(status))
         std::fputs("stain: in-app page unavailable. Check Python, PyGObject and WebKitGTK.\n", stderr);
     if (selection && channel >= 0 && pid > 0 && WIFEXITED(status) && !WEXITSTATUS(status) &&
@@ -69,26 +91,14 @@ bool reap(std::string* selection = nullptr) {
     channel = -1;
     child = -1;
     account = 0;
+    kill_at.reset();
     return true;
 }
 
-void close_child() {
-    if (child < 0) return;
-    // Losing the private socket also closes the helper if the player dies.
-    if (channel >= 0) close(std::exchange(channel, -1));
-    for (int i = 0; i < 25; ++i) {
-        if (reap()) return;
-        std::this_thread::sleep_for(4ms);
-    }
-    kill(child, SIGKILL);
-    while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
-    child = -1;
-    account = 0;
-}
-
-bool open_page(const std::string& url) {
+bool open_page(const Page& page) {
+    if (!trusted_site(page.url)) return false;
     auto script = helper();
-    if (script.empty() || !trusted_site(url)) return false;
+    if (script.empty()) return false;
     int sockets[2];
     if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets)) return false;
     // Private channel, with no links or session data in argv or the environment.
@@ -117,9 +127,9 @@ bool open_page(const std::string& url) {
         return false;
     }
     channel = sockets[0];
-    auto link = json_object_new_string(url.c_str());
+    auto link = json_object_new_string(page.url.c_str());
     if (!link) {
-        close_child();
+        begin_close();
         return false;
     }
     std::string message = "{\"url\":";
@@ -138,18 +148,22 @@ bool open_page(const std::string& url) {
     message += session;
     message += "\"}\n";
     explicit_bzero(session.data(), session.size());
-    const bool sent = message.size() <= 65536 &&
+    // The account can change again between the activity poll and web_session.
+    const bool sent = account == page.owner && message.size() <= 65536 &&
         send(channel, message.data(), message.size(), MSG_DONTWAIT | MSG_NOSIGNAL) == ssize_t(message.size());
     explicit_bzero(message.data(), message.size());
-    if (!sent) close_child();
+    if (!sent) begin_close();
     return sent;
 }
 
-void enqueue(std::optional<std::string> link) {
+void enqueue(std::optional<Page> page) {
     std::lock_guard lock(mutex);
     if (!enabled) return;
-    queued = std::move(link);
-    changed = true;
+    // A dismiss can arrive before the first poll. Preserve the opening
+    // request's close acknowledgement using the bus's empty URL convention.
+    if (!page && queued) page.emplace();
+    queued = std::move(page);
+    changed.store(true, std::memory_order_release);
     pending.store(true, std::memory_order_release);
 }
 } // namespace
@@ -170,41 +184,50 @@ void ready(JNIEnv* env, void* handle) {
     if (enabled) arm(env, handle);
 }
 
-void request(std::string url) { enqueue(std::move(url)); }
+void request(std::string url) {
+    // Keep only the requesting account ID while a previous helper exits.
+    auto owner = url.empty() ? 0 : session::user().id;
+    enqueue(Page{std::move(url), owner});
+}
 void dismiss() { enqueue(std::nullopt); }
 
 void process(JNIEnv* env) {
-    std::optional<std::string> open;
-    bool update = false;
+    const bool was_open = child >= 0;
+    if (was_open) {
+        if (changed.load(std::memory_order_acquire)) begin_close();
+        auto now = Clock::now();
+        if (now < next_check) return;
+        if (channel >= 0 && account != session::user().id) begin_close();
+        next_check = now + (channel >= 0 ? 50ms : close_interval);
+    }
+    std::string selection;
+    if (!reap(&selection)) return;
+
+    // Leave requests in the queue while closing. New requests supersede
+    // earlier ones, and a dismiss can still cancel a pending replacement.
+    std::optional<Page> open;
+    bool update, launch;
     {
         std::lock_guard lock(mutex);
-        update = std::exchange(changed, false);
+        update = changed.exchange(false, std::memory_order_relaxed);
         open = std::exchange(queued, std::nullopt);
-        pending.store(update || child >= 0, std::memory_order_release);
+        launch = open && !open->url.empty();
+        pending.store(launch, std::memory_order_release);
     }
-    if (update) {
-        bool was_open = child >= 0;
-        close_child();
-        if (open && open_page(*open)) {
+    if (!selection.empty()) {
+        if (!update && !join_server(env, selection))
+            std::fputs("stain: server selection unavailable.\n", stderr);
+        explicit_bzero(selection.data(), selection.size());
+    }
+    if (launch && open->owner == session::user().id) {
+        if (open_page(*open)) {
             next_check = Clock::now() + 50ms;
             return;
         }
-        if (open)
-            std::fputs("stain: could not open the requested in-app page.\n", stderr);
-        if (open || was_open) report_closed(env);
-    } else if (child >= 0 && Clock::now() >= next_check) {
-        next_check = Clock::now() + 50ms;
-        if (account != session::user().id) close_child();
-        std::string selection;
-        if (reap(&selection)) {
-            if (!selection.empty()) {
-                if (!join_server(env, selection))
-                    std::fputs("stain: server selection unavailable.\n", stderr);
-                explicit_bzero(selection.data(), selection.size());
-            }
-            report_closed(env);
-        }
+        std::fputs("stain: could not open the requested in-app page.\n", stderr);
+        if (child >= 0) return; // Failed send. Report once the helper exits.
     }
+    if (open || was_open) report_closed(env);
 }
 
 void stop() {
@@ -212,11 +235,22 @@ void stop() {
         std::lock_guard lock(mutex);
         if (!enabled) return;
         enabled = false;
-        changed = false;
+        changed.store(false, std::memory_order_relaxed);
         queued.reset();
         pending.store(false, std::memory_order_release);
     }
     shutdown_bus();
-    close_child();
+    // No further polls after shutdown. Finish the same grace period here,
+    // then wait for the killed helper so the player leaves no zombies.
+    begin_close();
+    while (kill_at) {
+        if (reap()) return;
+        if (kill_at) std::this_thread::sleep_for(close_interval);
+    }
+    if (child >= 0) {
+        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {}
+        child = -1;
+        account = 0;
+    }
 }
 } // namespace stain::web

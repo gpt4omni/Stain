@@ -2,6 +2,7 @@
 #include "jni_vm.h"
 #include "keyring.h"
 #include "loader.h"
+#include "rejoin.h"
 #include "session_data.h"
 
 #include <atomic>
@@ -76,12 +77,21 @@ void put(JNIEnv* env, jclass, jstring domain, jstring header) {
 void set_user(JNIEnv* env, jclass, jstring id) { native_id = text(env, id); }
 
 void start(const fs::path& dir) {
+    stain::rejoin::configure(dir);
     jar = other;
     restored_header.clear();
     native_id.clear();
     session::open(dir, &jar);
     assert(!session::user().id && restored_header.empty() && native_id.empty());
     session::restore(stain_env());
+}
+void select_public_server() {
+    using namespace stain::rejoin;
+    requested("placeId=42&gameInstanceId=12345678-1234-4321-8123-123456789abc");
+    published(true);
+    started(1);
+    loaded(1, 42);
+    assert(!last().empty());
 }
 void stop() {
     session::poll(stain_env(), true);
@@ -161,11 +171,13 @@ int main() {
 
     start(profile);
     assert(!session::user().id);
+    select_public_server(); // A stale record with no remembered account.
     jlong page_user = -1;
     assert(session::web_session(page_user).empty() && !page_user);
     jar += "; " + prefix + "synthetic";
     std::thread([] { session::login(login_json); }).join();
     assert(session::user() == player);
+    assert(stain::rejoin::last().empty());
     session::poll(stain_env());
     stop();
     assert(items.size() == 1);
@@ -184,6 +196,9 @@ int main() {
 
     start(profile);
     assert(session::user() == player && native_id == "6000000001");
+    select_public_server();
+    session::login(login_json);
+    assert(!stain::rejoin::last().empty());
     assert(session::web_session(page_user) == "synthetic" && page_user == player.id);
     assert(restored_header == ".ROBLOSECURITY=synthetic");
     jar = prefix + "synthetic-rotated";
@@ -191,6 +206,7 @@ int main() {
     stop();
     start(profile);
     assert(restored_header == ".ROBLOSECURITY=synthetic-rotated");
+    assert(!stain::rejoin::last().empty());
     assert(session::web_session(page_user) == "synthetic-rotated" && page_user == player.id);
     // A sign-out on an engine thread invalidates the snapshot in progress.
     logout_during_read = true;
@@ -199,6 +215,7 @@ int main() {
     session::poll(stain_env());
     logout_during_read = false;
     assert(!session::user().id);
+    assert(stain::rejoin::last().empty());
     assert(session::web_session(page_user).empty() && !page_user);
     session::changed(); // A late sync still sees the old jar.
     stop();
@@ -225,7 +242,9 @@ int main() {
     jar = prefix + "synthetic-first";
     session::login(login_json);
     session::poll(stain_env());
+    select_public_server();
     session::login(R"({"userId":9,"username":"Next"})", true);
+    assert(stain::rejoin::last().empty());
     stop();
     start(second);
     assert(!session::user().id && restored_header.empty());

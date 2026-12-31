@@ -8,9 +8,20 @@
 
 namespace stain::audio {
 
+// Input frames to keep available for SDL's resampler lookahead.
+inline constexpr int resampler_frames = 16;
+
 // Call on the main thread before guest workers start opening streams.
 bool init();
+// Configured playback percentage, independent of the runtime mute switch.
+int volume();
+// Main thread only. Returns true when muted. Playback continues silently.
+bool toggle_mute();
+
+// Each stream owns a logical SDL device. Keep its lifetime paired so
+// volume changes reach both Android playback backends.
 SDL_AudioStream* open_stream(const SDL_AudioSpec& spec, SDL_AudioStreamCallback callback, void* data);
+void close_stream(SDL_AudioStream* stream);
 
 // SDL can service a single host period in several back-to-back pulls.
 // Accessed only by the callback, which runs under the stream lock.

@@ -1,5 +1,6 @@
 #include "display.h"
 #include "assets.h"
+#include "background.h"
 #include "extent.h"
 #include "framerate.h"
 #include "gpu_profile.h"
@@ -26,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -106,6 +108,10 @@ int vkQueueSubmit(void*, uint32_t, const void*, uint64_t);
 [[gnu::weak]] int vkQueueSubmit2(void*, uint32_t, const void*, uint64_t);
 // VkFence is a 64-bit handle and VkBool32 is a 32-bit unsigned value.
 int vkWaitForFences(void*, uint32_t, const uint64_t*, uint32_t, uint64_t);
+int vkQueueWaitIdle(void*);
+int vkDeviceWaitIdle(void*);
+[[gnu::weak]] int vkWaitSemaphores(void*, const void*, uint64_t);
+int vkCreateGraphicsPipelines(void*, uint64_t, uint32_t, const void*, const VkAllocationCallbacks*, uint64_t*);
 int vkQueuePresentKHR(void*, const void*);
 int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t*);
 int vkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice, VkSurfaceKHR, stain::SurfaceCapabilities*);
@@ -123,6 +129,7 @@ struct Display {
     SDL_Window* window = nullptr;
     bool ready = false;
     bool focused = false;
+    bool lost_focus = false;
     std::optional<SDL_KeyboardID> fullscreen_key, fullscreen_enter;
     std::optional<bool> fullscreen_request;
     Uint64 fullscreen_deadline = 0;
@@ -143,6 +150,7 @@ struct Display {
     stain::Extent swap_pixels{}, retry_pixels{}, retry_origin{};
     Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
+    stain::framerate::Background background;
     std::atomic<Uint64> zoom_until{};
     std::atomic<unsigned> zoom_attempt{};
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
@@ -237,6 +245,11 @@ void cursor_event(Uint32 type) {
         default: return;
     }
     if (!screen.focused) screen.zoom_until = 0;
+    // Wayland may have no focus until the first buffer maps. Arm the cap
+    // only on an actual loss. A remap can restore focus without a gain event.
+    if (screen.focused) screen.lost_focus = false;
+    else if (type == SDL_EVENT_WINDOW_FOCUS_LOST) screen.lost_focus = true;
+    screen.background.set(screen.ready && screen.lost_focus);
     update_cursor();
 }
 
@@ -274,7 +287,10 @@ bool sync_pixels(SDL_WindowID id) {
     stain::Extent output{uint32_t(w), uint32_t(h)};
     if (logical == screen.logical && output == screen.output.load()) return true;
     profile::Scope resize(profile::Stage::DisplayResize);
-    auto layout = stain_surface_layout(x, y, w, h, screen.viewport.percent);
+    // A fixed base survives window and monitor changes. Use SDL coordinates
+    // for the pointer ratios even when the two aspect ratios differ.
+    const auto base = screen.viewport.base(output);
+    auto layout = stain_surface_layout(x, y, base.width, base.height, screen.viewport.percent);
     if (layout.width <= 0 || layout.height <= 0) return false;
     if (!id && !screen.viewport.create(layout.width, layout.height)) {
         layout = stain_surface_layout(x, y, w, h, 100);
@@ -566,6 +582,7 @@ int present(void* queue, const void* info) {
     if (stain_meter_present) measure_present(p);
     else stain_present();
     if (auto until = screen.zoom_until.load(std::memory_order_acquire)) pace_zoom(until);
+    screen.background.presented();
     // Wayland permits a successful present of the previous-size buffer.
     // Notify the client once, after the driver consumed the image and waits.
     if (screen.resize_hint == ResizeHint::Pending && p && p->swaps) {
@@ -623,6 +640,25 @@ int wait_for_fences(void* device, uint32_t count, const uint64_t* fences, uint32
     return driver_call<profile::Stage::FenceWait>(vkWaitForFences, device, count, fences, all, timeout);
 }
 
+int queue_idle(void* queue) {
+    return driver_call<profile::Stage::QueueIdle>(vkQueueWaitIdle, queue);
+}
+
+int device_idle(void* device) {
+    return driver_call<profile::Stage::DeviceIdle>(vkDeviceWaitIdle, device);
+}
+
+int wait_semaphores(void* device, const void* info, uint64_t timeout) {
+    if (!timeout) return vkWaitSemaphores(device, info, timeout);
+    return driver_call<profile::Stage::SemaphoreWait>(vkWaitSemaphores, device, info, timeout);
+}
+
+int graphics_pipelines(void* device, uint64_t cache, uint32_t count, const void* infos,
+                       const VkAllocationCallbacks* alloc, uint64_t* pipelines) {
+    return driver_call<profile::Stage::GraphicsPipelines>(
+        vkCreateGraphicsPipelines, device, cache, count, infos, alloc, pipelines);
+}
+
 Proc instance_proc(VkInstance, const char*);
 Proc device_proc(void*, const char*);
 
@@ -635,6 +671,12 @@ Proc device_bridge(std::string_view name) {
     // Resolve submissions and waits to the driver's own functions on ordinary launches.
     if (profile::enabled()) {
         SYMBOL(vkWaitForFences, wait_for_fences);
+        SYMBOL(vkQueueWaitIdle, queue_idle);
+        SYMBOL(vkDeviceWaitIdle, device_idle);
+        SYMBOL(vkCreateGraphicsPipelines, graphics_pipelines);
+        // Only intercept the core entry point when the loader exports it.
+        // Extension spellings keep their native dispatch and availability.
+        if (vkWaitSemaphores) SYMBOL(vkWaitSemaphores, wait_semaphores);
         SYMBOL(vkQueueSubmit, queue_submit<vkQueueSubmit>);
         if (vkQueueSubmit2) SYMBOL(vkQueueSubmit2, queue_submit<vkQueueSubmit2>);
     }
@@ -756,6 +798,7 @@ void swapped(EGLSurface surface) {
     if (stain_meter_present) measure_swap();
     else stain_present();
     if (auto until = screen.zoom_until.load(std::memory_order_acquire)) pace_zoom(until);
+    screen.background.presented();
 }
 
 EGLBoolean swap(EGLDisplay d, EGLSurface surface) {
@@ -864,13 +907,15 @@ void* stain_display(int* width, int* height) {
     if (!screen.window) {
         const char* id = std::getenv("FLATPAK_ID");
         SDL_SetAppMetadata("Stain", nullptr, id && *id ? id : "stain");
-        const char* resolution = SDL_getenv("STAIN_RESOLUTION");
+        const char* requested = SDL_getenv("STAIN_RESOLUTION");
+        const std::string_view resolution = requested ? requested : "";
+        const auto fixed = stain::fixed_resolution(resolution);
         // A high-density ARM laptop may otherwise allocate a full panel
         // of pixels on every fullscreen transition, even at 2x scaling.
 #if defined(__aarch64__)
-        const bool logical = !resolution || std::string_view(resolution) != "native";
+        const bool logical = !fixed.width && resolution != "native";
 #else
-        const bool logical = resolution && std::string_view(resolution) == "logical";
+        const bool logical = resolution == "logical";
 #endif
         // A legacy Wayland override can force 1:1 physical pixels even for a
         // low-density window. Respect desktop scaling in explicit logical mode.
@@ -904,7 +949,7 @@ void* stain_display(int* width, int* height) {
             return nullptr;
         }
         auto native = SDL_GetWindowProperties(screen.window);
-        screen.viewport.open(native);
+        screen.viewport.open(native, fixed);
         if (!sync_pixels(0)) {
             std::fprintf(stderr, "Stain: SDL window size: %s\n", SDL_GetError());
             stain_display_close();
@@ -972,6 +1017,8 @@ bool stain_display_focused() {
     return screen.window && SDL_GetKeyboardFocus() == screen.window;
 }
 
+std::uint64_t stain_display_tick_start() { return screen.tick_start; }
+
 float stain_display_refresh_rate() { return screen.refresh_rate.load(); }
 std::vector<float> stain_display_refresh_rates() {
     if (!screen.window) return {};
@@ -1000,6 +1047,7 @@ void stain_display_client_ready(bool ready) {
     if (!screen.window) return;
     screen.ready = ready;
     if (!ready) screen.zoom_until = 0;
+    screen.background.set(ready && screen.lost_focus);
     update_cursor();
 }
 
@@ -1032,7 +1080,7 @@ bool stain_pump() {
             if (key.type == SDL_EVENT_KEY_UP) held.reset();
             return true;
         }
-        int mods = key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE);
+        const auto mods = key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE);
         if (held || key.type == SDL_EVENT_KEY_UP || key.repeat ||
             mods != (enter ? SDL_KMOD_LALT : 0)) return !enter;
         held = key.which;
@@ -1127,24 +1175,30 @@ bool stain_pump() {
         } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) deliver(event);
         return true;
     };
-    SDL_Event event;
-    while (SDL_PollEvent(&event)) {
-        // A drag or focus loss can switch relative mode and flush pending
-        // motion, including input after a queued focus gain.
-        const bool drag = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-                          event.button.button == SDL_BUTTON_RIGHT;
-        const bool lost = event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_HIDDEN ||
-                          event.type == SDL_EVENT_WINDOW_MINIMIZED || event.type == SDL_EVENT_WINDOW_DESTROYED;
-        if ((drag || (lost && SDL_GetWindowRelativeMouseMode(screen.window))) &&
-            SDL_HasEvent(SDL_EVENT_MOUSE_MOTION)) {
-            std::vector<SDL_Event> batch;
-            do { batch.push_back(event); } while (SDL_PollEvent(&event));
-            for (auto& queued : batch)
-                if (!dispatch(queued)) return false;
-            break;
+    // Snapshot this pump before dispatch. A drag or focus change can flush
+    // mouse motion from SDL's queue. Keep all events in order and leave
+    // anything posted by callbacks for the next pump.
+    // SDL owns queued text until the next pump. Dispatch synchronously
+    // without reentering SDL_PumpEvents, SDL_PollEvent or SDL_WaitEvent.
+    SDL_PumpEvents();
+    auto receive = [](SDL_Event* events, int count) {
+        return SDL_PeepEvents(events, count, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    };
+    SDL_Event local[16];
+    const int count = receive(local, std::size(local));
+    std::unique_ptr<SDL_Event[]> overflow;
+    int extra = 0;
+    if (count == int(std::size(local))) {
+        const int remaining = SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+        if (remaining > 0) {
+            overflow = std::make_unique_for_overwrite<SDL_Event[]>(remaining);
+            extra = receive(overflow.get(), remaining);
         }
-        if (!dispatch(event)) return false;
     }
+    for (int i = 0; i < count; ++i)
+        if (!dispatch(local[i])) return false;
+    for (int i = 0; i < extra; ++i)
+        if (!dispatch(overflow[i])) return false;
     if (have_release) deliver(release);
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
@@ -1168,9 +1222,10 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
         fds[1] = {screen.posted, POLLIN, 0};
         fds[2] = {looper_fd, POLLIN, 0};
     }
-    // Re-evaluate on early focus changes. Pointer-only seats can be active
-    // without keyboard focus. A captured pointer cannot unminimize a window.
-    const bool idle = screen.visibility != Visibility::Visible || (!screen.focused && !screen.mouse_inside);
+    // A pointer-only seat can be active without keyboard focus. A retained
+    // pointer must not override an explicit background cap or minimization.
+    const bool idle = screen.background.active() || screen.visibility != Visibility::Visible ||
+                      (!screen.focused && !screen.mouse_inside);
     const auto target = stain::framerate::target();
     const bool in_game = target > 500 &&
         stain::join::state.load(std::memory_order_relaxed).phase == StainFrameState::Phase::Game;
@@ -1186,7 +1241,7 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
             fds[2].fd = fds[2].fd == looper_fd && frame_fd != looper_fd ? frame_fd : -1;
         timespec left{0, static_cast<long>(deadline - now)};
         if (ppoll(fds, 3, &left, nullptr) > 0) {
-            // One early wake may have multiple sources.
+            // One wake may have multiple sources.
             profile::add(profile::Stage::Wait);
             if (fds[0].revents) profile::add(profile::Stage::DisplayWake);
             if (fds[1].revents) profile::add(profile::Stage::PostedWake);
@@ -1198,7 +1253,9 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
                 if (!(fds[1].revents & POLLIN) || eventfd_read(screen.posted, &count) < 0)
                     fds[1].fd = -1;
             }
-            return false;
+            // A descriptor can wake us at or after the deadline. The next
+            // tick already pumps SDL and polls the looper, so do both once.
+            if (SDL_GetTicksNS() < deadline) return false;
         }
     } else {
         // The host had already used the full tick budget before waiting.
@@ -1225,6 +1282,7 @@ void stain_display_close() {
     screen.egl_window.clear();
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;
+    screen.lost_focus = false;
     screen.fullscreen_key.reset();
     screen.fullscreen_enter.reset();
     screen.fullscreen_request.reset();

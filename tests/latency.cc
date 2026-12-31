@@ -1,4 +1,5 @@
 // Offscreen host event-loop benchmarks. No renderer or player is involved.
+#include "background.h"
 #include "display.h"
 #include "join.h"
 #include "looper.h"
@@ -10,6 +11,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <latch>
+#include <numeric>
 #include <string_view>
 #include <sys/eventfd.h>
 #include <thread>
@@ -17,7 +20,15 @@
 #include <unistd.h>
 #include <vector>
 
-void stain_present() {} // No rendering in this benchmark.
+// The display bridge still handles successful presents, including focus
+// changes and waits. Replace only the driver and the frame meter.
+static std::atomic<unsigned> mock_presents{};
+static thread_local std::latch* submitted;
+extern "C" int vkQueuePresentKHR(void*, const void*) { return 0; }
+void stain_present() {
+    mock_presents.fetch_add(1, std::memory_order_relaxed);
+    if (submitted) submitted->count_down();
+}
 
 namespace {
 using namespace std::chrono_literals;
@@ -150,9 +161,86 @@ void window_event(SDL_EventType type) {
     if (!SDL_PushEvent(&event) || !stain_pump()) fail("window event failed");
 }
 
+void present() {
+    static auto submit = reinterpret_cast<decltype(&vkQueuePresentKHR)>(stain_graphics("vkQueuePresentKHR"));
+    if (!submit || submit(nullptr, nullptr)) fail("mock present failed");
+}
+
+// Deterministic policy checks run in CTest without a timer or a display.
+void check() {
+    using namespace stain::framerate;
+    for (auto text : {"", "0", "off", "14", "015", "+15", " 60", "240 ", "241", "1e2", "9999999"})
+        if (parse_background(text)) fail("accepted invalid background target");
+    if (parse_background("15") != 15 || parse_background("240") != 240 || parse("15"))
+        fail("invalid target range");
+    if (setenv("STAIN_BACKGROUND_FPS", "60", 1) || background_target() != 60) fail("background target");
+    Background limit;
+    if (limit.active()) fail("throttled before first focus");
+    limit.set(true);
+    limit.set(true);
+    if (!limit.active()) fail("lost focus");
+    limit.set(false);
+    if (limit.active()) fail("regained focus");
+    BackgroundSchedule schedule;
+    const auto start = BackgroundSchedule::Clock::time_point{} + 1s;
+    if (schedule.deadline(start, 10ms) != start + 10ms ||
+        schedule.deadline(start + 14ms, 10ms) != start + 20ms ||
+        schedule.deadline(start + 55ms, 10ms) > start + 55ms ||
+        schedule.deadline(start + 56ms, 10ms) != start + 65ms)
+        fail("drift or catch-up in background schedule");
+}
+
+void background() {
+    const unsigned target = stain::framerate::background_target();
+    std::printf("background target %u (0 disables), mock Vulkan presents\n", target);
+    auto trial = [](const char* label, unsigned count = 2) {
+        const auto before = mock_presents.load();
+        int64_t elapsed = 0;
+        std::thread renderer([&] {
+            const auto start = ns();
+            for (unsigned i = 0; i < count; ++i) present();
+            elapsed = ns() - start;
+        });
+        renderer.join();
+        if (mock_presents.load() - before != count) fail("incorrect successful-present count");
+        std::printf("  %-18s %3u calls, mean %.1f us\n", label, count, elapsed / (count * 1000.));
+    };
+    stain_display_client_ready(false);
+    window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    window_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+    trial("before ready");
+    stain_display_client_ready(true);
+    window_event(SDL_EVENT_WINDOW_MOUSE_ENTER);
+    trial("unfocused", target ? target : 60);
+    const auto ui = ns();
+    present(); // A main-thread presentation must never wait for its own focus event.
+    std::printf("  SDL thread %.1f us\n", (ns() - ui) / 1000.);
+    window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    trial("focused");
+    for (bool teardown : {false, true}) {
+        window_event(SDL_EVENT_WINDOW_FOCUS_LOST);
+        std::latch ready(1);
+        std::thread renderer([&] {
+            submitted = &ready;
+            present();
+        });
+        ready.wait();
+        std::this_thread::sleep_for(1ms);
+        const auto start = ns();
+        if (teardown) stain_display_client_ready(false);
+        else window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        renderer.join();
+        std::printf("  %s release %.1f us\n", teardown ? "teardown" : "focus", (ns() - start) / 1000.);
+    }
+    stain_display_close();
+    if (!stain_display(nullptr, nullptr)) fail("cannot reopen dummy display");
+    stain_display_client_ready(true);
+    trial("reopened");
+}
+
 // Guest messages can arrive without waking SDL or the Android looper. Measure
 // the time to the next activity tick, including any previous blocking callback.
-void dispatch(int hz, std::chrono::microseconds blocking) {
+void dispatch(int hz, std::chrono::microseconds blocking, bool submit = false) {
     std::vector<int64_t> sent(hz), latency;
     latency.reserve(hz);
     std::atomic<size_t> published{};
@@ -164,6 +252,7 @@ void dispatch(int hz, std::chrono::microseconds blocking) {
             // the count makes each completed timestamp visible to the UI.
             const auto jitter = period * (i * 37 % 101) / 400;
             std::this_thread::sleep_until(start + i * period + jitter);
+            if (submit) present();
             sent[i] = ns();
             published.store(i + 1, std::memory_order_release);
         }
@@ -193,6 +282,11 @@ void dispatch(int hz, std::chrono::microseconds blocking) {
     std::printf("%4d messages/s  block %3d us  %.1f checks/s  %u batches  main CPU %.2f ms/s",
                 hz, int(blocking.count()), 1e9 * checks / elapsed, batches, 1000.0 * used / elapsed);
     report("dispatch", latency, hz);
+    if (submit) {
+        const auto tail = (latency.size() + 99) / 100;
+        const double total = std::accumulate(latency.end() - tail, latency.end(), 0.);
+        std::printf("  slowest 1%% mean %.1f us", total / (tail * 1000.));
+    }
     std::putchar('\n');
 }
 
@@ -262,14 +356,33 @@ void command_worker() {
 
 int main(int argc, char** argv) {
     auto mode = argc > 1 ? std::string_view(argv[1]) : "";
-    if (argc > 2 || (argc == 2 && mode != "--rates" && mode != "--stress" && mode != "--dispatch"))
-        fail("usage: stain-latency [--rates|--stress|--dispatch]");
+    if (argc == 2 && mode == "--check") {
+        check();
+        return 0;
+    }
+    if (argc > 2 || (argc == 2 && mode != "--rates" && mode != "--stress" && mode != "--dispatch" &&
+                    mode != "--pacing" && mode != "--background"))
+        fail("usage: stain-latency [--rates|--stress|--dispatch|--pacing|--background|--check]");
     if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE) ||
         !stain_display(nullptr, nullptr) || !ALooper_prepare(0) || !AChoreographer_getInstance())
         fail("cannot initialize dummy display or Android timer");
     stain_on_event(receive);
     stain_display_client_ready(true);
-    if (mode == "--dispatch") {
+    if (mode == "--background") {
+        background();
+    } else if (mode == "--pacing") {
+        window_event(SDL_EVENT_WINDOW_SHOWN);
+        window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        using Phase = StainFrameState::Phase;
+        for (auto phase : {Phase::Menu, Phase::Game}) {
+            stain::join::state.store({phase});
+            std::printf("%s, one mock Vulkan present per message\n", phase == Phase::Menu ? "Home" : "Game");
+            dispatch(240, 0us, true);
+            dispatch(1000, 100us, true);
+            dispatch(2000, 0us, true);
+            dispatch(4000, 100us, true);
+        }
+    } else if (mode == "--dispatch") {
         // Exercise the loaded game's foreground budget without presenting.
         stain::join::state.store({StainFrameState::Phase::Game});
         window_event(SDL_EVENT_WINDOW_SHOWN);

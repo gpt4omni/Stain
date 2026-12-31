@@ -1,12 +1,14 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 union SDL_Event;
 
 // Main thread only. Pass requested dimensions (zero for default), receive
-// render dimensions. STAIN_RESOLUTION=logical opts out of high pixel density
-// at creation. Stop rendering and destroy surfaces before close.
+// render dimensions. STAIN_RESOLUTION=logical opts out of high pixel density.
+// WIDTHxHEIGHT fixes the Wayland render base before scaling and stretches
+// it to the entire window. Stop rendering and destroy surfaces before close.
 void* stain_display(int* width, int* height);
 // Last nonempty Android render target and SDL output, each one snapshot.
 void stain_display_pixels(int* width, int* height);
@@ -31,6 +33,8 @@ void stain_display_client_ready(bool ready);
 void stain_zoom_transition();
 // Current monitor mode, in Hz. Returns zero if the refresh rate is unknown.
 float stain_display_refresh_rate();
+// Main thread only. Start of this activity tick on SDL's nanosecond clock.
+std::uint64_t stain_display_tick_start();
 // Main thread only. Sorted rates reported for the window's current monitor.
 std::vector<float> stain_display_refresh_rates();
 // Meter readers accept matching even revisions around the size and rate reads.

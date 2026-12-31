@@ -11,7 +11,7 @@ exec 8>"$out/.build.lock"
 flock 8
 
 blood build stain.main --release --opt z -o "$out/stain"
-install -m 644 tools/{packages,launcher,analyze,webview}.py "$out/"
+install -m 644 tools/{packages,launcher,analyze,webview,fastflags,flags_ui,shaders,diagnostics}.py "$out/"
 install -m 644 packaging/launcher.svg "$out/launcher.svg"
 blood build runtime --emit staticlib --release --opt 3 --rt-prefix stain \
     -o "$out/libstain_runtime.a" --emit-header "$out/runtime.h"

@@ -2,13 +2,30 @@
 #include <EGL/egl.h>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <cstdint>
+#include <string_view>
 
 namespace stain {
 struct Extent {
     uint32_t width, height;
     bool operator==(const Extent&) const = default;
 };
+
+// Match the launcher's canonical WIDTHxHEIGHT syntax. An empty extent
+// leaves the render target tied to the SDL drawable (logical or native).
+inline Extent fixed_resolution(std::string_view value) {
+    if (value.size() < 7 || value.size() > 9 || value.front() == '0') return {};
+    const auto end = value.data() + value.size();
+    Extent size{};
+    auto w = std::from_chars(value.data(), end, size.width);
+    if (w.ec != std::errc{} || size.width < 320 || size.width > 7680 ||
+        end - w.ptr < 2 || *w.ptr != 'x' || w.ptr[1] == '0') return {};
+    auto h = std::from_chars(w.ptr + 1, end, size.height);
+    if (h.ec != std::errc{} || h.ptr != end || size.height < 180 || size.height > 4320) return {};
+    return size; // At most 7680 * 4320 = 33,177,600 pixels.
+}
+
 struct SurfaceCapabilities {
     uint32_t min_images, max_images;
     Extent current, minimum, maximum;

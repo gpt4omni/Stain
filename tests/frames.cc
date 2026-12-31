@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -158,6 +159,22 @@ void check_reconnects(const fs::path& frames, const fs::path& game) {
     transition({Phase::Failed, 0, attempt});
     // Exercise the complete observation buffer with the longest possible duration.
     stain::join::timing.duration_ms = UINT64_MAX;
+
+    // A paused join callback must not hold up the UI checkpoint or make a
+    // renderer wait behind it. A missed publication retries next tick.
+    const auto before = read_report(frames);
+    std::promise<void> acquired, resume;
+    auto busy = acquired.get_future(), ready = resume.get_future();
+    std::thread callback([&] {
+        std::lock_guard lock(stain::join::timing_mutex);
+        acquired.set_value();
+        assert(ready.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    });
+    busy.wait();
+    stain_checkpoint(false);
+    resume.set_value();
+    callback.join();
+    assert(read_report(frames) == before);
     stain_checkpoint(false); // Next UI tick, inside the usual one-second window.
     assert(read_report(frames).find("\"join_duration_ms\":18446744073709551615,\"join_outcome\":\"failed\"") !=
            std::string::npos);

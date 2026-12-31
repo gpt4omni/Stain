@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-"""Stain's desktop launch screen. Only Open starts a player process."""
+"""Stain's desktop launch screen. Only Open and Rejoin start a player."""
 
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -9,13 +10,15 @@ import sys
 from typing import NamedTuple
 
 
-VERSION = "0.5.2"
+VERSION = "0.6.0"
 THEMES = ("split", "rift", "afterimage", "draft", "weave")
 MIN_SCALE = 25
+DEFAULT_ARROW_SPEED = 200
 DESKTOP_ID = os.environ.get("FLATPAK_ID") or "stain"
 FPS_TARGETS = (0, 60, 90, 120, 144, 165, 240, 360, 480, 1000, 2000, 3000, 4000)
+BACKGROUND_FPS = (0, 15, 20, 24, 30, 45, 60, 90, 120, 144, 165, 240)
 RECORDINGS = {
-    "play": ("Off", "Local CPU and frame timing."),
+    "play": ("Off", "Run “stain diagnostics” for a local report."),
     "meter": ("Frame meter", "View FPS with “stain report”."),
     "profile": ("Detailed profile", "View details with “stain analyze”."),
 }
@@ -31,6 +34,13 @@ RESOLUTION_MODES = {
 }
 RESOLUTIONS = tuple(RESOLUTION_MODES)
 DEFAULT_RESOLUTION = "logical" if os.uname().machine.lower() in ("aarch64", "arm64") else "native"
+WIDTH = (320, 7680)
+HEIGHT = (180, 4320)
+STRETCH_PRESETS = (
+    (1024, 768, "4:3"), (1280, 960, "4:3"), (1440, 1080, "4:3"),
+    (1280, 1024, "5:4"), (1080, 1080, "1:1"), (1680, 1050, "16:10"),
+    (1280, 720, "16:9"), (1920, 1080, "16:9"),
+)
 INSTALL_ERRORS = {
     b"network": "Download failed. Check your network and press Open to retry.",
     b"tls": "TLS connection failed. Check your clock and system certificates.",
@@ -44,6 +54,33 @@ INSTALL_ERRORS = {
 }
 
 
+@lru_cache(maxsize=None)
+def sibling(name):
+    # The native launcher uses python -I. Keep the directory off sys.path and
+    # load only the known companion scripts next to this one.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def valid_dimension(text, bounds):
+    # Match the CLI exactly, including its canonical ASCII spelling.
+    return (3 <= len(text) <= 4 and text[0] != "0" and text.isascii() and text.isdecimal()
+            and bounds[0] <= int(text) <= bounds[1])
+
+
+def valid_resolution(value):
+    if type(value) is not str:
+        return False
+    if value in RESOLUTIONS:
+        return True
+    width, _, height = value.partition("x")
+    return valid_dimension(width, WIDTH) and valid_dimension(height, HEIGHT)
+
+
 class Settings(NamedTuple):
     scale: int = 100
     fps: int = 0
@@ -51,6 +88,10 @@ class Settings(NamedTuple):
     arrows: str = "camera"
     theme: str = "split"
     resolution: str = DEFAULT_RESOLUTION
+    background_fps: int = 0
+    volume: int = 100
+    shader: str = "off"
+    arrow_speed: int = DEFAULT_ARROW_SPEED
 
     def valid(self):
         return (type(self.scale) is int and MIN_SCALE <= self.scale <= 100
@@ -58,18 +99,29 @@ class Settings(NamedTuple):
                 and type(self.mode) is str and self.mode in MODES
                 and type(self.arrows) is str and self.arrows in ARROWS
                 and type(self.theme) is str and self.theme in THEMES
-                and type(self.resolution) is str and self.resolution in RESOLUTIONS)
+                and valid_resolution(self.resolution)
+                and type(self.background_fps) is int
+                and (self.background_fps == 0 or 15 <= self.background_fps <= 240)
+                and type(self.volume) is int and 0 <= self.volume <= 100
+                and type(self.arrow_speed) is int and 25 <= self.arrow_speed <= 500
+                and sibling("shaders").valid_effect(self.shader))
 
-    def command(self, stain):
+    def command(self, stain, *, rejoin=False):
         if not self.valid():
             raise ValueError("Invalid launch settings")
-        argv = [stain, self.mode, "--scale", str(self.scale)]
+        argv = [stain, "rejoin" if rejoin else self.mode, "--scale", str(self.scale)]
         if self.fps:
             argv.extend(["--fps", str(self.fps)])
         if self.arrows == "game":
             argv.extend(["--arrows", "game"])
         if self.resolution != DEFAULT_RESOLUTION:
             argv.extend(["--resolution", self.resolution])
+        if self.background_fps:
+            argv.extend(["--background-fps", str(self.background_fps)])
+        if self.volume != 100:
+            argv.extend(["--volume", str(self.volume)])
+        if self.arrows == "camera" and self.arrow_speed != DEFAULT_ARROW_SPEED:
+            argv.extend(["--arrow-speed", str(self.arrow_speed)])
         return argv
 
 
@@ -78,6 +130,37 @@ def settings_path():
     if not base.is_absolute():
         base = Path.home() / ".config"
     return base / "stain" / "launcher.json"
+
+
+def data_root():
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    return data / "stain"
+
+
+def can_rejoin():
+    import re
+
+    # Only advertise Rejoin for a complete public server record. The runtime
+    # revalidates it at launch. Never show the identifiers in the launcher.
+    try:
+        path = data_root() / "player/last-server"
+        if not path.is_absolute():
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_size > 96):
+                return False
+            record = os.read(fd, 96)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    match = re.fullmatch(rb"placeId=([1-9][0-9]{0,18})&gameInstanceId="
+                         rb"([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})\n", record)
+    return bool(match and int(match[1]) <= (1 << 63) - 1
+                and match[2].replace(b"-", b"") != b"0" * 32)
 
 
 def needs_download():
@@ -90,8 +173,7 @@ def needs_download():
         packages = "packages"
     else:
         raise ValueError(f"Unsupported architecture {machine!r}. Stain requires x86-64 or ARM64.")
-    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
-    current = data / "stain" / packages / "current"
+    current = data_root() / packages / "current"
     if not current.is_symlink():
         return True
     try:
@@ -305,6 +387,45 @@ window.stain.draft { background: #0a0a0d; }
 .stain .installing { padding: 12px 0; }
 .stain .error { color: #ff899b; font-weight: 600; margin: -9px 28px 17px; }
 .stain .heading { font-weight: 900; font-size: 1.75em; letter-spacing: -1px; margin-bottom: 6px; }
+.stain .tabs { margin: 3px 0 4px; }
+.stain .tabs button {
+  min-height: 28px; min-width: 0; padding: 0 12px 3px; color: #b4b4ba; font-weight: 600;
+  text-shadow: none; background: transparent; box-shadow: none; border: none;
+  border-radius: 0; border-bottom: 2px solid #303035;
+}
+.stain .tabs button:checked { color: #fafafa; border-bottom-color: #ed0024; }
+.stain button.open-flags, .stain .presets > button, .stain .size entry {
+  background: #111114; color: #fafafa; border: 1px solid #45454a; border-radius: 4px;
+  min-height: 28px; min-width: 0; padding: 0 10px; box-shadow: none; text-shadow: none;
+}
+.stain button.open-flags { font-size: .91em; font-weight: 600; margin-bottom: 5px; }
+.stain .presets > button { font-size: .94em; }
+.stain .size entry { padding: 0 6px; font-weight: 600; font-feature-settings: "tnum"; }
+.stain .size entry:focus-within { border-color: #fafafa; }
+.stain entry selection, .stain searchentry selection, .stain textview selection,
+.stain label selection { background-color: #b00022; color: #fff; }
+.stain .size entry.invalid { border-color: #ff5471; }
+.stain .hint.invalid { color: #ff899b; }
+.stain .presets popover contents { background: #111114; border: 1px solid #45454a; padding: 4px; }
+.stain .presets popover button {
+  color: #fafafa; background: transparent; padding: 3px 10px; min-height: 23px;
+  border: none; box-shadow: none; text-shadow: none; border-radius: 3px;
+}
+.stain .tabs button:hover, .stain button.open-flags:hover, .stain .presets button:hover {
+  color: #fafafa; background: #252528;
+}
+.stain .tabs button:focus-visible, .stain .presets button:focus-visible { outline-offset: -2px; }
+.stain .size { padding: 3px 0 7px; }
+.stain .settings-page .actions { margin-top: 12px; }
+.stain.draft .settings-page { padding-top: 5px; padding-bottom: 18px; }
+.stain.draft .size { padding-bottom: 2px; }
+.stain .settings-scroll { margin: 0 -5px; }
+.stain .settings-fields { padding: 0 5px; }
+.stain .settings-fields .field { min-height: 34px; padding: 1px 0; }
+.stain .shader-note { border-top: 1px solid #2b2b30; padding: 7px 0; }
+.stain .shader-path { color: #e5e5ea; font: .84em monospace; }
+.stain label.shader-path:not(:focus) selection { color: #e5e5ea; background-color: transparent; }
+.stain button.rejoin { padding: 0 16px; }
 .stain .setting { font-weight: 600; }
 .stain .hint { color: #b4b4ba; font-size: .87em; }
 .stain .value { color: #fafafa; font-weight: 700; }
@@ -370,6 +491,7 @@ window.stain.draft { background: #0a0a0d; }
 .stain.compact .bar { min-height: 34px; padding: 0 6px 0 15px; }
 .stain.compact .page, .stain.compact .home { padding: 0 16px 14px; }
 .stain.compact .page .actions, .stain.compact .home .actions { margin: 10px 0 0; }
+.stain.compact.rift .home .summary, .stain.compact.afterimage .home .summary { margin: 0; }
 .stain.compact .error { margin: -4px 16px 8px; font-size: .88em; }
 .stain.compact .art { margin: 4px 0 8px; }
 .stain.compact button.action { min-height: 38px; padding: 0 14px; }
@@ -377,12 +499,25 @@ window.stain.draft { background: #0a0a0d; }
 .stain.compact dropdown > button { padding: 3px 6px; min-width: 0; }
 .stain.compact .heading { font-size: 1.45em; margin: 0; }
 .stain.compact .hint { font-size: .8em; }
+.stain.compact .settings-fields .field { min-height: 29px; }
+.stain.compact button.rejoin { padding: 0 9px; }
+.stain.tiny button.gear { min-width: 38px; padding: 0; }
+.stain.tiny .home .summary { margin: 0; padding: 0; border: none; }
+.stain.tiny .home button.readout { border: none; }
+.stain.tiny .bar { padding-left: 10px; }
+.stain.tiny .error { margin: -4px 10px 3px; font-size: .82em; }
+.stain.tiny .art { margin: 2px 0 4px; }
+.stain.tiny .tabs button { padding: 0 5px 2px; min-height: 24px; }
+.stain.tiny .page { padding: 0 10px 8px; }
+.stain.tiny .home .actions, .stain.tiny .settings-page .actions { margin-top: 6px; }
+.stain.tiny .settings-fields .field { min-height: 26px; }
+.stain.tiny .settings-fields .field, .stain.tiny .size { font-size: .94em; }
 """
 
 
 def build_window(app, stain, player_env):
     import gi
-    from gi.repository import Gdk, GLib, Gtk
+    from gi.repository import Gdk, GLib, Gtk, Pango
 
     path = settings_path()
     settings = load_settings(path)
@@ -401,9 +536,13 @@ def build_window(app, stain, player_env):
     window.add_css_class("stain")
     monitors = window.get_display().get_monitors()
     areas = [screen.get_geometry() for screen in monitors]
-    compact = any(area.height <= 540 for area in areas)
+    tiny = any(area.width < 440 or area.height < 320 for area in areas)
+    narrow = tiny or any(area.width < 600 for area in areas)
+    compact = narrow or any(area.height <= 540 for area in areas)
     if compact:
         window.add_css_class("compact")
+    if tiny:
+        window.add_css_class("tiny")
     window.set_decorated(False)
     window.set_default_size(min(560, min((a.width for a in areas), default=560)),
                             min(428, min((a.height for a in areas), default=428)))
@@ -484,7 +623,7 @@ def build_window(app, stain, player_env):
         cap.connect("clicked", lambda button, operation=name: getattr(button.get_root(), operation)())
         tools.append(cap)
 
-    stack = Gtk.Stack(vexpand=True)
+    stack = Gtk.Stack(vexpand=True, hhomogeneous=False)
     stack.add_css_class("pages")
     body.append(stack)
     feedback = Gtk.Label(visible=False, wrap=True, max_width_chars=48, xalign=0,
@@ -492,15 +631,15 @@ def build_window(app, stain, player_env):
     feedback.add_css_class("error")
     body.append(feedback)
 
-    def actions(page, primary, secondary, primary_icon=None, secondary_icon=None):
+    def actions(page, *items):
         row = Gtk.Box(spacing=11)
         row.add_css_class("actions")
         page.append(row)
         buttons = []
-        for name, key in ((primary, primary_icon), (secondary, secondary_icon)):
+        for name, key in items:
             button = Gtk.Button()
             button.add_css_class("action")
-            if name == primary:
+            if not buttons:
                 button.add_css_class("primary")
                 button.set_hexpand(True)
             content = Gtk.Box(spacing=8, halign=center)
@@ -556,24 +695,53 @@ def build_window(app, stain, player_env):
     installing.append(Gtk.Label(label="Downloading and verifying Roblox…", wrap=True,
                                  css_classes=["stat"]))
     status_view.add_child(installing)
-    launch, edit = actions(home, "Open", "Settings", "play", "gear")
+    launch, rejoin, edit = actions(home, ("Open", "play"), ("Rejoin", None), ("Settings", "gear"))
+    rejoin.add_css_class("rejoin")
+    rejoin.set_tooltip_text("Try the last public server again without recording performance data. "
+                            "In the player, use Ctrl+Shift+J from Home.")
     edit.add_css_class("gear")
     edit.set_tooltip_text("Settings")
     edit.update_property([Gtk.AccessibleProperty.LABEL], ["Settings"])
 
     preferences = column()
     preferences.add_css_class("page")
+    preferences.add_css_class("settings-page")
     stack.add_child(preferences)
+    section = Gtk.Box(spacing=10)
+    preferences.append(section)
     heading = label("Settings", "heading")
-    preferences.append(heading)
-    fields = column()
-    fields.set_homogeneous(True)
-    fields.set_vexpand(True)
-    preferences.append(fields)
-    notes = []
+    heading.set_hexpand(True)
+    section.append(heading)
+    advanced = Gtk.Button(valign=center, tooltip_text="Manage FastFlags separately")
+    advanced.add_css_class("open-flags")
+    advanced_content = Gtk.Box(spacing=7)
+    advanced_content.append(Gtk.Label(label="_FastFlags", use_underline=True, mnemonic_widget=advanced))
+    advanced_content.append(icon("right", 13, "#bcbcc4"))
+    advanced.set_child(advanced_content)
+    section.append(advanced)
+    tabs = Gtk.Stack(vexpand=True)
+    switcher = Gtk.StackSwitcher(stack=tabs)
+    switcher.add_css_class("tabs")
+    preferences.append(switcher)
+    preferences.append(tabs)
 
-    def setting(name, hint, control, accessory=None):
-        row = Gtk.Box(spacing=10)
+    def fields(title):
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroll.add_css_class("settings-scroll")
+        rows = column()
+        rows.add_css_class("settings-fields")
+        scroll.set_child(rows)
+        page = tabs.add_titled(scroll, title, title)
+        page.set_use_underline(True)
+        return rows
+
+    display = fields("_Display")
+    effects = fields("S_haders")
+    general = fields("_General")
+    notes, sliders = [], []
+
+    def setting(fields, name, hint, control, accessory=None, *, always_hint=False):
+        row = Gtk.Box(spacing=10, vexpand=True)
         row.add_css_class("field")
         description = column(2)
         description.set_hexpand(True)
@@ -582,7 +750,9 @@ def build_window(app, stain, player_env):
         title.set_mnemonic_widget(control)
         description.append(title)
         note = label("", "hint")
-        notes.append(note)
+        note.set_wrap(True)
+        if not always_hint:
+            notes.append(note)
         description.append(note)
         row.append(description)
         accessory = accessory or control
@@ -599,39 +769,215 @@ def build_window(app, stain, player_env):
         return set_hint
 
     fps = Gtk.DropDown.new_from_strings(["In-game" if not n else f"{n:,} FPS" for n in FPS_TARGETS])
-    setting("FPS target", f"Up to {FPS_TARGETS[-1]:,} FPS. Actual rates vary.", fps)
-    value = label("", "value")
-    value.set_width_chars(5)
-    value.set_xalign(1)
-    scale = Gtk.Scale.new_with_range(horizontal, MIN_SCALE, 100, 1)
-    scale.set_round_digits(0)
-    scale.set_hexpand(True)
-    slider = Gtk.Box(spacing=4)
-    slider.append(scale)
-    slider.append(value)
+    setting(display, "FPS target", f"Up to {FPS_TARGETS[-1]:,} FPS. Actual rates vary.", fps)
+    # Preserve an in-range value from launcher.json even if it isn't a preset.
+    limits = sorted(set(BACKGROUND_FPS) | {settings.background_fps})
+    background = Gtk.DropDown.new_from_strings(["Off" if not n else f"{n} FPS" for n in limits])
+    setting(display, "Background FPS", "Limit FPS when the game loses focus.", background)
 
-    def show_percent(slider):
-        percent = f"{slider.get_value():.0f}%"
-        value.set_label(percent)
-        slider.update_property([Gtk.AccessibleProperty.VALUE_TEXT], [percent])
+    def percentage(fields, name, hint, minimum=0, maximum=100, *, always_hint=False):
+        value = label("", "value")
+        value.set_width_chars(5)
+        value.set_xalign(1)
+        control = Gtk.Scale.new_with_range(horizontal, minimum, maximum, 1)
+        control.set_round_digits(0)
+        control.set_hexpand(True)
+        slider = Gtk.Box(spacing=4, hexpand=False)
+        slider.append(control)
+        slider.append(value)
+        sliders.append(slider)
 
-    scale.connect("value-changed", show_percent)
-    show_percent(scale)
-    setting("Render scale", "Lower values render fewer pixels on Wayland.", scale, slider)
+        def show_percent(slider):
+            percent = f"{slider.get_value():.0f}%"
+            value.set_label(percent)
+            slider.update_property([Gtk.AccessibleProperty.VALUE_TEXT], [percent])
 
-    def choice(name, options):
+        control.connect("value-changed", show_percent)
+        show_percent(control)
+        setting(fields, name, hint, control, slider, always_hint=always_hint)
+        return control
+
+    def choice(fields, name, options):
         choices, hints = zip(*options.values())
         control = Gtk.DropDown.new_from_strings(choices)
-        show_hint = setting(name, hints[0], control)
+        show_hint = setting(fields, name, hints[0], control)
         control.connect("notify::selected", lambda c, _: show_hint(c, hints[c.get_selected()]))
         return control
 
-    resolution = choice("Resolution", RESOLUTION_MODES)
-    recording = choice("Performance data", RECORDINGS)
-    arrows = choice("Left/right arrows", ARROW_MODES)
+    scale = percentage(display, "Render scale", "Scale the chosen resolution on Wayland.", MIN_SCALE)
+    resolution = choice(display, "Resolution", {
+        **RESOLUTION_MODES, "stretch": ("Stretch", "Set a fixed size before render scale."),
+    })
+    stretch = column(5)
+    stretch.add_css_class("size")
+    display.append(stretch)
+    dimensions = Gtk.Box(spacing=8)
+    stretch.append(dimensions)
+    presets = Gtk.MenuButton(label="Presets", halign=Gtk.Align.START, hexpand=True)
+    presets.add_css_class("presets")
+    presets.set_tooltip_text("Choose a starting size, then edit either dimension.")
+    dimensions.append(presets)
+    popover = Gtk.Popover()
+    presets.set_popover(popover)
+    menu = column()
+    if tiny:
+        menu_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                         max_content_height=155, propagate_natural_height=True)
+        menu_scroll.set_child(menu)
+        popover.set_child(menu_scroll)
+    else:
+        popover.set_child(menu)
+
+    def dimension(name, bounds):
+        hint = f"{name} in pixels, {bounds[0]} to {bounds[1]}"
+        entry = Gtk.Entry(input_purpose=Gtk.InputPurpose.DIGITS, width_chars=6, max_width_chars=6,
+                          activates_default=True, placeholder_text=name, tooltip_text=hint, xalign=.5)
+        entry.update_property([Gtk.AccessibleProperty.LABEL, Gtk.AccessibleProperty.DESCRIPTION],
+                              [name, hint])
+        dimensions.append(entry)
+        return entry
+
+    width_entry = dimension("Width", WIDTH)
+    dimensions.append(label("×", "hint"))
+    height_entry = dimension("Height", HEIGHT)
+    preview = Gtk.Label(xalign=0, wrap=True, accessible_role=Gtk.AccessibleRole.STATUS)
+    preview.add_css_class("hint")
+    stretch.append(preview)
+
+    def set_dimensions(width, height):
+        width_entry.set_text(str(width))
+        height_entry.set_text(str(height))
+
+    def select_size(_button, width, height):
+        popover.popdown()
+        set_dimensions(width, height)
+        width_entry.grab_focus()
+
+    for width, height, ratio in STRETCH_PRESETS:
+        button = Gtk.Button()
+        content = Gtk.Box(spacing=18)
+        size = label(f"{width} × {height}", "value")
+        size.set_hexpand(True)
+        content.append(size)
+        content.append(label(ratio, "hint"))
+        button.set_child(content)
+        button.connect("clicked", select_size, width, height)
+        menu.append(button)
+
+    def update_stretch(*_):
+        stretch.set_visible(resolution.get_selected() == len(RESOLUTIONS))
+        if not stretch.get_visible():
+            return
+        width, height = width_entry.get_text(), height_entry.get_text()
+        valid = True
+        for entry, bounds in ((width_entry, WIDTH), (height_entry, HEIGHT)):
+            invalid = not valid_dimension(entry.get_text(), bounds)
+            state = Gtk.AccessibleInvalidState.TRUE if invalid else Gtk.AccessibleInvalidState.FALSE
+            entry.update_state([Gtk.AccessibleState.INVALID], [state])
+            if invalid:
+                valid = False
+                entry.add_css_class("invalid")
+            else:
+                entry.remove_css_class("invalid")
+        if valid:
+            # Integer rounding matches the Wayland surface allocation.
+            percent = round(scale.get_value())
+            w, h = ((int(axis) * percent + 50) // 100 for axis in (width, height))
+            preview.set_label(f"Wayland stretches {w} × {h} to fill the window.")
+            preview.remove_css_class("invalid")
+        else:
+            preview.set_label(f"Width {WIDTH[0]}–{WIDTH[1]} px · Height {HEIGHT[0]}–{HEIGHT[1]} px")
+            preview.add_css_class("invalid")
+
+    resolution.connect("notify::selected", update_stretch)
+    scale.connect("value-changed", update_stretch)
+    width_entry.connect("changed", update_stretch)
+    height_entry.connect("changed", update_stretch)
+    update_stretch()
+
+    shaders = sibling("shaders")
+    choices = shaders.effects(player_env)
+    if settings.shader not in choices:
+        choices[settings.shader] = f"Unavailable · {settings.shader}"
+    effect_keys = tuple(choices)
+    shader = Gtk.DropDown.new_from_strings(tuple(choices.values()))
+    shader.set_sensitive(len(choices) > 1)
+    # Bound long, locally supplied .fx names in both the button and its
+    # popup. The full basename remains available to readers and on hover.
+    factory = Gtk.SignalListItemFactory()
+
+    def setup_effect(_factory, item):
+        item.set_child(Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=15))
+
+    def bind_effect(_factory, item):
+        name = item.get_item().get_string()
+        item.get_child().set_label(name)
+        item.get_child().set_tooltip_text(name)
+
+    factory.connect("setup", setup_effect)
+    factory.connect("bind", bind_effect)
+    shader.set_factory(factory)
+    shader.set_list_factory(factory)
+    shader_hint = setting(effects, "Shader", "", shader, always_hint=True)
+
+    def describe_effect(control, *_):
+        key = effect_keys[control.get_selected()]
+        description = {
+            "off": "No extra processing.",
+            "vivid": "Boost color saturation.",
+            "sharp": "Bring out fine edges.",
+            "crt": "Add horizontal scanlines.",
+        }.get(key, "Use the first technique in this .fx file.")
+        if choices[key].startswith("Unavailable · "):
+            description = "Choose another shader or turn effects off."
+        shader_hint(control, description)
+
+    shader.connect("notify::selected", describe_effect)
+    describe_effect(shader)
+
+    def shader_note(title, message):
+        row = column(4)
+        row.add_css_class("shader-note")
+        row.set_vexpand(True)
+        row.append(Gtk.Label(label=title, xalign=0, wrap=True, css_classes=["setting"]))
+        row.append(Gtk.Label(label=message, xalign=0, wrap=True, css_classes=["hint"]))
+        effects.append(row)
+        return row
+
+    if player_env.get("FLATPAK_ID"):
+        shader_note("Unavailable in Flatpak", shaders.FLATPAK_ERROR)
+    else:
+        title = "Gamescope on Wayland" if player_env.get("WAYLAND_DISPLAY") else "Wayland required"
+        shader_note(f"Experimental · {title}",
+                    "Shaders require Vulkan and Gamescope with ReShade FX support. "
+                    "They add GPU work and latency.")
+        custom = shader_note("Custom shaders", "Add a trusted .fx file here, then reopen Stain.")
+        shader_path = Gtk.Label(label=f"~/{shaders.SHADER_DIR}/", xalign=0, selectable=True,
+                                wrap=True, wrap_mode=Pango.WrapMode.CHAR, css_classes=["shader-path"])
+        custom.append(shader_path)
+
+        def focus_shader(tabs, _):
+            # On the first visit the stack can give the selectable path focus,
+            # which also selects it. Keep the selector first in the tab order.
+            if tabs.get_visible_child_name() == "S_haders" and shader_path.has_focus():
+                shader_path.select_region(0, 0)
+                shader.grab_focus()
+
+        tabs.connect("notify::visible-child", focus_shader)
+
+    volume = percentage(general, "Volume", "Ctrl+Shift+M toggles mute in the player.")
+    arrows = choice(general, "Left/right arrows", ARROW_MODES)
+    speed = percentage(general, "Arrow speed", "100% matches Stain 0.5.", 25, 500, always_hint=True)
+    speed.set_increments(1, 25)
+    speed.add_mark(100, Gtk.PositionType.BOTTOM, None)
+    speed.add_mark(DEFAULT_ARROW_SPEED, Gtk.PositionType.BOTTOM, None)
+    speed_row = general.get_last_child()
+    arrows.connect("notify::selected", lambda control, _: speed_row.set_visible(
+        ARROWS[control.get_selected()] == "camera"))
+    recording = choice(general, "Performance data", RECORDINGS)
     theme = Gtk.DropDown.new_from_strings([name.title() for name in THEMES])
-    setting("Theme", "Change the look of the launcher.", theme)
-    save, cancel = actions(preferences, "Save", "Cancel")
+    setting(general, "Theme", "Change the look of the launcher.", theme)
+    save, cancel = actions(preferences, ("Save", None), ("Cancel", None))
 
     default_view = (-.53, .31)
     view = default_view
@@ -667,40 +1013,44 @@ def build_window(app, stain, player_env):
         name = settings.theme
         split, draft, waves = name == "split", name == "draft", name == "weave"
         rows = split or draft
+        inline = (rows or waves) and not tiny
+        side_by_side = draft and not narrow
         for style in THEMES:
             window.remove_css_class(style)
         window.add_css_class(name)
-        rail.set_visible(split)
+        rail.set_visible(split and not narrow)
         stamp.set_visible(draft or waves)
         brand.set_visible(draft)
         version.set_visible(rows)
         eyebrow.set_visible(not rows)
-        edit.get_child().get_last_child().set_visible(not split)
+        edit.get_child().get_last_child().set_visible(not split and not tiny)
         feedback.set_max_width_chars(28 if split else 48)
         for note in notes:
             note.set_visible(not split and not compact)
-        slider.set_size_request(158 if split else 186, -1)
-        stage.set_orientation(horizontal if draft else vertical)
-        stage.set_spacing(24 if draft else 0)
-        status_view.set_vexpand(rows)
+        for slider in sliders:
+            slider.set_size_request(134 if tiny else 158 if split and not narrow else 186, -1)
+        stage.set_orientation(horizontal if side_by_side else vertical)
+        stage.set_spacing(24 if side_by_side else 0)
+        status_view.set_vexpand((split or side_by_side) and not tiny)
         status_view.set_hexpand(draft)
-        status_view.set_halign(center if waves else Gtk.Align.FILL)
-        summary.set_orientation(vertical if rows else horizontal)
-        summary.set_homogeneous(not waves)
-        summary.set_spacing(24 if waves else 0)
+        status_view.set_halign(center if waves and not tiny else Gtk.Align.FILL)
+        summary.set_orientation(vertical if rows and not tiny else horizontal)
+        summary.set_homogeneous(not waves or tiny)
+        summary.set_spacing((10 if narrow else 24) if waves and inline else 0)
         for button, cell, glyph, caption, value, chevron, title in readings:
-            button.set_visible(title != "Arrow keys" or draft)
-            cell.set_orientation(horizontal if rows or waves else vertical)
-            cell.set_spacing(8 if rows or waves else 4)
-            glyph.set_visible(rows or waves)
-            caption.set_visible(not waves)
+            button.set_visible(title != "Arrow keys" or (draft and not tiny))
+            cell.set_orientation(horizontal if inline else vertical)
+            cell.set_spacing(8 if inline else 4)
+            glyph.set_visible(rows or waves or tiny)
+            caption.set_visible(not waves and not tiny)
             caption.set_label(title if rows else title.upper())
             caption.set_hexpand(rows)
             value.set_wrap(compact)
-            chevron.set_visible(rows)
+            value.set_xalign(.5 if tiny else 0)
+            chevron.set_visible(rows and not tiny)
 
-        frame.set_vexpand(not split)
-        frame.set_halign(Gtk.Align.START if split else Gtk.Align.FILL)
+        frame.set_vexpand(not split or tiny)
+        frame.set_halign(Gtk.Align.START if split and not tiny else Gtk.Align.FILL)
         frame.set_can_target(draft)
         frame.set_cursor_from_name("grab" if draft else None)
         frame.set_tooltip_text("Drag to turn · Double-click to reset" if draft else None)
@@ -708,14 +1058,14 @@ def build_window(app, stain, player_env):
         frame.get_child().set_size_request(-1, -1)
         if split:
             frame.set_size_request(-1, -1)
-            frame.get_child().set_size_request(180 if compact else 207, 40 if compact else 45)
-            hero.set_paintable(texture(WORD, 207, 45, "255 56", hidpi))
+            frame.get_child().set_size_request(180 if compact else 207, 34 if tiny else 40 if compact else 45)
+            hero.set_paintable(texture(WORD, 207, 45, "255 56", hidpi * (2 if tiny else 1)))
         elif draft:
             frame.add_css_class("wireframe")
-            frame.set_size_request(208 if compact else 220, -1)
+            frame.set_size_request(208 if compact else 220, 36 if narrow else -1)
             draw_draft(*view)
         else:
-            frame.set_size_request(-1, 76 if compact else 120)
+            frame.set_size_request(-1, 36 if tiny else 76 if compact else 120)
             if waves:
                 hero.set_paintable(texture(weave(), 560, 210, "560 210", hidpi))
             elif name == "afterimage":
@@ -728,6 +1078,7 @@ def build_window(app, stain, player_env):
 
     def show_home(*_):
         feedback.set_visible(False)
+        rejoin.set_visible(can_rejoin())
         rate_stat.set_label(f"{settings.fps:,} FPS" if settings.fps else "In-game")
         scale_stat.set_label(f"{settings.scale}%")
         mode_stat.set_label(RECORDINGS[settings.mode][0])
@@ -741,11 +1092,21 @@ def build_window(app, stain, player_env):
     def show_settings(focus=fps):
         feedback.set_visible(False)
         fps.set_selected(FPS_TARGETS.index(settings.fps))
+        background.set_selected(limits.index(settings.background_fps))
         scale.set_value(settings.scale)
+        volume.set_value(settings.volume)
+        speed.set_value(settings.arrow_speed)
+        shader.set_selected(effect_keys.index(settings.shader))
         recording.set_selected(MODES.index(settings.mode))
         arrows.set_selected(ARROWS.index(settings.arrows))
         theme.set_selected(THEMES.index(settings.theme))
-        resolution.set_selected(RESOLUTIONS.index(settings.resolution))
+        if settings.resolution in RESOLUTIONS:
+            resolution.set_selected(RESOLUTIONS.index(settings.resolution))
+            set_dimensions(1280, 960)
+        else:
+            set_dimensions(*settings.resolution.split("x"))
+            resolution.set_selected(len(RESOLUTIONS))
+        tabs.set_visible_child_name("_General" if focus.is_ancestor(general) else "_Display")
         stack.set_visible_child(preferences)
         window.set_default_widget(save)
         focus.grab_focus()
@@ -754,11 +1115,47 @@ def build_window(app, stain, player_env):
         feedback.set_label(message)
         feedback.set_visible(True)
 
+    flags_page = None
+
+    def back_from_flags():
+        rail.set_visible(settings.theme == "split" and not narrow)
+        stack.set_visible_child(preferences)
+        window.set_default_widget(save)
+        advanced.grab_focus()
+
+    def show_flags():
+        nonlocal flags_page
+        feedback.set_visible(False)
+        if flags_page is None:
+            try:
+                flags_page = sibling("flags_ui").build_flags_page(window, back_from_flags)
+            except (OSError, ImportError):
+                error("Could not open FastFlags. Check the Stain installation.")
+                return
+            stack.add_child(flags_page)
+        window.set_default_widget(None)
+        rail.set_visible(False)
+        stack.set_visible_child(flags_page)
+        flags_page.search.grab_focus()
+
     def apply(*_):
         nonlocal settings
-        updated = Settings(round(scale.get_value()), FPS_TARGETS[fps.get_selected()],
-                           MODES[recording.get_selected()], ARROWS[arrows.get_selected()],
-                           THEMES[theme.get_selected()], RESOLUTIONS[resolution.get_selected()])
+        if stretch.get_visible():
+            for entry, bounds in ((width_entry, WIDTH), (height_entry, HEIGHT)):
+                if not valid_dimension(entry.get_text(), bounds):
+                    tabs.set_visible_child_name("_Display")
+                    entry.grab_focus()
+                    return
+            size = f"{width_entry.get_text()}x{height_entry.get_text()}"
+        else:
+            size = RESOLUTIONS[resolution.get_selected()]
+        updated = Settings(
+            scale=round(scale.get_value()), fps=FPS_TARGETS[fps.get_selected()],
+            mode=MODES[recording.get_selected()], arrows=ARROWS[arrows.get_selected()],
+            theme=THEMES[theme.get_selected()], resolution=size,
+            background_fps=limits[background.get_selected()], volume=round(volume.get_value()),
+            shader=effect_keys[shader.get_selected()], arrow_speed=round(speed.get_value()),
+        )
         try:
             save_settings(path, updated)
         except OSError:
@@ -771,21 +1168,30 @@ def build_window(app, stain, player_env):
         show_home()
 
 
-    def play():
+    def play(last_server):
         # Replacing this process leaves no launcher event loop running during play.
+        shaders = sibling("shaders")
         try:
-            os.execve(stain, settings.command(stain), player_env)
+            argv = settings.command(stain, rejoin=last_server)
+            argv, env = shaders.launch_plan(settings.shader, argv, player_env)
+            os.execve(argv[0], argv, env)
+        except shaders.ShaderError as exc:
+            error(str(exc))
         except OSError:
             error("Could not open Stain. Check the installation.")
 
-    def start(*_):
+    def start(last_server=False):
+        if last_server and not can_rejoin():
+            rejoin.set_visible(False)
+            error("The saved server is unavailable. Press Open to choose a game.")
+            return
         try:
             missing = needs_download()
         except ValueError as exc:
             error(str(exc))
             return
         if not missing:
-            play()
+            play(last_server)
             return
 
         # Let the launcher own the first sync so a long download has visible
@@ -810,6 +1216,7 @@ def build_window(app, stain, player_env):
         feedback.set_visible(False)
         status_view.set_visible_child(installing)
         launch.set_sensitive(False)
+        rejoin.set_sensitive(False)
         edit.set_sensitive(False)
 
         cancelled = False
@@ -845,10 +1252,11 @@ def build_window(app, stain, player_env):
             disconnect()
             status_view.set_visible_child(summary)
             launch.set_sensitive(True)
+            rejoin.set_sensitive(True)
             edit.set_sensitive(True)
             launch.grab_focus()
             if status == 0:
-                play()
+                play(last_server)
             else:
                 error(message)
             return GLib.SOURCE_REMOVE
@@ -860,7 +1268,9 @@ def build_window(app, stain, player_env):
         GLib.timeout_add(200, check)
 
     def escape(*_):
-        if stack.get_visible_child() == preferences:
+        if stack.get_visible_child() == flags_page:
+            flags_page.on_escape()
+        elif stack.get_visible_child() == preferences:
             show_home()
         else:
             window.close()
@@ -881,7 +1291,8 @@ def build_window(app, stain, player_env):
         if pending.pop(button, True) and button.get_mapped() and button.is_sensitive():
             action()
 
-    handlers = [(launch, start), (edit, show_settings), (save, apply), (cancel, show_home)]
+    handlers = [(launch, start), (rejoin, lambda: start(True)), (edit, show_settings),
+                (advanced, show_flags), (save, apply), (cancel, show_home)]
     for reading, target in zip(readings, (fps, scale, recording, arrows)):
         handlers.append((reading[0], lambda control=target: show_settings(control)))
     for button, action in handlers:
@@ -890,13 +1301,17 @@ def build_window(app, stain, player_env):
         button.connect("notify::sensitive", invalidate)
         button.connect("clicked", clicked, action)
 
-    # The two pages place buttons at the same coordinates. Keep a
+    # Several pages place buttons at the same coordinates. Keep a
     # double-click on Save from also pressing Open on the new page.
     last_press = None
 
     def pressed(gesture, _count, x, y):
         nonlocal last_press
         page = stack.get_visible_child()
+        if page == flags_page:
+            page = flags_page.click_target()
+        elif page == preferences:
+            page = tabs.get_visible_child(), stretch.get_visible()
         now = gesture.get_current_event_time()
         if last_press:
             previous, before, px, py = last_press
@@ -959,6 +1374,8 @@ def build_window(app, stain, player_env):
     # and controller callbacks that would retain the entire closed window.
     def release(application, removed):
         if removed == window:
+            if flags_page is not None:
+                flags_page.release()
             window.remove_controller(keys)
             frame.remove_controller(tap)
             frame.remove_controller(drag)
@@ -980,7 +1397,6 @@ def build_window(app, stain, player_env):
                 compact = True
                 window.add_css_class("compact")
                 style_home()
-            heading.set_visible(False)
             stack.set_vhomogeneous(False)
     return window
 

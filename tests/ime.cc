@@ -1,4 +1,5 @@
 // Use a real SDL software surface, with no connection to a display server.
+#include "display.h"
 #include "ime.h"
 #include "jni_vm.h"
 #include <SDL3/SDL.h>
@@ -12,8 +13,17 @@ SDL_Surface* surface;
 int updates, edits, position, length, renderer_attempts, borrowed;
 bool direct;
 bool text_active;
-bool fail_update, fail_move;
+bool fail_update, fail_move, fail_start;
+int starts, composition_cancels;
+const char* video_driver = "wayland";
 int logical_w = 1280, logical_h = 720, popup_y, moves;
+int render_w, render_h, area_changes;
+SDL_Rect input_area{};
+
+void check_area(int x, int y, int w, int h) {
+    assert(input_area.x == x && input_area.y == y && input_area.w == w && input_area.h == h);
+    assert(surface && surface->w == w && surface->h == h && popup_y == y);
+}
 
 void edit(JNIEnv* env, jclass, jlong, jstring value, jboolean, jint cursor) {
     ++edits;
@@ -46,30 +56,37 @@ jvalue stain_call(JNIEnv*, jobject, const char*, const char*, const char*, const
     return {};
 }
 
-const char* SDL_GetCurrentVideoDriver() { return "wayland"; }
+const char* SDL_GetCurrentVideoDriver() { return video_driver; }
 SDL_Window* SDL_GetKeyboardFocus() { return reinterpret_cast<SDL_Window*>(&surface); }
 bool SDL_StartTextInput(SDL_Window* win) {
     assert(!text_active && win == SDL_GetKeyboardFocus());
+    ++starts;
+    if (fail_start) return false;
     text_active = true;
     return true;
 }
-bool SDL_StopTextInput(SDL_Window* win) {
+bool SDL_ClearComposition(SDL_Window* win) {
     assert(text_active && win == SDL_GetKeyboardFocus());
+    ++composition_cancels;
+    return true;
+}
+bool SDL_StopTextInput(SDL_Window* win) {
+    assert(text_active && win == SDL_GetKeyboardFocus() && !input_area.w);
     text_active = false;
     return true;
 }
-bool SDL_GetWindowSizeInPixels(SDL_Window*, int* w, int* h) {
-    *w = logical_w * 2;
-    *h = logical_h * 2;
-    return true;
+void stain_display_pixels(int* w, int* h) {
+    *w = render_w;
+    *h = render_h;
 }
-bool SDL_SetTextInputArea(SDL_Window*, const SDL_Rect* area, int) {
-    assert(area->x == 39 && area->w == 174 && area->y == 144);
-    return true;
-}
-bool SDL_GetWindowSize(SDL_Window*, int* w, int* h) {
+void stain_display_logical_size(int* w, int* h) {
     *w = logical_w;
     *h = logical_h;
+}
+bool SDL_SetTextInputArea(SDL_Window* window, const SDL_Rect* area, int) {
+    assert(window == SDL_GetKeyboardFocus());
+    ++area_changes;
+    input_area = area ? *area : SDL_Rect{};
     return true;
 }
 bool SDL_GL_LoadLibrary(const char*) { return true; }
@@ -77,7 +94,7 @@ void SDL_GL_UnloadLibrary() {}
 
 SDL_Window* SDL_GetWindowParent(SDL_Window*) { return SDL_GetKeyboardFocus(); }
 bool SDL_SetWindowPosition(SDL_Window*, int x, int y) {
-    assert(x == 12);
+    assert(x == (input_area.w ? input_area.x : 12));
     ++moves;
     if (fail_move) return false;
     popup_y = y;
@@ -85,7 +102,7 @@ bool SDL_SetWindowPosition(SDL_Window*, int x, int y) {
 }
 SDL_Window* SDL_CreatePopupWindow(SDL_Window*, int x, int y, int w, int h, SDL_WindowFlags flags) {
     if (flags & SDL_WINDOW_TRANSPARENT)
-        assert(x == 39 && w == 174 && h == 14 && y == 144);
+        assert(x == input_area.x && w == input_area.w && h == input_area.h && y == input_area.y);
     else
         assert(x == 12 && w == 232 && h == 32);
     popup_y = y;
@@ -374,10 +391,13 @@ int main() {
     assert(!text_active);
     // A renderer can only tell two equal-length values apart in a known
     // plain field. The surface remains correctly positioned at 2x density.
+    render_w = logical_w * 2;
+    render_h = logical_h * 2;
     auto paint = [](const char* value, bool plain) {
         stain_ime_focus(stain_env(), 1, nullptr, {78, 294.5f, 347, 14, 14, plain});
         insert(value);
         assert(surface && text_active);
+        check_area(39, 144, 174, 14);
         std::string pixels(static_cast<const char*>(surface->pixels), surface->pitch * surface->h);
         stain_ime_blur();
         stain_ime_present(true);
@@ -391,5 +411,92 @@ int main() {
         auto plain = paint("test", true);
         assert(plain != masked && plain != paint("else", true));
     }
+
+    // A 4:3 Android render target stretched across an ultrawide window
+    // uses a different factor on each axis. SDL's output density is unrelated.
+    logical_w = 1920;
+    logical_h = 720;
+    render_w = 1280;
+    render_h = 960;
+    stain_ime_focus(env, 1, nullptr, {80, 400, 300, 24, 16, true});
+    insert("x\U0001F311");
+    check_area(120, 300, 450, 18);
+    assert(position == 3 && length == 3);
+    before = updates;
+    int old_areas = area_changes;
+    key(SDL_SCANCODE_B);
+    key(SDL_SCANCODE_B, false);
+    insert("\xf0\x9f");
+    assert(updates == before && area_changes == old_areas);
+    key(SDL_SCANCODE_HOME);
+    insert("a");
+    key(SDL_SCANCODE_END);
+    assert(position == 4 && length == 4 && updates == before + 3);
+    int old_edits = edits;
+    key(SDL_SCANCODE_END);
+    key(SDL_SCANCODE_DELETE);
+    assert(edits == old_edits && updates == before + 3 && area_changes == old_areas);
+    // A new Android extent can arrive with unchanged desktop dimensions.
+    render_w = 771;
+    render_h = 603;
+    assert(!stain_ime_event(SDL_Event{.type = SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED}, env, nullptr, edit));
+    stain_ime_present(true);
+    check_area(199, 479, 747, 25);
+    // At 1920x1200 output a 125% to 150% scale change can update just the
+    // logical window, even if the last configure has no SDL resize event.
+    logical_w = 1536;
+    logical_h = 960;
+    assert(!stain_ime_event(SDL_Event{.type = SDL_EVENT_WINDOW_RESIZED}, env, nullptr, edit));
+    stain_ime_present(true);
+    check_area(159, 640, 598, 31);
+    logical_w = 1280;
+    logical_h = 800;
+    stain_ime_present(true);
+    check_area(133, 533, 498, 27);
+
+    // At half render scale the chat line can touch the bottom-right edge.
+    // Keep the caret visible by fitting its padding inside the window.
+    logical_w = 1280;
+    logical_h = 720;
+    render_w = 640;
+    render_h = 360;
+    stain_ime_focus(env, 2, nullptr, {570, 344, 120, 16, 16, true});
+    insert("z");
+    check_area(1140, 682, 140, 38);
+    // Home can focus an unplaced field before the next frame. Discard the
+    // previous chat area and composition while SDL text input remains active.
+    send(preedit);
+    before = composition_cancels;
+    stain_ime_blur();
+    stain_ime_focus(env, 3, nullptr);
+    stain_ime_present(true);
+    assert(text_active && !surface && !input_area.w);
+    assert(composition_cancels == before + 1);
+    insert("a");
+    assert(position == 1 && length == 1);
+    key(SDL_SCANCODE_RETURN);
+    assert(!text_active && !stain_ime_active());
+    // Retry a failed start once even if no more key events arrive. X11
+    // can still accept Unicode input without creating a focus-stealing tip.
+    video_driver = "x11";
+    fail_start = true;
+    before = starts;
+    stain_ime_focus(env, 4, nullptr, {80, 90, 120, 16, 16, false});
+    stain_ime_present(true);
+    assert(!text_active);
+    fail_start = false;
+    stain_ime_present(true);
+    assert(text_active && starts == before + 2);
+    insert("\u4f60");
+    assert(!surface && !input_area.w && position == 1 && length == 1);
+    key(SDL_SCANCODE_KP_ENTER);
+    assert(!text_active && !stain_ime_active());
+    fail_start = true;
+    before = starts;
+    stain_ime_focus(env, 5, nullptr);
+    for (int i = 0; i < 10; ++i) stain_ime_present(true);
+    assert(!text_active && starts == before + 2);
+    stain_ime_blur();
+    stain_ime_present(false);
     stain_ime_shutdown();
 }

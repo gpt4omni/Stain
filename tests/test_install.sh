@@ -17,6 +17,8 @@ printf 'helper\n' > build/packages.py
 printf 'open\n' > build/launcher.py
 printf 'analyze\n' > build/analyze.py
 printf 'webview\n' > build/webview.py
+helpers=(fastflags.py flags_ui.py shaders.py diagnostics.py)
+for file in "${helpers[@]}"; do printf 'helper %s\n' "$file" > "build/$file"; done
 cp packaging/stain.svg build/launcher.svg
 
 app="$HOME/.local/lib/stain"
@@ -42,7 +44,7 @@ bin/install --no-build
 [[ $(readlink "$link") == "$app/stain" && -x "$app/stain-runtime" ]]
 [[ $("$link" --help) == 'test launcher --help' ]]
 cmp "$app/packages.py" build/packages.py
-for file in launcher.py launcher.svg analyze.py webview.py; do
+for file in launcher.py launcher.svg analyze.py webview.py "${helpers[@]}"; do
     cmp "$app/$file" "build/$file"
     [[ ! -x "$app/$file" ]]
 done
@@ -69,6 +71,28 @@ touch -d '@10' "$app/stain-runtime"
 bin/install --no-build
 [[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
 
+# A 0.5.2 installation has the web viewer, but none of the advanced helpers.
+previous_layout() {
+    python3 - "$app/.stain-install.json" "${helpers[@]}" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+receipt = json.loads(path.read_text())
+for file in sys.argv[2:]:
+    del receipt[file]
+    (path.parent / file).unlink()
+path.write_text(json.dumps(receipt))
+PY
+}
+previous_layout
+ln -s missing "$app/fastflags.py"
+expect_refusal
+[[ -L "$app/fastflags.py" ]]
+rm "$app/fastflags.py"
+bin/install --no-build
+for file in "${helpers[@]}"; do cmp "$app/$file" "build/$file"; done
+[[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
+previous_layout
+
 # A 0.5.1 receipt predates webview.py. Even a matching copy at that path
 # belongs to someone else until the installer adds it to the receipt.
 python3 - "$app/.stain-install.json" <<'PY'
@@ -94,6 +118,7 @@ grep -q custom "$app/webview.py"
 cp build/webview.py "$app/webview.py"
 
 # Simulate an older receipt. Even an identical unowned shortcut is a conflict.
+previous_layout
 python3 - "$app/.stain-install.json" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])

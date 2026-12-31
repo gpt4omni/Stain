@@ -1,6 +1,7 @@
 #include "android_api.h"
 #include "bionic.h"
 #include "join.h"
+#include "profile.h"
 
 #include <atomic>
 #include <cerrno>
@@ -423,7 +424,13 @@ int resolve_address_impl(const char* host, const char* service, const Address* h
         }
     }
     addrinfo* head;
-    int rc = getaddrinfo(host, service, &hints, &head);
+    int rc;
+    {
+        // Only time the blocking system call. Keep its arguments and
+        // results out of the profile, including on failed lookups.
+        stain::profile::Scope timing(stain::profile::Stage::Resolve);
+        rc = getaddrinfo(host, service, &hints, &head);
+    }
     if (rc) return android_error(rc);
     Address** tail = out;
     for (auto* p = head; p; p = p->ai_next) {

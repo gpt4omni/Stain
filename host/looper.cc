@@ -88,14 +88,15 @@ struct AChoreographer {
     };
 
     int timer = -1;
-    int64_t period = 0;  // Read under either lock, updated under both.
     std::mutex mutex;
+    int64_t period = 0;
     int64_t next_tick = 0;
     std::vector<Frame> frames;
-    // Serialize unregistration with delivery, allowing self-unregistration.
-    std::recursive_mutex listeners_mutex;
     std::vector<Listener> listeners;
     uint64_t next_notification = 0;
+    // Only unregistration needs to wait for a running listener. Take this
+    // lock before mutex and allow a callback to unregister itself.
+    std::recursive_mutex delivery_mutex;
 
     ~AChoreographer() {
         if (timer >= 0) close(timer);
@@ -110,10 +111,8 @@ struct AChoreographer {
         timerfd_settime(timer, TFD_TIMER_ABSTIME, &spec, nullptr);
     }
 
-    int64_t post(AChoreographer_frameCallback64 frame, AChoreographer_vsyncCallback vsync,
-                 Frame::Payload payload, int64_t delay_ms = 0) {
-        const auto earliest = now_ns() + std::clamp<int64_t>(delay_ms, 0, UINT32_MAX) * 1'000'000;
-        std::lock_guard lock(mutex);
+    void enqueue(Frame request) {
+        const auto earliest = request.earliest;
         auto it = frames.empty() || earliest >= frames.back().earliest
                       ? frames.end()
                       : std::ranges::upper_bound(frames, earliest, {}, &Frame::earliest);
@@ -121,9 +120,15 @@ struct AChoreographer {
         // display interval. An empty queue always needs a fresh one-shot.
         const bool rearm = it == frames.begin() &&
                            (frames.empty() || earliest < next_tick - period);
-        frames.insert(it, Frame{earliest, payload, frame, vsync});
+        frames.insert(it, request);
         if (rearm) arm();
-        return earliest;
+    }
+
+    void post(AChoreographer_frameCallback64 frame, AChoreographer_vsyncCallback vsync,
+              Frame::Payload payload, int64_t delay_ms = 0) {
+        const auto earliest = now_ns() + std::clamp<int64_t>(delay_ms, 0, UINT32_MAX) * 1'000'000;
+        std::lock_guard lock(mutex);
+        enqueue({earliest, payload, frame, vsync});
     }
 
     // A canceled notification can already be in a dispatch snapshot. Give
@@ -132,11 +137,11 @@ struct AChoreographer {
         if (listener.pending) return;
         if (++next_notification == 0) ++next_notification;
         listener.pending = next_notification;
-        listener.posted = post(nullptr, nullptr, {.notification = listener.pending});
+        listener.posted = now_ns();
+        enqueue({listener.posted, {.notification = listener.pending}, nullptr, nullptr});
     }
 
     void cancel(const Listener& listener) {
-        std::lock_guard lock(mutex);
         // Search only requests sharing the notification's timestamp. A token
         // already in a dispatch snapshot need not scan unrelated future frames.
         auto candidates = std::ranges::equal_range(frames, listener.posted, {}, &Frame::earliest);
@@ -150,13 +155,10 @@ struct AChoreographer {
     }
 
     void set_period(int64_t next) {
-        std::lock_guard guard(listeners_mutex);
-        {
-            std::lock_guard lock(mutex);
-            if (period == next) return;
-            period = next;
-            if (!frames.empty()) arm();
-        }
+        std::lock_guard lock(mutex);
+        if (period == next) return;
+        period = next;
+        if (!frames.empty()) arm();
         for (auto& listener : listeners) notify(listener);
     }
 
@@ -193,14 +195,15 @@ struct AChoreographer {
                 profile::Scope callback(profile::Stage::FrameCallback);
                 f.vsync(&info, f.payload.data);
             } else {
-                std::lock_guard guard(listeners_mutex);
-                auto it = std::find_if(listeners.begin(), listeners.end(), [&](const Listener& l) {
-                    return l.pending == f.payload.notification;
-                });
+                std::lock_guard guard(delivery_mutex);
+                std::unique_lock snapshot(mutex);
+                auto it = std::ranges::find(listeners, f.payload.notification, &Listener::pending);
                 if (it == listeners.end()) continue;
                 it->pending = 0;
-                auto listener = *it;
-                listener.callback(period, listener.data);
+                const auto listener = *it;
+                const auto current_period = period;
+                snapshot.unlock();
+                listener.callback(current_period, listener.data);
             }
             called = true;
         }
@@ -403,7 +406,7 @@ void stain_looper_dispatch_on_close() {
     }
 }
 
-int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
+static int poll_once(int timeout_ms, int* fd, int* events, void** data, bool poll_all) {
     if (fd) *fd = 0;
     if (events) *events = 0;
     if (data) *data = nullptr;
@@ -436,12 +439,12 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     if (count < 0) return errno == EINTR ? ALOOPER_POLL_WAKE : ALOOPER_POLL_ERROR;
     if (!count) return ALOOPER_POLL_TIMEOUT;
     profile::add(profile::Stage::Poll, count);
-    bool callbacks = false, frame = false;
+    bool callbacks = false, frame = false, woke = false;
     const auto batch = ++l->batch;
     for (int i = 0; i < count; ++i) {
         uint64_t key = ready[i].data.u64;
         if (key == wake_key) {
-            consume(l->wake);
+            woke = consume(l->wake);
         } else if (key == frame_key) {
             frame = true;
         } else if (l->dispatch_fd(ready[i], batch, true)) {
@@ -453,7 +456,14 @@ int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
     if ((frame || callbacks) && l->choreographer && l->choreographer->dispatch(frame))
         callbacks = true;
     if (int ident = take_pending(); ident >= 0) return ident;
+    // pollOnce reports the callbacks. pollAll would immediately reenter
+    // the wait and lose a simultaneous wake, possibly sleeping forever.
+    if (poll_all && woke) return ALOOPER_POLL_WAKE;
     return callbacks ? ALOOPER_POLL_CALLBACK : ALOOPER_POLL_WAKE;
+}
+
+int ALooper_pollOnce(int timeout_ms, int* fd, int* events, void** data) {
+    return poll_once(timeout_ms, fd, events, data, false);
 }
 
 int ALooper_pollAll(int timeout_ms, int* fd, int* events, void** data) {
@@ -461,7 +471,7 @@ int ALooper_pollAll(int timeout_ms, int* fd, int* events, void** data) {
     const auto deadline = timeout_ms > 0 ? steady_clock::now() + milliseconds(timeout_ms)
                                          : steady_clock::time_point{};
     for (;;) {
-        int result = ALooper_pollOnce(timeout_ms, fd, events, data);
+        int result = poll_once(timeout_ms, fd, events, data, true);
         if (result != ALOOPER_POLL_CALLBACK) return result;
         if (timeout_ms > 0) {
             auto left = ceil<milliseconds>(deadline - steady_clock::now());
@@ -557,7 +567,7 @@ void AChoreographer_postVsyncCallback(AChoreographer* c, AChoreographer_vsyncCal
 void AChoreographer_registerRefreshRateCallback(AChoreographer* c, AChoreographer_refreshRateCallback cb,
                                                 void* data) {
     if (!c || !cb) return;
-    std::lock_guard guard(c->listeners_mutex);
+    std::lock_guard lock(c->mutex);
     for (auto& l : c->listeners)
         if (l.callback == cb && l.data == data) return;
     c->listeners.push_back({cb, data, 0});
@@ -567,7 +577,8 @@ void AChoreographer_registerRefreshRateCallback(AChoreographer* c, AChoreographe
 void AChoreographer_unregisterRefreshRateCallback(AChoreographer* c, AChoreographer_refreshRateCallback cb,
                                                   void* data) {
     if (!c) return;
-    std::lock_guard guard(c->listeners_mutex);
+    std::lock_guard guard(c->delivery_mutex);
+    std::lock_guard lock(c->mutex);
     auto it = std::find_if(c->listeners.begin(), c->listeners.end(),
                            [&](const auto& l) { return l.callback == cb && l.data == data; });
     if (it == c->listeners.end()) return;

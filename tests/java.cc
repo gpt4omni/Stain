@@ -310,6 +310,10 @@ void check_network(jobject activity) {
     auto legacy = info();
     auto properties = caps(first);
     assert(first && legacy && properties && transport() == "wifi");
+    auto type = call(legacy, "getTypeName", "()Ljava/lang/String;");
+    assert(text(type) == "WIFI");
+    env->DeleteLocalRef(type);
+    assert(env->GetObjectRefType(type) == JNIInvalidRefType);
     assert(env->CallBooleanMethod(legacy, method(legacy, "isConnected", "()Z")));
     assert(env->CallIntMethod(legacy, method(legacy, "getType", "()I")) == 1);
     auto has = method(properties, "hasTransport", "(I)Z");
@@ -568,9 +572,50 @@ void check_java() {
     constexpr jlong value = 12345678901;
     auto box = env->CallStaticObjectMethod(cls, value_of, value);
     assert(env->CallLongMethod(box, method(box, "longValue", "()J")) == value);
-    assert(text(call(cls, "getName", "()Ljava/lang/String;")) == "java.lang.Long");
+    auto name = call(cls, "getName", "()Ljava/lang/String;");
+    assert(text(name) == "java.lang.Long");
+    // Aliases share identity but each Java result owns a local reference.
+    auto alias = call(name, "toString", "()Ljava/lang/String;");
+    auto system = env->FindClass("java/lang/System");
+    auto property = env->GetStaticMethodID(system, "getProperty",
+        "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    auto fallback = env->CallStaticObjectMethod(system, property, name, alias);
+    assert(alias == name && fallback == name);
+    auto bytes = static_cast<jbyteArray>(call(name, "getBytes", "()[B"));
+    env->DeleteLocalRef(name);
+    assert(text(alias) == "java.lang.Long");
+    env->DeleteLocalRef(alias);
+    assert(text(fallback) == "java.lang.Long");
+    env->DeleteLocalRef(fallback);
+    assert(env->GetObjectRefType(name) == JNIInvalidRefType);
+    assert(env->GetArrayLength(bytes) == 14);
+    env->DeleteLocalRef(bytes);
     assert(!call(box, "unknown", "()Ljava/lang/Object;"));
     assert(!env->CallLongMethod(box, method(box, "unknown", "()J")));
+    env->DeleteLocalRef(box);
+    assert(env->GetObjectRefType(box) == JNIInvalidRefType);
+}
+
+void check_local_results(jobject activity) {
+    assert(env->PushLocalFrame(4) == JNI_OK);
+    auto dir = call(activity, "getFilesDir", "()Ljava/io/File;");
+    auto path = call(dir, "getPath", "()Ljava/lang/String;");
+    auto field = env->GetFieldID(env->GetObjectClass(dir), "path", "Ljava/lang/String;");
+    auto stored = env->GetObjectField(dir, field);
+    auto class_name = call(env->GetObjectClass(dir), "getName", "()Ljava/lang/String;");
+    assert(text(class_name) == "java.io.File");
+    auto expected = text(stored);
+    assert(!expected.empty() && text(path) == expected);
+    auto retained = env->NewGlobalRef(dir);
+    env->PopLocalFrame(nullptr);
+    assert(env->GetObjectRefType(class_name) == JNIInvalidRefType);
+    assert(env->GetObjectRefType(path) == JNIInvalidRefType);
+    auto copy = env->GetObjectField(retained, field);
+    assert(copy == stored && text(copy) == expected);
+    env->DeleteLocalRef(copy);
+    env->DeleteGlobalRef(retained);
+    assert(env->GetObjectRefType(dir) == JNIInvalidRefType);
+    assert(env->GetObjectRefType(stored) == JNIInvalidRefType);
 }
 
 void check_uptime() {
@@ -958,6 +1003,7 @@ int main() {
     check_display(activity);
     check_snapshot_lifetime(activity);
     check_java();
+    check_local_results(activity);
     check_uptime();
     check_bytes();
     check_fixed_strings(activity);

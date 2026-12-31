@@ -74,6 +74,7 @@ struct Object {
     explicit Object(U kind) : kind(kind) {}
     const U kind;
     bool realized = false;
+    bool prime = true;
     Interface<SLObjectItf_> object{&object_methods, this};
     Interface<SLEngineItf_> engine{&engine_methods, this};
     Interface<SLPlayItf_> play{&play_methods, this};
@@ -109,12 +110,22 @@ struct Lock {
 
 void pull(void* userdata, SDL_AudioStream* stream, int needed, int) {
     auto& o = *static_cast<Object*>(userdata);
-    while (o.state == SL_PLAYSTATE_PLAYING && o.count && needed > 0) {
+    if (o.state != SL_PLAYSTATE_PLAYING || !o.count || needed <= 0) return;
+    U remaining = U(needed);
+    // SDL's request excludes the input it holds back for resampling.
+    // Supply that lookahead once per clip to avoid a short first pull.
+    if (o.prime) {
+        SDL_AudioSpec output{};
+        if (SDL_GetAudioStreamFormat(stream, nullptr, &output) && output.freq != o.spec.freq)
+            remaining += stain::audio::resampler_frames * o.frame_bytes;
+        o.prime = false;
+    }
+    do {
         Buffer& b = o.ring[o.head];
-        U n = std::min(b.remaining, U(needed));
+        U n = std::min(b.remaining, remaining);
         n -= n % o.frame_bytes;
         if (!n || !SDL_PutAudioStreamData(stream, b.bytes, int(n))) return;
-        needed -= int(n);
+        remaining -= n;
         o.frames += n / o.frame_bytes;
         b.bytes += n;
         b.remaining -= n;
@@ -126,8 +137,11 @@ void pull(void* userdata, SDL_AudioStream* stream, int needed, int) {
         else if (o.simple_callback) o.simple_callback(&o.simple.methods, o.context);
         // SDL holds back the last input frames for resampling. Release
         // them only if the callback didn't refill the queue.
-        if (!o.count) SDL_FlushAudioStream(stream);
-    }
+        if (!o.count) {
+            SDL_FlushAudioStream(stream);
+            o.prime = true;
+        }
+    } while (o.state == SL_PLAYSTATE_PLAYING && o.count && remaining);
 }
 
 template<class Handle> SLresult enqueue(Handle self, const void* data, U size) {
@@ -145,6 +159,7 @@ template<class Handle> SLresult clear(Handle self) {
     Lock lock(o);
     o.head = o.count = o.completed = 0;
     o.frames = 0;
+    o.prime = true;
     return SDL_ClearAudioStream(o.stream) ? ok : resource;
 }
 
@@ -325,11 +340,7 @@ SLresult get_interface(SLObjectItf self, SLInterfaceID id, void* out) {
 
 void destroy(SLObjectItf self) {
     Object& o = get(self);
-    if (o.stream) {
-        // Wait for any in-flight refill before the object or its handles die.
-        SDL_SetAudioStreamGetCallback(o.stream, nullptr, nullptr);
-        SDL_DestroyAudioStream(o.stream);
-    }
+    if (o.stream) stain::audio::close_stream(o.stream);
     delete &o;
 }
 

@@ -1,6 +1,7 @@
 #include "activity.h"
 #include "profile.h"
 
+#include "audio_device.h"
 #include "display.h"
 #include "ime.h"
 #include "input.h"
@@ -9,7 +10,9 @@
 #include "join.h"
 #include "loader.h"
 #include "looper.h"
+#include "rejoin.h"
 #include "session.h"
+#include "web_bus.h"
 #include "webview.h"
 
 #include <SDL3/SDL.h>
@@ -19,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -49,6 +53,7 @@ struct Activity {
     jlong code;
     bool initialized, started, resumed, has_surface, focused, ready, retried;
     unsigned surface_events;
+    Uint64 next_menu_camera;
     int width, height;
 
     Callback<> start, resume, pause, stop, terminate, destroy_surface;
@@ -64,6 +69,8 @@ struct Activity {
     float hz;
     bool rates_changed;
     bool frame_setting_sent;
+    std::optional<unsigned> rejoin_attempt;
+    unsigned shortcuts;
 };
 
 Activity app{};
@@ -173,6 +180,7 @@ void publish_rates() {
 bool set_focus(bool focused) {
     if (focused == app.focused) return true;
     app.focused = focused;
+    app.next_menu_camera = 0;
     stain_java_focus(focused ? app.self : nullptr);
     app.focus(app.env, app.self, app.code, focused ? JNI_TRUE : JNI_FALSE);
     return succeeded("onWindowFocusChangedNative");
@@ -309,6 +317,48 @@ void update_text(JNIEnv* env, jclass cls, jlong id, jstring text, jboolean submi
         app.edit(env, cls, id, text, submit, cursor);
 }
 
+// A rapidly rendering Home page can pump thousands of times per second.
+// Probe a free menu pointer at most every 4 ms between interactions. Once
+// captured, keep checking every tick until the engine releases the pointer.
+bool camera_due() {
+    using Phase = StainFrameState::Phase;
+    const auto phase = stain::join::state.load(std::memory_order_relaxed).phase;
+    if (phase != Phase::Menu && phase != Phase::Left && phase != Phase::Failed) {
+        app.next_menu_camera = 0;
+        return true;
+    }
+    const auto now = stain_display_tick_start();
+    if (now < app.next_menu_camera) return false;
+    app.next_menu_camera = now + 4'000'000;
+    return true;
+}
+
+// Handle only exact, unconsumed shortcuts. Deliver the matching key-up
+// to the same owner even if the modifiers have already been released.
+bool shortcut(const SDL_KeyboardEvent& key) {
+    const auto bit = key.scancode == SDL_SCANCODE_M ? 1u : key.scancode == SDL_SCANCODE_J ? 2u : 0u;
+    if (!bit) return false;
+    if (app.shortcuts & bit) {
+        if (key.type == SDL_EVENT_KEY_UP) app.shortcuts &= ~bit;
+        return true;
+    }
+    if (key.type != SDL_EVENT_KEY_DOWN || key.repeat || !(key.mod & SDL_KMOD_CTRL) ||
+        !(key.mod & SDL_KMOD_SHIFT) || (key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_MODE)) ||
+        !app.ready || stain_ime_active()) return false;
+    if (bit == 1) {
+        bool muted = stain::audio::toggle_mute();
+        if (auto window = SDL_GetWindowFromID(key.windowID))
+            SDL_SetWindowTitle(window, muted ? "Stain · Muted" : "Stain");
+    } else {
+        using Phase = StainFrameState::Phase;
+        const auto state = stain_frame_state();
+        if (state.phase != Phase::Menu && state.phase != Phase::Left && state.phase != Phase::Failed) return false;
+        app.rejoin_attempt = state.attempt;
+    }
+    app.shortcuts |= bit;
+    return true;
+}
+
 void event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
         (e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST))
@@ -320,12 +370,20 @@ void event(const SDL_Event& e) {
     if (!app.focused && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
                          e.type == SDL_EVENT_TEXT_INPUT || e.type == SDL_EVENT_TEXT_EDITING))
         return;
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_MINIMIZED ||
+        e.type == SDL_EVENT_WINDOW_HIDDEN || e.type == SDL_EVENT_KEYBOARD_REMOVED)
+        app.shortcuts = 0;
+    if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && shortcut(e.key)) return;
     // Input (including releases on focus loss) uses the new framebuffer
     // coordinates as soon as the display publishes a pixel change.
     if ((app.surface_events & PixelsChanged) &&
         (!window || e.type == SDL_EVENT_WINDOW_FOCUS_LOST || e.type == SDL_EVENT_WINDOW_MINIMIZED ||
          e.type == SDL_EVENT_WINDOW_HIDDEN))
         refresh_surface();
+    if (app.next_menu_camera && (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP ||
+        e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+        e.type == SDL_EVENT_MOUSE_WHEEL || e.type == SDL_EVENT_FINGER_DOWN || e.type == SDL_EVENT_FINGER_UP))
+        app.next_menu_camera = 0;
     bool consumed = app.ready && (app.sync || app.edit) &&
                     stain_ime_event(e, app.env, app.direct.graphics, update_text);
     stain_direct_input(e, app.self, app.code, app.ready ? &app.direct : nullptr, consumed);
@@ -500,13 +558,15 @@ void stain_activity_poll() {
     ALooper_pollOnce(0, nullptr, nullptr, nullptr);
 }
 
+void stain_activity_rejoin() { app.rejoin_attempt = stain_frame_state().attempt; }
+
 void stain_activity_tick() {
     stain::profile::Scope tick_time(stain::profile::Stage::Tick);
     if (!app.code) return;
     if (app.rates_changed && app.resumed) publish_rates();
     stain_activity_poll();
     stain_ime_present(app.focused && app.resumed);
-    unsigned events = pending.exchange(0);
+    unsigned events = pending.load(std::memory_order_relaxed) ? pending.exchange(0) : 0;
     if (events & (Bootstrap | FlagsLoaded)) enable_frame_rate_setting();
     // GameActivity's cookie jar is ready at FlagsLoaded. SetInitParams
     // synchronously reads NativeUserJavaInterface, so restore before it.
@@ -534,10 +594,10 @@ void stain_activity_tick() {
     if (app.ready || (events & Bootstrap)) {
         stain::profile::Scope message_time(stain::profile::Stage::Message);
         app.messages(app.env, app.direct.graphics);
-        succeeded("nativeCallMessagesFromMainThread");
+        if (!succeeded("nativeCallMessagesFromMainThread")) app.next_menu_camera = 0;
     }
     // First person and Shift Lock can change without a mouse button event.
-    if (app.ready && app.focused && app.resumed) {
+    if (app.ready && app.focused && app.resumed && (!app.mouse_locked || camera_due())) {
         stain::profile::Scope mouse_lock_time(stain::profile::Stage::MouseLock);
         // A failed poll during a right hold can defer unlock until button-up.
         auto locked = app.mouse_locked ? app.mouse_locked(app.env, app.direct.input) : JNI_FALSE;
@@ -545,12 +605,35 @@ void stain_activity_tick() {
             app.mouse_locked = nullptr;
             locked = JNI_FALSE;
         }
+        if (locked == JNI_TRUE) app.next_menu_camera = 0;
         stain_input_camera(locked == JNI_TRUE, &app.direct);
     }
     if (app.ready) {
         stain::profile::Scope session_time(stain::profile::Stage::Session);
         stain::session::poll(app.env);
+        // A manual server selection takes precedence over a queued launch.
+        if (app.rejoin_attempt && stain::web::pending.load(std::memory_order_acquire))
+            app.rejoin_attempt.reset();
         stain::web::poll(app.env);
+        if (app.rejoin_attempt && app.resumed) {
+            using Phase = StainFrameState::Phase;
+            auto state = stain_frame_state();
+            if (state.phase == Phase::Startup) return;
+            const auto requested = *app.rejoin_attempt;
+            app.rejoin_attempt.reset();
+            if (state.attempt != requested || state.phase == Phase::Joining || state.phase == Phase::Game) return;
+            // Re-read after sign-in. A logout or account change can clear
+            // the saved server while the player is starting.
+            const auto account = stain::session::user().id;
+            auto selection = account ? stain::rejoin::last() : std::string{};
+            const bool available = !selection.empty() && stain::session::user().id == account;
+            // Client callbacks can start a different join or open a server
+            // picker during the profile read. A newer request wins.
+            if (stain_frame_state().attempt != requested ||
+                stain::web::pending.load(std::memory_order_acquire)) return;
+            if (!available || !stain::web::join_server(app.env, selection))
+                std::fputs("stain: rejoin unavailable. Sign in and choose a public server from Servers.\n", stderr);
+        }
     }
 }
 

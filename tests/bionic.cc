@@ -1,5 +1,6 @@
 #include "bionic.h"
 #include "join.h"
+#include "profile.h"
 
 #undef NDEBUG
 #include <cassert>
@@ -7,8 +8,11 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
+#include <string>
 #include <locale.h>
 #include <netdb.h>
 #include <pthread.h>
@@ -178,6 +182,33 @@ void stdio_test() {
     assert(lookup<int(FILE*)>("fclose")(file) == 0);
 }
 
+void address_profile_test() {
+    using stain::bionic::Address;
+    auto resolve = lookup<int(const char*, const char*, const Address*, Address**)>("getaddrinfo");
+    auto release = lookup<void(Address*)>("freeaddrinfo");
+    char dir[] = "/tmp/stain-resolver-XXXXXX";
+    assert(mkdtemp(dir));
+    auto path = std::string(dir) + "/profile.jsonl";
+    assert(!setenv("STAIN_TRACE_FILE", path.c_str(), 1));
+    stain::profile::start("1");
+    unsetenv("STAIN_TRACE_FILE");
+    std::ifstream trace(path);
+    assert(trace && !unlink(path.c_str()) && !rmdir(dir));
+    Address hint{}, *result{};
+    hint.flags = 4 | 8; // No DNS or service name lookups.
+    assert(!resolve("192.0.2.23", "8080", &hint, &result));
+    release(result);
+    assert(resolve("bad-address", "8080", &hint, &result) == 8 && !result);
+    assert(resolve("192.0.2.23", "65536", &hint, &result) == 9 && !result);
+    assert(stain::profile::cut(true));
+    stain::profile::publish({});
+    std::string row;
+    assert(std::getline(trace, row));
+    // The out-of-range port is rejected before getaddrinfo.
+    assert(row.find("\"resolve\":{\"count\":2,") != row.npos);
+    assert(row.find("192.0.2.23") == row.npos && row.find("bad-address") == row.npos);
+}
+
 void address_test() {
     using stain::bionic::Address;
     auto resolve = lookup<int(const char*, const char*, const Address*, Address**)>("getaddrinfo");
@@ -286,4 +317,5 @@ int main() {
     stdio_test();
     address_test();
     long_double_test();
+    address_profile_test();
 }

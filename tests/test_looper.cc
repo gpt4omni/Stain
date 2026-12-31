@@ -7,6 +7,7 @@
 #include <ctime>
 #include <limits>
 #include <poll.h>
+#include <semaphore>
 #include <sys/eventfd.h>
 #include <thread>
 #include <unistd.h>
@@ -160,6 +161,35 @@ void check_callbacks(ALooper* l) {
     CHECK(ALooper_pollAll(0, nullptr, nullptr, nullptr) == ALOOPER_POLL_TIMEOUT && calls == 2);
     CHECK(ALooper_removeFd(l, counter) == 0);
     close(counter);
+}
+
+void check_poll_all_wake(ALooper* l) {
+    int calls = 0;
+    auto once = [](int, int, void* data) {
+        ++*static_cast<int*>(data);
+        return 0;
+    };
+    int counter = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(counter >= 0 && ALooper_addFd(l, counter, 0, ALOOPER_EVENT_INPUT, once, &calls) == 1);
+    ALooper_wake(l);
+    // pollAll may keep waiting after a callback, but never past a wake in
+    // the same snapshot. An unlimited wait would otherwise block forever.
+    CHECK(ALooper_pollAll(100, nullptr, nullptr, nullptr) == ALOOPER_POLL_WAKE);
+    CHECK(calls == 1 && poll_once(0) == ALOOPER_POLL_TIMEOUT);
+
+    CHECK(ALooper_addFd(l, counter, 0, ALOOPER_EVENT_INPUT, once, &calls) == 1);
+    ALooper_wake(l);
+    CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK);
+    CHECK(calls == 2 && poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    close(counter);
+
+    AChoreographer_postFrameCallback64(AChoreographer_getInstance(),
+        [](int64_t, void* data) { ++*static_cast<int*>(data); }, &calls);
+    pollfd timer{stain_looper_frame_fd(), POLLIN, 0};
+    CHECK(poll(&timer, 1, 500) == 1);
+    ALooper_wake(l);
+    CHECK(ALooper_pollAll(100, nullptr, nullptr, nullptr) == ALOOPER_POLL_WAKE);
+    CHECK(calls == 3 && poll_once(0) == ALOOPER_POLL_TIMEOUT);
 }
 
 void check_nested_poll(ALooper* l) {
@@ -411,6 +441,40 @@ void check_mode_change() {
     CHECK(poll_once(25) == ALOOPER_POLL_TIMEOUT);
     AChoreographer_unregisterRefreshRateCallback(c, save, &period);
 }
+
+void check_mode_change_during_callback() {
+    stain_looper_set_refresh_rate(100.0f);
+    struct State {
+        std::binary_semaphore entered{0}, changed{0};
+        int64_t periods[2]{};
+        int calls = 0;
+        static void refresh(int64_t period, void* data) {
+            auto& s = *static_cast<State*>(data);
+            CHECK(s.calls < 2);
+            s.periods[s.calls++] = period;
+            if (s.calls == 1) {
+                s.entered.release();
+                CHECK(s.changed.try_acquire_for(2s));
+            } else {
+                AChoreographer_unregisterRefreshRateCallback(AChoreographer_getInstance(), refresh, data);
+            }
+        }
+    } state;
+    std::thread worker([&] {
+        CHECK(ALooper_prepare(0));
+        AChoreographer_registerRefreshRateCallback(AChoreographer_getInstance(), State::refresh, &state);
+        CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+        CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
+        CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    });
+    CHECK(state.entered.try_acquire_for(2s));
+    // Updating the mode on the UI thread must not wait for a worker's
+    // listener. The listener may itself be waiting for the UI thread.
+    stain_looper_set_refresh_rate(60.0f);
+    state.changed.release();
+    worker.join();
+    CHECK(state.calls == 2 && state.periods[0] == 10'000'000 && state.periods[1] == 16'666'667);
+}
 }  // namespace
 
 int main() {
@@ -430,6 +494,7 @@ int main() {
     check_ids(l);
     std::thread(check_activity_worker).join();
     check_callbacks(l);
+    check_poll_all_wake(l);
     check_nested_poll(l);
     check_queued_replacement(l);
     check_close_callbacks(l);
@@ -443,6 +508,7 @@ int main() {
         check_frames(10'000'000);
     });
     new_owner.join();
+    check_mode_change_during_callback();
     for (float hz : {60.0f, 100.0f, 144.0f, 240.0f}) {
         stain_looper_set_refresh_rate(hz);
         check_input_crosses_tick(l);

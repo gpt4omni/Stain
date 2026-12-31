@@ -45,7 +45,7 @@ The commands in the player guide assume `~/.local/bin` is on `PATH`.
 
 ## Build the release packages
 
-These commands target an Arch Linux x86-64 build machine. For 0.5.2
+These commands target an Arch Linux x86-64 build machine. For 0.6.0
 we built the native host with Clang 23.1.3, GNU ld 2.47 and the JNI
 headers from Eclipse Temurin 21.0.12.1+1. JDK 17 headers also pass the
 test suite, but produce a different binary. CMake caches its choice of
@@ -71,7 +71,7 @@ bin/test
 bin/build-verifier
 bin/build-flatpak
 bin/build-appimage --no-build
-(cd dist && sha256sum Stain-0.5.2-x86_64.{AppImage,flatpak} > SHA256SUMS)
+(cd dist && sha256sum Stain-0.6.0-x86_64.{AppImage,flatpak} > SHA256SUMS)
 ```
 
 The builders write to `dist/`. Run `bin/build-appimage` without arguments
@@ -96,6 +96,19 @@ STAIN_FPS_TARGET=2000 build/standalone/stain-latency --dispatch
 The test simulates foreground gameplay with and without a blocking callback.
 It measures dispatch latency and CPU time. Use a loaded game and
 `stain profile` to measure rendering performance.
+
+To check focus changes without opening Roblox, run
+
+```sh
+STAIN_BACKGROUND_FPS=30 build/standalone/stain-latency --background
+STAIN_FPS_TARGET=4000 build/standalone/stain-latency --pacing
+```
+
+The first test simulates Vulkan submissions. While the window is
+unfocused, the renderer should average about 33,333 µs per call. Regaining
+focus or closing the window should release a waiting renderer. The second
+test compares message delays on Home and in a game with a simulated
+renderer. `bin/test` checks the scheduling rules without relying on timings.
 
 ### Test key holds and playback
 
@@ -130,7 +143,10 @@ less should leave pacing unchanged.
 ### Test rendering without a client
 
 After `bin/build`, run `tests/test_display_wayland.sh` to check EGL resizing
-at 100%, 75%, 50% and 25% with headless Weston 15, Pixman and Mesa software rendering.
+at 100%, 75%, 50% and 25% with headless Weston 15, Pixman and Mesa software
+rendering. The same suite exercises fixed landscape, portrait and odd sizes,
+HiDPI output and restoration after fullscreen. It checks the viewport source
+and destination to catch cropping during a stretch.
 
 For GPU timings, run the optional [OpenGL ES 2 benchmark](../tests/gpu.cc).
 This example uses headless Weston 15 with its OpenGL renderer and kiosk shell.

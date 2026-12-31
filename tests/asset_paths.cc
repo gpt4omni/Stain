@@ -69,6 +69,11 @@ int main() {
     add_texture("assets/android/textures/sky/test.tex", ZIP_CM_STORE);
     add_texture("assets/android/textures/cache/test.tex", ZIP_CM_DEFLATE);
     add_texture("assets/android/textures/water/test.ktx", ZIP_CM_DEFLATE);
+    add_texture("assets/android/textures/raw/test.ktx", ZIP_CM_DEFLATE);
+    auto unsupported = zip_source_buffer(zip, "fixture", 7, 0);
+    assert(unsupported);
+    auto index = zip_file_add(zip, "assets/android/textures/unsupported.tex", unsupported, 0);
+    assert(index >= 0 && zip_set_file_compression(zip, index, ZIP_CM_DEFLATE, 0) == 0);
     add_texture("assets/android/textures/test.bin", ZIP_CM_STORE);
     add_texture("assets/content/test.ktx", ZIP_CM_STORE);
     add_texture("assets/content/damaged.ktx", ZIP_CM_DEFLATE);
@@ -84,7 +89,7 @@ int main() {
         archive.seekp(last + 16);
         assert(archive.put(bytes[last + 16] ^ 1));
     }
-    // The cache contains only the first deflated file. The second has to inflate.
+    // The cache contains only the first deflated file. All others must inflate.
     std::ofstream(root / "deflated.bin").write(reinterpret_cast<const char*>(texture), sizeof(texture));
     assert(stain_assets_init(apk.c_str()));
     assert(setenv("STAIN_PACKAGE", root.c_str(), 1) == 0);
@@ -101,6 +106,33 @@ int main() {
     auto close_asset = lookup<void(AAsset*)>("AAsset_close");
     auto buffer = lookup<const void*(AAsset*)>("AAsset_getBuffer");
     auto allocated = lookup<int(AAsset*)>("AAsset_isAllocated");
+    // Listing a directory must leave even damaged entries unread. The
+    // cursor is private to each handle and returns only direct children.
+    auto open_dir = lookup<AAssetDir*(AAssetManager*, const char*)>("AAssetManager_openDir");
+    auto next = lookup<const char*(AAssetDir*)>("AAssetDir_getNextFileName");
+    auto rewind_dir = lookup<void(AAssetDir*)>("AAssetDir_rewind");
+    auto close_dir = lookup<void(AAssetDir*)>("AAssetDir_close");
+    auto first = open_dir(manager, "content"), second = open_dir(manager, "content/");
+    assert(first && second);
+    auto first_name = next(first);
+    assert(first_name && !std::strcmp(first_name, "damaged.ktx"));
+    assert(next(second) == first_name); // Both cursors borrow one immutable listing.
+    auto last_name = next(first);
+    assert(last_name && !std::strcmp(last_name, "test.ktx") && !next(first));
+    rewind_dir(first);
+    assert(next(first) == first_name);
+    close_dir(first);
+    last_name = next(second);
+    assert(last_name && !std::strcmp(last_name, "test.ktx") && !next(second));
+    close_dir(second);
+    auto missing = open_dir(manager, "content/missing");
+    assert(missing && !next(missing));
+    close_dir(missing);
+
+    constexpr auto raw_first = "android/textures/raw/test.ktx";
+    constexpr auto water_path = "android/textures/water/test.ktx";
+    auto original_heap = open_asset(manager, raw_first, 3);
+    assert(original_heap && allocated(original_heap));
     auto cached = open_asset(manager, "android/textures/cache/test.tex", 3);
     auto raw = open_asset(manager, sky, 3);
     assert(cached && !allocated(cached));
@@ -115,24 +147,34 @@ int main() {
     assert(static_cast<const uint8_t*>(data)[28] == 0xf0);
     assert(stain_asset_view("android/textures/cache/test.tex", &data, &n));
     assert(n == sizeof(texture) && !std::memcmp(data, buffer(converted), n));
+    assert(stain_asset_view(raw_first, &data, &n));
+    assert(n == sizeof(texture) && !std::memcmp(data, buffer(converted), n));
+    assert(!std::memcmp(buffer(original_heap), texture, sizeof(texture)));
+    auto unconverted = open_asset(manager, "android/textures/unsupported.tex", 3);
+    assert(unconverted && allocated(unconverted));
+    assert(!std::memcmp(buffer(unconverted), "fixture", 7));
     off_t offset, length;
     assert(lookup<int(AAsset*, off_t*, off_t*)>("AAsset_openFileDescriptor")(
         converted, &offset, &length) == -1);
     // Concurrent opens of a deflated texture share one stable conversion.
-    const void* water[4]{};
-    std::thread readers[4];
-    std::barrier start(std::size(readers));
-    for (unsigned i = 0; i < std::size(readers); ++i) {
-        readers[i] = std::thread([&, i] {
-            size_t size = 0;
-            start.arrive_and_wait();
-            assert(stain_asset_view("android/textures/water/test.ktx", &water[i], &size));
-            assert(size == sizeof(texture));
-        });
-    }
-    for (auto& reader : readers) reader.join();
-    for (auto p : water)
-        assert(p == water[0] && static_cast<const uint8_t*>(p)[28] == 0xf0);
+    auto read_water = [&] {
+        const void* views[4]{};
+        std::thread readers[4];
+        std::barrier start(std::size(readers));
+        for (unsigned i = 0; i < std::size(readers); ++i) {
+            readers[i] = std::thread([&, i] {
+                size_t size = 0;
+                start.arrive_and_wait();
+                assert(stain_asset_view(water_path, &views[i], &size));
+                assert(size == sizeof(texture));
+            });
+        }
+        for (auto& reader : readers) reader.join();
+        for (auto p : views) assert(p == views[0]);
+        return views[0];
+    };
+    auto water = read_water();
+    assert(!std::memcmp(water, buffer(converted), sizeof(texture)));
     // Eligibility depends on the complete asset path, even for valid ETC1.
     for (auto path : {"android/textures/test.bin", "content/test.ktx"}) {
         assert(stain_asset_view(path, &data, &n) && n == sizeof(texture));
@@ -140,13 +182,23 @@ int main() {
     }
     stain_assets_set_etc1_fallback(false);
     assert(stain_asset_view(sky, &data, &n) && data == buffer(raw));
+    assert(stain_asset_view("android/textures/unsupported.tex", &data, &n));
+    assert(data == buffer(unconverted) && n == 7);
+    close_asset(unconverted);
+    // Restoring raw access lazily must preserve both published buffers.
+    auto restored = read_water();
+    assert(!std::memcmp(restored, texture, sizeof(texture)));
+    assert(!std::memcmp(water, buffer(converted), sizeof(texture)));
+    stain_assets_set_etc1_fallback(true);
+    assert(stain_asset_view(water_path, &data, &n) && data == water);
+    stain_assets_set_etc1_fallback(false);
     uint32_t bytes[std::size(texture)]{};
     auto read_asset = lookup<int(AAsset*, void*, size_t)>("AAsset_read");
     assert(read_asset(converted, bytes, sizeof bytes) == sizeof bytes);
     assert(bytes[7] == 0x83f0 && static_cast<const uint8_t*>(buffer(raw))[28] == 0x64);
-    auto heap = open_asset(manager, "android/textures/water/test.ktx", 3);
-    assert(heap && allocated(heap));
-    for (auto asset : {raw, cached, heap}) {
+    auto heap = open_asset(manager, water_path, 3);
+    assert(heap && allocated(heap) && buffer(heap) == restored);
+    for (auto asset : {raw, cached, heap, original_heap}) {
         assert(!std::memcmp(buffer(asset), texture, sizeof(texture)));
         close_asset(asset);
     }
@@ -190,6 +242,25 @@ int main() {
                       "/data/user/0/com.roblox.client/files/local.txt"}) {
         assert(info(path, &mapped) == 0 && mapped.st_ino == local.st_ino && mapped.st_dev == local.st_dev);
     }
+    // ClientAppSettings is a regular file in the player working directory.
+    // The frame rate preference must leave the saved JSON unchanged.
+    const fs::path client_file = "ClientSettings/ClientAppSettings.json";
+    constexpr std::string_view json = R"({"FFlagDebugSkyGray":"False"})";
+    fs::create_directory(client_file.parent_path());
+    std::ofstream(client_file) << json;
+    assert(stat(client_file.c_str(), &local) == 0);
+    for (const auto& path : {client_file, files / client_file,
+                             "/data/data/com.roblox.client/files" / client_file,
+                             "/data/user/0/com.roblox.client/files" / client_file}) {
+        int fd = open_file(path.c_str(), O_RDONLY);
+        assert(fd >= 0 && fstat(fd, &mapped) == 0 && close(fd) == 0);
+        assert(mapped.st_dev == local.st_dev && mapped.st_ino == local.st_ino);
+        auto fp = stream(path.c_str(), "rb");
+        char text[json.size() + 1];
+        assert(fp && fread(text, 1, sizeof text, fp) == json.size() && fclose(fp) == 0);
+        assert(std::string_view(text, json.size()) == json);
+    }
+
     fs::create_directories(root / "external");
     int external = open_file("/sdcard/local.txt", O_CREAT | O_EXCL | O_WRONLY, 0600);
     assert(external >= 0 && close(external) == 0);

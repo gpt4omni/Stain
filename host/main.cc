@@ -8,6 +8,7 @@
 #include "loader.h"
 #include "looper.h"
 #include "platform.h"
+#include "rejoin.h"
 #include "runtime.h"
 #include "session.h"
 #include "webview.h"
@@ -53,11 +54,13 @@ void stain_loop_set_refresh(float hz) noexcept { invoke_host<stain_looper_set_re
 void stain_loop_tick() noexcept {
     invoke_host<stain_activity_tick>();
 #if defined(__GLIBC__)
-    // Reclaim pages left by loading once per join, from the main loop
-    // outside client callbacks and frame presentation.
-    static unsigned trimmed_attempt;
+    // Menu is attempt zero. Reclaim startup and join scratch pages once
+    // per completed load, outside client callbacks and frame presentation.
+    using Phase = StainFrameState::Phase;
+    static unsigned trimmed_attempt = ~0u;
     auto state = stain_frame_state();
-    if (state.phase == StainFrameState::Phase::Game && state.attempt != trimmed_attempt) {
+    if ((state.phase == Phase::Menu || state.phase == Phase::Game) &&
+        state.attempt != trimmed_attempt) {
         trimmed_attempt = state.attempt;
         malloc_trim(0);
     }
@@ -127,6 +130,15 @@ int run(int argc,char** argv){
         fputs("stain: cannot lock the selected profile.\n", stderr);
         return 1;
     }
+    const auto retry = std::getenv("STAIN_REJOIN");
+    const bool rejoin = !smoke && retry && retry == "1"sv;
+    if (!smoke) {
+        stain::rejoin::configure(profile);
+        if (rejoin && stain::rejoin::last().empty()) {
+            std::fputs("stain: no saved server. Choose a public server from Servers first.\n", stderr);
+            return 1;
+        }
+    }
     for(auto dir:{"files","cache","code_cache","external/files","external/obb"})
         fs::create_directories(profile/dir);
     fs::current_path(files);
@@ -174,6 +186,7 @@ int run(int argc,char** argv){
         stain::session::close();
         return 5;
     }
+    if (rejoin) stain_activity_rejoin();
     if(smoke)fputs("stain: activity started\n",stderr);
     if (stain::profile::enabled())
         stain::profile::record(stain::profile::Stage::Startup, stain_loop_now_ns() - launch);

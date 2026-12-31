@@ -17,7 +17,8 @@ docs=$app/usr/share/doc/stain
 mkdir -p "$bin" "$lib" "$docs" "$app/usr/share/applications"
 install -m755 packaging/arm64/AppRun "$app/"
 install -m755 "$work/blood/stain" packaging/appimage/stain-runtime "$bin/"
-install -m644 tools/{launcher,packages,analyze,webview}.py packaging/arm64/desktop.py packaging/launcher.svg "$bin/"
+install -m644 tools/{packages,launcher,analyze,webview,fastflags,flags_ui,shaders,diagnostics}.py \
+    packaging/arm64/desktop.py packaging/launcher.svg "$bin/"
 cp -a "$work/java/verify-android" "$bin/"
 install -m755 "$work/stain-runtime" "$lib/"
 touch -r "$lib/stain-runtime" "$bin/stain-runtime"

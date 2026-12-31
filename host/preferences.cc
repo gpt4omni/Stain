@@ -44,16 +44,18 @@ struct File {
         return true;
     }
 
-    bool write_tail(std::string_view text, size_t pos, size_t old_size) const {
-        while (pos < text.size()) {
-            auto count = retry([&] { return pwrite(fd, text.data() + pos, text.size() - pos, pos); });
+    // Replace either the integer alone or, when its width changes, the
+    // whole suffix from that integer to the end of the file.
+    bool replace(size_t pos, std::string_view before, std::string_view after) const {
+        const bool shrink = after.size() < before.size();
+        while (!after.empty()) {
+            auto count = retry([&] { return pwrite(fd, after.data(), after.size(), pos); });
             if (count < 0) return false;
             if (count == 0) { errno = EIO; return false; }
+            after.remove_prefix(count);
             pos += count;
         }
-        // A complete pwrite already extends a file. Only a shorter
-        // replacement can leave bytes from the preceding generation.
-        return text.size() >= old_size || !retry([&] { return ftruncate(fd, text.size()); });
+        return !shrink || !retry([&] { return ftruncate(fd, pos); });
     }
 };
 
@@ -105,26 +107,41 @@ std::shared_ptr<const std::string> Preferences::view_native(std::string_view pat
 }
 
 int Preferences::commit(const char* from, const char* to) {
-    // Undo the injected value only in the player's sibling .RBX file.
     const std::string_view src(from);
-    if (!active() || to != file || !src.starts_with(file)) return std::rename(from, to);
-    const auto suffix = src.substr(file.size());
-    if (!suffix.starts_with(".RBX") || suffix.find('/') != suffix.npos) return std::rename(from, to);
+    if (!active() || (to != file && src != file)) return std::rename(from, to);
 
     std::lock_guard guard(mutex);
+    // Only the player's sibling .RBX save carries our injected value. If
+    // another rename moves or replaces the settings, readers need the disk
+    // file instead of the old snapshot. A replacement owns its own cap.
+    const auto suffix = src.starts_with(file) ? src.substr(file.size()) : std::string_view{};
+    if (!suffix.starts_with(".RBX") || suffix.find('/') != suffix.npos) {
+        if (std::rename(from, to)) return -1;
+        if (src != to) {
+            xml.reset();
+            if (src != file) original.clear();
+        }
+        return 0;
+    }
     File pending(from, O_RDWR);
     if (pending.fd < 0) return -1;
     auto next = std::make_shared<std::string>();
     if (!pending.read(*next)) { errno = EIO; return -1; }
     const auto value = cap(*next);
     if (!original.empty() && value == requested) {
-        const auto pos = value.data() - next->data();
-        auto text = *next;
-        text.replace(pos, value.size(), original);
-        if (!pending.write_tail(text, pos, next->size()) || std::rename(from, to)) {
+        const size_t pos = value.data() - next->data();
+        std::string_view live = value, saved = original;
+        std::string tail;
+        if (live.size() != saved.size()) {
+            live = std::string_view(*next).substr(pos);
+            tail = original;
+            tail += live.substr(value.size());
+            saved = tail;
+        }
+        if (!pending.replace(pos, live, saved) || std::rename(from, to)) {
             // Keep a retry from mistaking the restored cap for a menu change.
             const int error = errno;
-            pending.write_tail(*next, pos, text.size());
+            pending.replace(pos, saved, live);
             errno = error;
             return -1;
         }

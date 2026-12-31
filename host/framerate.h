@@ -6,15 +6,27 @@
 #include <string_view>
 
 namespace stain::framerate {
-inline unsigned parse(std::string_view value) {
+inline unsigned parse(std::string_view value, unsigned minimum = 30, unsigned maximum = 4000) {
     if (value.size() < 2 || value.size() > 4 || value.front() == '0') return 0;
     unsigned fps{};
     const auto end = value.data() + value.size();
     const auto result = std::from_chars(value.data(), end, fps);
-    return result.ec == std::errc{} && result.ptr == end && fps >= 30 && fps <= 4000 ? fps : 0;
+    return result.ec == std::errc{} && result.ptr == end && fps >= minimum && fps <= maximum ? fps : 0;
 }
 
-// The launcher validates the request and removes any inherited STAIN_* values.
+inline unsigned parse_background(std::string_view value) {
+    return parse(value, 15, 240);
+}
+
+// The launcher validates both requests and removes inherited STAIN_* values.
+inline unsigned background_target() {
+    static const unsigned fps = [] {
+        const char* value = std::getenv("STAIN_BACKGROUND_FPS");
+        return value ? parse_background(value) : 0u;
+    }();
+    return fps;
+}
+
 inline unsigned target() {
     static const unsigned fps = [] {
         const char* value = std::getenv("STAIN_FPS_TARGET");

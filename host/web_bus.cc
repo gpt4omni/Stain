@@ -2,6 +2,7 @@
 
 #include "jni_vm.h"
 #include "loader.h"
+#include "rejoin.h"
 
 #include <glib.h>
 #include <json-c/json.h>
@@ -210,8 +211,13 @@ bool join_server(JNIEnv* env, std::string_view selection) {
     String payload(env->NewStringUTF(data.c_str()), stain_release_string);
     explicit_bzero(data.data(), data.size());
     if (failed(env) || !message || !payload) return false;
+    // A successful publication alone does not mean that a place loaded.
+    // The start and load callbacks may arrive before publish returns.
+    rejoin::requested(selection);
     engine.publish(env, engine.type, message.get(), payload.get());
-    return !failed(env);
+    const bool sent = !failed(env);
+    rejoin::published(sent);
+    return sent;
 }
 
 void shutdown_bus() {

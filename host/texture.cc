@@ -126,27 +126,34 @@ std::array<int, 2> distances(const Color (&pair)[2], Color c) {
 
 template<int N>
 bool encode(const auto& colors, const uint32_t (&masks)[N], Color a, Color b, uint8_t* dst) {
-    uint16_t first = rgb565(a), second = rgb565(b);
-    if (second > first) std::swap(first, second);
-    Color palette[4] = {unpack(first), unpack(second)};
-    for (int i = 0; i < 3; ++i) {
-        palette[2][i] = (2 * palette[0][i] + palette[1][i]) / 3;
-        palette[3][i] = (palette[0][i] + 2 * palette[1][i]) / 3;
-    }
+    uint16_t x = rgb565(a), y = rgb565(b);
+    uint16_t first = std::max(x, y), second = std::min(x, y);
     uint32_t selectors = 0;
-    if (first != second) {
-        // Compare all source colors with one quantized BC1 color at a time.
-        // The low bits ensure that the lower BC1 index wins equal distances.
-        auto best = distances(colors, palette[0]);
-        for (int& d : best) d *= 4;
-        for (int j = 1; j < 4; ++j) {
-            auto d = distances(colors, palette[j]);
-            for (int i = 0; i < N; ++i)
-                best[i] = std::min(best[i], 4 * d[i] + j);
+    if (N == 2 && distance2(a, b) > 48 * 48) {
+        // RGB565 moves either endpoint by at most (4, 2, 4), or 6 in RGB
+        // distance. The ideal blends are >48/3 away from either source.
+        // Quantization and flooring move each by <6+2, leaving >8.
+        selectors = x < y ? masks[0] : masks[1];
+    } else if (first != second) {
+        Color palette[4] = {unpack(first), unpack(second)};
+        for (int i = 0; i < 3; ++i) {
+            palette[2][i] = (2 * palette[0][i] + palette[1][i]) / 3;
+            palette[3][i] = (palette[0][i] + 2 * palette[1][i]) / 3;
         }
-        // Multiplying by the mask fills every occurrence of the source color.
-        for (int i = 0; i < N; ++i)
-            selectors |= (best[i] & 3) * masks[i];
+        auto d0 = distances(colors, palette[0]);
+        auto d1 = distances(colors, palette[1]);
+        auto d2 = distances(colors, palette[2]);
+        auto d3 = distances(colors, palette[3]);
+        // Select indices 2/3 only if an interpolated color beats both
+        // endpoints. Strict comparisons give ties to the lower index.
+        // Use whole-word masks so SSE2 can select all texels at once.
+        for (int i = 0; i < N; ++i) {
+            auto closer = [](int lhs, int rhs) { return -uint32_t(lhs < rhs); };
+            auto high = (closer(d2[i], d0[i]) & closer(d2[i], d1[i])) |
+                        (closer(d3[i], d0[i]) & closer(d3[i], d1[i]));
+            auto low = (high & closer(d3[i], d2[i])) | (~high & closer(d1[i], d0[i]));
+            selectors |= ((high & masks[i]) << 1) | (low & masks[i]);
+        }
     }
     std::memcpy(dst, &first, 2);
     std::memcpy(dst + 2, &second, 2);
@@ -157,26 +164,21 @@ bool encode(const auto& colors, const uint32_t (&masks)[N], Color a, Color b, ui
 // OES_compressed_ETC1_RGB8_texture, section 3.8.3. ETC1 indexes the
 // two bit planes by column. S3TC stores two consecutive bits per row texel.
 bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned height) {
-    int base[2][3];
-    for (int i = 0; i < 3; ++i) {
-        int v = src[i];
-        if (src[3] & 2) {
-            int first = v >> 3;
-            int second = first + (v & 3) - (v & 4);
-            if (second < 0 || second > 31) return false;
-            base[0][i] = 16 + first;
-            base[1][i] = 16 + second;
-        } else {
-            base[0][i] = v >> 4;
-            base[1][i] = v & 15;
-        }
-    }
-    int tables[2] = {src[3] >> 5, (src[3] >> 2) & 7};
-
     EtcPalette colors;
-    for (int c = 0; c < 3; ++c)
-        for (int i = 0; i < 8; ++i)
-            colors.channels[c][i] = ramps[tables[i / 4]][base[i / 4][c]][i % 4];
+    const auto& first_ramp = ramps[src[3] >> 5];
+    const auto& second_ramp = ramps[(src[3] >> 2) & 7];
+    for (int c = 0; c < 3; ++c) {
+        int v = src[c];
+        int first = v >> 4;
+        int second = v & 15;
+        if (src[3] & 2) {
+            first = 16 + (v >> 3);
+            second = first + (v & 3) - (v & 4);
+            if (second < 16 || second > 47) return false;
+        }
+        std::memcpy(colors.channels[c], first_ramp[first].data(), 4);
+        std::memcpy(colors.channels[c] + 4, second_ramp[second].data(), 4);
+    }
 
     uint32_t bits = indices(src + 4, width, height);
     bool flip = src[3] & 1;
@@ -248,22 +250,36 @@ std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
         levels > unsigned(std::bit_width(std::max(w, h))) || word(60) % 4) return {};
     size_t pos = 64ull + word(60);
     if (pos > input.size()) return {};
+
+    // Check the whole mip chain before copying metadata or spending time
+    // converting large levels that would be discarded for a bad tail.
+    size_t end = pos;
+    for (unsigned level = 0; level < levels; ++level) {
+        auto width = std::max(1u, w >> level), height = std::max(1u, h >> level);
+        auto bytes = ((width + 3) / 4) * ((height + 3) / 4) * 8;
+        if (input.size() - end < 4 + bytes || word(end) != bytes) return {};
+        end += 4 + bytes;
+    }
+    if (end != input.size()) return {};
+
     std::unique_ptr<uint8_t[]> result(new (std::nothrow) uint8_t[input.size()]);
     if (!result) return {};
     std::memcpy(result.get(), input.data(), pos);
     constexpr uint32_t bc1 = 0x83f0; // GL_COMPRESSED_RGB_S3TC_DXT1_EXT
     std::memcpy(result.get() + 28, &bc1, 4);
 
-    // Large images often repeat exact blocks. Keep offsets into this image
+    // Images often repeat exact blocks. Keep offsets into this image
     // only. A miss, collision or allocation failure falls back to conversion.
-    constexpr unsigned hash_bits = 12, slots = 1u << hash_bits;
+    // Scale the table down for smaller images. Its temporary storage is
+    // bounded by both 16 KiB and a quarter of the payload.
+    constexpr unsigned hash_bits = 12;
+    constexpr size_t max_slots = 1u << hash_bits;
+    auto capacity = (input.size() - pos) / (4 * sizeof(uint32_t));
+    auto slots = std::min(max_slots, std::bit_floor(capacity));
     std::unique_ptr<uint32_t[]> recent;
-    // Bound the temporary table to 16 KiB and a quarter of the payload.
-    if (input.size() - pos >= 4 * slots * sizeof(uint32_t))
-        recent.reset(new (std::nothrow) uint32_t[slots]());
+    if (slots >= 32) recent.reset(new (std::nothrow) uint32_t[slots]());
+
     for (unsigned level = 0; level < levels; ++level) {
-        auto bytes = ((w + 3) / 4) * ((h + 3) / 4) * 8;
-        if (input.size() - pos < 4 + bytes || word(pos) != bytes) return {};
         std::memcpy(result.get() + pos, input.data() + pos, 4);
         pos += 4;
         for (unsigned y = 0; y < h; y += 4) {
@@ -274,7 +290,8 @@ std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
                 if (recent && w - x >= 4 && h - y >= 4) {
                     uint64_t block;
                     std::memcpy(&block, src, 8);
-                    auto slot = (block * 0x9e3779b97f4a7c15ull) >> (64 - hash_bits);
+                    auto hash = (block * 0x9e3779b97f4a7c15ull) >> (64 - hash_bits);
+                    auto slot = hash & (slots - 1);
                     auto& last = recent[slot];
                     if (last && !std::memcmp(input.data() + last, src, 8)) {
                         std::memcpy(dst, result.get() + last, 8);
@@ -288,7 +305,6 @@ std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
         w = std::max(w / 2, 1u);
         h = std::max(h / 2, 1u);
     }
-    if (pos != input.size()) return {};
     return result;
 }
 } // namespace stain

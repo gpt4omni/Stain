@@ -1,4 +1,5 @@
 #include "ime.h"
+#include "display.h"
 #include "jni_vm.h"
 #include "text_line.h"
 #include <EGL/egl.h>
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace {
 // Keep cursor steps and UTF-16 conversion in agreement. Some SDL versions
@@ -41,6 +43,7 @@ struct Editor {
     bool all = false;
     std::atomic<bool> active{};
     bool composing = false;
+    bool cancel_composition = false;
     bool replace_only = false;
     StainTextBox box;
 
@@ -48,6 +51,8 @@ struct Editor {
         explicit_bzero(bytes, sizeof(bytes));
         end = cursor = 0;
         all = false;
+        // A blur and a new focus can arrive between two SDL ticks.
+        cancel_composition |= composing;
         active = composing = replace_only = false;
         id = 0;
         box = {};
@@ -143,7 +148,10 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
         e.composing = event.edit.text && *event.edit.text;
         return true;
     }
-    dirty.store(true);
+    // The optional unplaced indicator may have gained a new surface or
+    // been enabled since the last event. A placed line only needs a paint
+    // when the text, selection, cursor or layout actually changes.
+    if (e.box.width <= 0) dirty.store(true);
     bool submit = false;
     if (event.type == SDL_EVENT_TEXT_INPUT) {
         if (!event.text.text) return true;
@@ -156,9 +164,14 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
         const auto& key = event.key;
         if ((key.mod & SDL_KMOD_CTRL) && !(key.mod & (SDL_KMOD_ALT | SDL_KMOD_MODE | SDL_KMOD_GUI)) &&
             (key.key == SDLK_A || (key.key == SDLK_UNKNOWN && key.scancode == SDL_SCANCODE_A))) {
-            e.all = e.replace_only || e.end != 0;
+            if (!e.all && (e.replace_only || e.end != 0)) {
+                e.all = true;
+                dirty.store(true);
+            }
             return true;
         }
+        const int cursor = e.cursor, end = e.end;
+        const bool selected = e.all;
         switch (key.scancode) {
             case SDL_SCANCODE_BACKSPACE:
                 if (e.all)
@@ -190,6 +203,7 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
                 break;
             case SDL_SCANCODE_ESCAPE:
                 e.reset();
+                dirty.store(true);
                 return false;
             case SDL_SCANCODE_RETURN:
             case SDL_SCANCODE_KP_ENTER:
@@ -199,7 +213,9 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
             default:
                 return true;
         }
+        if (!submit && cursor == e.cursor && end == e.end && selected == e.all) return true;
     }
+    dirty.store(true);
     if (e.replace_only) return true;
     const auto id = e.id;
     // SDL uses UTF-8 byte positions. Android cursors count UTF-16 code units.
@@ -277,6 +293,24 @@ struct Line {
     ~Line() { explicit_bzero(value.data(), value.size()); }
 };
 
+bool place_line(Line& line, SDL_Rect& area, int w, int h) {
+    // Android supplies render pixels. The SDL output can have a different
+    // size and aspect ratio, so invert each pointer scale independently.
+    int pw, ph;
+    stain_display_pixels(&pw, &ph);
+    const auto& b = line.box;
+    if (w <= 0 || h <= 0 || pw <= 0 || ph <= 0 || b.x >= pw || b.y >= ph) return false;
+    const float sx = float(w) / pw, sy = float(h) / ph;
+    line.height = int(std::round(std::clamp(b.font * sy, 8.f, 72.f)));
+    area.x = int(std::round(b.x * sx));
+    area.w = std::min(int(std::round(std::min(b.width * sx, 4096.f))), w - area.x);
+    area.h = line.height + 6;
+    if (area.w <= 1 || area.h > h) return false;
+    const float top = (b.y + b.height * .5f) * sy - area.h * .5f;
+    area.y = int(std::round(std::clamp(top, 0.f, float(h - area.h))));
+    return true;
+}
+
 bool draw_indicator(SDL_Window* tip, Indicator state, const Line& line) {
     SDL_Surface* surface = nullptr;
     if (!canvas.renderer || canvas.surface) {
@@ -348,18 +382,31 @@ void stain_ime_present(bool focused) {
     static SDL_Window* tip = nullptr;
     static SDL_Window* input = nullptr;
     static SDL_Rect anchor{};
+    static SDL_Rect input_area{};
+    static int w = 0, h = 0;
     static bool last_focus = false;
     static bool retry = false;
     bool changed = last_focus != focused || dirty.load();
+    // A late Wayland configure can resize the logical parent without a
+    // new Android buffer size or another SDL resize event.
+    if (focused && (input || changed)) {
+        int width, height;
+        stain_display_logical_size(&width, &height);
+        changed |= width != w || height != h;
+        w = width;
+        h = height;
+    }
     if (!changed && !retry) return;
     retry = false;
     dirty.store(false);
     last_focus = focused;
     Indicator state;
     Line line;
+    bool cancel_composition = false;
     if (focused) {
         std::lock_guard lock(guard);
         focused = editor.active;
+        cancel_composition = std::exchange(editor.cancel_composition, false);
         state.selected = editor.all;
         line.box = editor.box;
         if (line.box.plain) {
@@ -382,37 +429,33 @@ void stain_ime_present(bool focused) {
     // to this thread, even if showKeyboard arrived on an engine worker.
     auto parent = focused ? SDL_GetKeyboardFocus() : nullptr;
     if (input && input != parent) {
+        if (input_area.w) SDL_SetTextInputArea(input, nullptr, 0);
+        input_area = {};
         SDL_StopTextInput(input);
         input = nullptr;
+    } else if (input && cancel_composition) SDL_ClearComposition(input);
+    if (parent && !input) {
+        if (SDL_StartTextInput(parent)) input = parent;
+        else retry = changed;
     }
-    if (parent && !input && SDL_StartTextInput(parent)) input = parent;
 
     bool placed = line.box.width > 0;
     bool show = focused && (placed || (state.dots && SDL_GetHintBoolean("STAIN_IME_INDICATOR", false)));
-    if (!tip && !show) return;
+    if (!tip && !show && !input_area.w) return;
 
     // X11 can drop keyboard focus even for an unfocusable tooltip.
     const char* driver = SDL_GetCurrentVideoDriver();
     if (!driver || strcmp(driver, "wayland") != 0) return;
-    PreserveContext previous;
-    // Tooltip offsets use parent window units, even on scaled render targets.
-    int w = 0, h = 0;
-    bool fits = show && parent && SDL_GetWindowSize(parent, &w, &h) && w >= 256 && h >= 64;
     SDL_Rect area{12, h - 44, 232, 32};
-    int pw = 0, ph = 0;
-    if (fits && placed)
-        fits = SDL_GetWindowSizeInPixels(parent, &pw, &ph) && pw > 0 && ph > 0;
-    if (fits && placed) {
-        const float sx = float(w) / pw, sy = float(h) / ph;
-        const auto& b = line.box;
-        line.height = std::clamp(int(std::round(b.font * sy)), 8, 72);
-        area.x = int(std::round(std::min(b.x * sx, float(w))));
-        area.w = std::min(int(std::round(std::min(b.width * sx, 4096.f))), w - area.x);
-        area.h = line.height + 6;
-        area.y = int(std::round(std::clamp((b.y + b.height * .5f) * sy - area.h * .5f, 0.f, float(h - 1))));
-        fits = area.w > 1 && area.y + area.h <= h;
-        if (fits) SDL_SetTextInputArea(parent, &area, 0);
+    bool fits = show && parent && (placed ? place_line(line, area, w, h) : w >= 256 && h >= 64);
+    // A new field can replace chat in one tick, without stopping SDL input.
+    SDL_Rect next = fits && placed ? area : SDL_Rect{};
+    if (input && !SDL_RectsEqual(&input_area, &next) &&
+        SDL_SetTextInputArea(input, next.w ? &next : nullptr, 0)) {
+        input_area = next;
     }
+    if (!tip && !fits) return;
+    PreserveContext previous;
     if (tip && (!fits || anchor.w != area.w || anchor.h != area.h ||
                 SDL_GetWindowParent(tip) != parent ||
                 ((anchor.x != area.x || anchor.y != area.y) && !SDL_SetWindowPosition(tip, area.x, area.y)))) {
@@ -437,7 +480,7 @@ void stain_ime_present(bool focused) {
         anchor = area;
         // Retry a failed presentation once on the next tick. Avoid a
         // permanent redraw loop if the backend stays unavailable.
-        retry = !draw_indicator(tip, state, line) && changed;
+        retry |= !draw_indicator(tip, state, line) && changed;
     }
 }
 

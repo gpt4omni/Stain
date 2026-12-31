@@ -12,6 +12,7 @@ enum class Stage {
     Startup, Load, Configure, Tick, Message, Input, MouseLock, Session, Java, Join,
     Pump, Poll, Wait, FrameCallback, FrameDelay, DisplayWake, PostedWake, LooperWake, WaitOverrun, WorkerWait,
     Present, AcquireImage, Submit, FenceWait, SwapchainCreate, DisplayResize,
+    QueueIdle, DeviceIdle, SemaphoreWait, GraphicsPipelines, Resolve,
     AssetIndex, AssetHit, AssetMiss, Mapped, Deflate, Inflate, Convert, Shutdown,
     Count
 };
@@ -85,8 +86,12 @@ void start(const char* build_code);
 enum class Backend { Unknown, Wayland, X11 };
 void set_display(Backend);
 // The frame meter serializes these three operations under its sampling lock.
+// Samples are rounded microseconds. Percentiles and frame_tail_1pct_us use
+// the retained frame_count. Maxima and threshold counts include overflow.
 void interval(uint32_t us, std::chrono::steady_clock::time_point completion = {}) noexcept;
 void buffer_mismatch() noexcept;
+// An overdue periodic cut can return false on contention. No counters
+// advance in that case and deadline() remains due for the next UI tick.
 bool cut(bool finish) noexcept;
 // Only the UI thread publishes, outside the sampling lock. Profile rows
 // include CPU deltas for the process (user_ms, system_ms) and its main thread

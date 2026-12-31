@@ -1,6 +1,6 @@
 #pragma once
 
-#include <EGL/egl.h> // Select the host EGL ABI before Wayland defines WL_EGL_PLATFORM.
+#include "extent.h" // Select the host EGL ABI before Wayland defines WL_EGL_PLATFORM.
 #include <SDL3/SDL.h>
 #include <wayland-client.h>
 #include <wayland-egl-core.h>
@@ -21,11 +21,18 @@ struct VulkanResize {
     std::atomic<uint64_t> revision{};
     uint64_t presented = 0;
     uint64_t first_visible = 1;
-    Uint64 deadline = 0;
+    Uint64 deadline = 0, limit = 0;
+    uint64_t burst = 0;
     bool egl = false, overlap = false;
 
     void resized(Uint64 now) {
-        ++revision;
+        auto current = ++revision;
+        // Repeated expose/configure events can continue indefinitely while
+        // the client is idle. Recheck after 100 ms even without a quiet gap.
+        if (!deadline) {
+            burst = current;
+            limit = now + 100;
+        }
         deadline = now + 50;
     }
     void hidden() {
@@ -47,7 +54,8 @@ struct VulkanResize {
         return result;
     }
     template<class Commit> void poll(Uint64 now, Commit commit, SDL_WindowFlags flags = 0) {
-        if (!deadline || now < deadline) return;
+        if (!deadline || (now < deadline && now < limit)) return;
+        limit = now + 100;
         if (flags & SDL_WINDOW_HIDDEN) return hidden();
         // Minimize keeps the last buffer, even when restore sends no resize.
         if (flags & SDL_WINDOW_MINIMIZED) {
@@ -62,8 +70,16 @@ struct VulkanResize {
             deadline = now + 50;
             return;
         }
+        auto current = revision.load();
+        const bool stale = !egl && presented >= first_visible && presented != current;
+        // A recent successful present kept the surface moving. Leave
+        // the final 50 ms quiet-period check armed for the last size.
+        if (stale && now < deadline && presented >= burst) {
+            burst = current;
+            return;
+        }
         deadline = 0;
-        if (!egl && presented >= first_visible && presented != revision.load()) commit();
+        if (stale) commit();
     }
     void open() {
         std::lock_guard lock(driver);
@@ -73,9 +89,9 @@ struct VulkanResize {
     }
 };
 
-// SDL maps the entire Wayland buffer to the logical window.
-// Use a separate EGL wrapper for reduced buffers so
-// SDL's own configure handling can't resize our drawable back to native size.
+// SDL maps the entire Wayland buffer to the logical window on both axes.
+// Use a separate EGL wrapper for fixed or reduced buffers so SDL's own
+// configure handling can't resize our drawable back to native size.
 // Scissor and damage rectangles already use the resulting buffer coordinates.
 struct Viewport {
     Viewport() = default;
@@ -85,13 +101,19 @@ struct Viewport {
     int percent = 100;
     VulkanResize pending;
     wl_surface* destination() const { return surface; }
+    Extent base(Extent output) const { return fixed.width ? fixed : output; }
 
-    void open(SDL_PropertiesID native) {
+    void open(SDL_PropertiesID native, Extent resolution) {
         default_window = SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_EGL_WINDOW_POINTER, nullptr);
         if (SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_VIEWPORT_POINTER, nullptr))
             surface = static_cast<wl_surface*>(
                 SDL_GetPointerProperty(native, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr));
         if (surface) pending.open();
+        if (resolution.width && !surface) {
+            std::fprintf(stderr, "Stain: fixed resolution requires a Wayland viewport, using native resolution.\n");
+            return;
+        }
+        fixed = resolution;
         const char* env = SDL_getenv("STAIN_RENDER_SCALE");
         if (!env || !*env) return;
         std::string_view value(env);
@@ -106,12 +128,13 @@ struct Viewport {
             std::fprintf(stderr, "Stain: render scaling requires a Wayland viewport, using native resolution.\n");
     }
 
-    // A failure resets percent. Recompute the layout at native resolution.
+    // A failure resets both overrides. Recompute the layout at native resolution.
     bool create(int width, int height) {
-        if (percent == 100) return true;
+        if (!fixed.width && percent == 100) return true;
         scaled = wl_egl_window_create(surface, width, height);
         if (scaled) return true;
         std::fprintf(stderr, "Stain: could not create scaled EGL window, using native resolution.\n");
+        fixed = {};
         percent = 100;
         return false;
     }
@@ -131,10 +154,12 @@ struct Viewport {
         scaled = nullptr;
         surface = nullptr;
         default_window = nullptr;
+        fixed = {};
         percent = 100;
     }
 
 private:
+    Extent fixed{};
     void* default_window = nullptr;
     wl_surface* surface = nullptr;
     wl_egl_window* scaled = nullptr;

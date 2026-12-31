@@ -37,6 +37,7 @@ SIGNERS = {
 }
 INDEX = f"https://api.pureapk.com/m/v3/cms/app_version?hl=en-US&package_name={PACKAGE}"
 HOSTS = {"api.pureapk.com", "download.pureapk.com", "data.winudf.com"}
+MAX_LISTING = 4 * 1024**2
 MAX_APK = 512 * 1024**2
 
 
@@ -62,6 +63,10 @@ class MissingTools(Error):
 
 class StorageError(Error):
     category = "disk"
+
+
+class InstallBusy(Error):
+    category = "busy"
 
 
 def android_target(machine):
@@ -103,10 +108,15 @@ class Redirects(urllib.request.HTTPRedirectHandler):
 @contextlib.contextmanager
 def fetch(url, headers=None):
     check_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": f"Stain/0.5.2 (Linux; {HOST_MACHINE})", **(headers or {})})
-    with urllib.request.build_opener(Redirects()).open(req, timeout=45) as response:
+    req = urllib.request.Request(url, headers={"User-Agent": f"Stain/0.6.0 (Linux; {HOST_MACHINE})", **(headers or {})})
+    # A stalled update check also holds up launches of an installed build.
+    # Allow slower reads on the large APK itself.
+    listing = url == INDEX
+    with urllib.request.build_opener(Redirects()).open(req, timeout=5 if listing else 45) as response:
         if response.status != 200 or response.headers.get_content_type() == "text/html":
             raise MirrorError("APKPure did not provide a download. Import an APK instead.")
+        if response.length is not None and response.length > (MAX_LISTING if listing else MAX_APK):
+            raise MirrorError("APKPure download exceeds its size limit. Import an official APK instead.")
         yield response
         # Bounded HTTPResponse.read(size) can return EOF with bytes outstanding.
         # A partial listing may still contain a complete, older release record.
@@ -183,6 +193,14 @@ def latest(data):
     return code, names.pop(), urls.pop().decode()
 
 
+def dropped_connection(reason):
+    # TLS EOF is an interrupted stream. Certificate and protocol failures stay final.
+    if isinstance(reason, ssl.SSLError):
+        return isinstance(reason, ssl.SSLEOFError)
+    return (isinstance(reason, (TimeoutError, ConnectionError, InterruptedDownload, http.client.IncompleteRead))
+            or isinstance(reason, OSError) and reason.errno == errno.ENETRESET)
+
+
 def retry_delay(exc, attempt):
     """Bound the wait. Respect longer server cooldowns by leaving retry to the user."""
     delay = 1 << attempt
@@ -197,7 +215,7 @@ def retry_delay(exc, attempt):
             delay = max(delay, int(after))
         return delay
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    if isinstance(reason, (TimeoutError, ConnectionError, InterruptedDownload, http.client.IncompleteRead)):
+    if dropped_connection(reason):
         return delay
     if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
         return delay
@@ -229,6 +247,8 @@ def download_apk(url, destination):
 
 
 def transfer(source, destination, limit=MAX_APK, *, local=False):
+    if local and os.fstat(source.fileno()).st_size > limit:
+        raise Error(f"{destination.name} exceeds its size limit.")
     with destination.open("xb") as out:
         if local and hasattr(os, "copy_file_range"):
             # A short or unsupported copy leaves the rest to the normal loop.
@@ -242,7 +262,8 @@ def transfer(source, destination, limit=MAX_APK, *, local=False):
             if limit < 0:
                 raise Error(f"{destination.name} exceeds its size limit.")
             out.write(block)
-        if not out.tell() and getattr(source, "length", None):
+        # A 200 response can close immediately even without a Content-Length.
+        if not out.tell() and hasattr(source, "length"):
             raise InterruptedDownload("Incomplete APKPure response. Try again or import an official APK.")
         if not out.tell():
             raise Error(f"{destination.name} is empty.")
@@ -428,22 +449,27 @@ def receipt(directory, names=(BASE, ENGINE)):
 
 
 def certify_existing(directory, tmp, version, *, staged=None):
-    """Migrate an old build in place only after checking the actual installed bytes."""
+    """Check or repair an installed build. Return False if we need fresh APKs."""
     if directory.is_symlink() or not directory.is_dir():
         raise Error(f"Expected a local build directory at {directory}.")
+    missing = [name for name in (BASE, SPLIT, ENGINE) if not os.path.lexists(directory / name)]
     split = directory / SPLIT
-    if (split.is_symlink() and split.readlink() != Path(BASE)) or not split.is_file():
+    if split.is_symlink():
+        if split.readlink() != Path(BASE) or (staged is not None and not (staged / SPLIT).is_symlink()):
+            raise Error(f"Unexpected split link in {directory}.")
+    elif SPLIT not in missing and not split.is_file():
         raise Error(f"Expected a local split APK or link to {BASE} in {directory}.")
-    missing = not os.path.lexists(directory / ENGINE)
-    names = (BASE,) if missing else (BASE, ENGINE)
+    names = tuple(name for name in (BASE, ENGINE) if name not in missing)
     before = receipt(directory, names)
     dest = directory / RECEIPT
     if staged is None:
+        if BASE in missing or SPLIT in missing:
+            return False
         certified = (not missing and not dest.is_symlink() and dest.is_file()
                      and dest.stat().st_size == len(before) and dest.read_bytes() == before)
         # A mirror label can trigger a recheck, but only write the signed name.
         if certified and assets_ready(directory, version):
-            return
+            return True
         print(f"Rechecking installed build {directory.name} against its signed APKs…", flush=True)
         if missing:
             original = split.stat()
@@ -458,23 +484,31 @@ def certify_existing(directory, tmp, version, *, staged=None):
         elif not certified:
             engine(directory, check_only=True)
     else:
-        # The staged files have just passed SDK verification. Compare the
-        # original files, then use their own inodes and timestamps in the record.
-        if not (split.is_symlink() and (staged / SPLIT).is_symlink()):
+        # Verify every surviving file against the authenticated staged build
+        # before restoring even one missing file.
+        if SPLIT not in missing and not split.is_symlink():
             names += (SPLIT,)
         if any(digest(staged / name) != digest(directory / name) for name in names):
             raise Error(f"Different files already exist in {directory}. Keeping current.")
-    prepare_assets(directory, tmp, version)
-    if missing:
-        # Publish a complete library without overwriting a file that appeared meanwhile.
-        source = staged or tmp
+    prepare_assets(directory, tmp, version, source=staged)
+    source = staged or tmp
+    if BASE in missing:
+        before = receipt(source, (BASE,)) + before
+    if ENGINE in missing:
         before += receipt(source, (ENGINE,))
-        (directory / ENGINE).hardlink_to(source / ENGINE)
+    # Links preserve the recorded inodes and never overwrite a file that
+    # appeared while the verifier was running.
+    for name in missing:
+        if name == SPLIT and (source / name).is_symlink():
+            split.symlink_to(BASE)
+        else:
+            (directory / name).hardlink_to(source / name)
     if receipt(directory) != before:
         raise Error(f"Files in {directory} changed during verification. Try again.")
     pending = tmp / RECEIPT
     pending.write_bytes(before)
     pending.replace(dest)
+    return True
 
 
 def latest_release():
@@ -485,8 +519,10 @@ def latest_release():
 def read_listing():
     # Target ABI and Android API level only. No per-device or account identifiers.
     with fetch(INDEX, {"x-abis": ABI, "x-sv": "36"}) as response:
-        data = response.read(4 * 1024**2 + 1)
-        if len(data) > 4 * 1024**2:
+        data = response.read(MAX_LISTING + 1)
+        if not data:
+            raise InterruptedDownload("Empty APKPure response. Try again or import an official APK.")
+        if len(data) > MAX_LISTING:
             raise MirrorError("Oversized APKPure version listing. Use import.")
     return latest(data)
 
@@ -547,10 +583,10 @@ def assets_ready(directory, version):
     return True
 
 
-def prepare_assets(directory, tmp, version):
+def prepare_assets(directory, tmp, version, *, source=None):
     """Build the small DEFLATE sidecar. Stored assets stay inside the original APK."""
     cache = tmp / "deflated.bin"
-    with zipfile.ZipFile(directory / BASE) as archive, cache.open("xb") as out:
+    with zipfile.ZipFile((source or directory) / BASE) as archive, cache.open("xb") as out:
         folders, compressed = asset_layout(archive)
         for info in compressed:
             with archive.open(info) as src:
@@ -569,7 +605,10 @@ def prepare_assets(directory, tmp, version):
 def install(root, files):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     with (root / ".update.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise InstallBusy("Another install is running. Wait for it to finish and retry.") from None
         if (root / "builds").is_symlink():
             raise Error(f"Expected a local builds directory in {root}.")
         current = root / "current"
@@ -585,22 +624,23 @@ def install(root, files):
         stage.mkdir()
         expected = None
         if files:
-            if len(files) == 2 and files[0].samefile(files[1]):
-                files = files[:1]
-            for src, dst in zip(files, (BASE, SPLIT)):
+            for src in files:
                 if not src.is_file():
                     raise Error(f"Expected an APK file at {src}.")
+            if len(files) == 2 and files[0].samefile(files[1]):
+                files = files[:1]
+            require_verifier()
+            for src, dst in zip(files, (BASE, SPLIT)):
                 with src.open("rb") as stream:
                     transfer(stream, stage / dst, local=True)
         else:
             offered, label, url = latest_release()
             if offered < active:
                 raise MirrorError(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
-            # A dangling current link still sets the version floor. Re-fetch only
-            # if its target is missing, never overwrite a conflicting build.
+            # A dangling current link still sets the version floor. Re-fetch
+            # missing APKs, never overwrite a conflicting build.
             live = root / "builds" / str(active)
-            if offered == active and os.path.lexists(live):
-                certify_existing(live, Path(tmp), label)
+            if offered == active and os.path.lexists(live) and certify_existing(live, Path(tmp), label):
                 print(f"Already using the newest listed {ABI} build ({active}).")
                 return
             require_verifier()
@@ -642,10 +682,11 @@ def failure(exc):
         exc.close()
         return "mirror", f"APKPure returned HTTP {exc.code}. Try later or import an official APK."
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    if isinstance(reason, ssl.SSLError):
+    if isinstance(reason, ssl.SSLError) and not dropped_connection(reason):
         return "tls", "TLS connection failed. Check your clock and trusted CA certificates."
-    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, socket.gaierror,
-                        http.client.HTTPException)):
+    if (isinstance(exc, (urllib.error.URLError, socket.gaierror, http.client.HTTPException))
+            or dropped_connection(reason)
+            or isinstance(exc, OSError) and exc.errno in (errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH)):
         return "network", "Could not complete the APKPure download. Check your connection and retry."
     if isinstance(exc, (subprocess.TimeoutExpired, zipfile.BadZipFile)):
         return "verification", "Could not verify the Android package. Use an unmodified official APK."

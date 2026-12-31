@@ -11,6 +11,7 @@ inline void stain_assets_set_etc1_fallback(bool enabled) { stain_etc1_fallback =
 // Opaque handles used by the Android asset API.
 struct AAssetManager;
 struct AAsset;
+struct AAssetDir;
 
 // Initialize once before starting guest threads. Views borrow immutable bytes
 // for the lifetime of this process. Names are relative to the APK's assets/.

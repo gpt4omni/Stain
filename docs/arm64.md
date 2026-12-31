@@ -1,9 +1,8 @@
 # Linux ARM64 and Fedora Asahi Remix
 
-Stain 0.5.2 ARM64 build 1 targets Linux on 64-bit Arm with 4 KiB or 16 KiB
+Stain 0.6.0 ARM64 build 1 targets Linux on 64-bit Arm with 4 KiB or 16 KiB
 pages. **Experimental.** The x86-64 and ARM64 downloads are separate.
-We cross-compiled this release and tested the launcher and synthetic native
-inputs under QEMU. We have not tested this build on Apple Silicon.
+This is a cross-build. We have not verified gameplay on Apple Silicon.
 
 ## Run on Apple Silicon
 
@@ -13,18 +12,19 @@ Keep the default Wayland session and the distribution's graphics drivers.
 [Asahi uses 16 KiB pages](https://asahilinux.org/docs/sw/broken-software/).
 There is no need to change kernels.
 
-Get one package from [ARM64 build 1](https://github.com/gpt4omni/Stain/releases/tag/v0.5.2-arm64.1).
+Get one package from [ARM64 build 1](https://github.com/gpt4omni/Stain/releases/tag/v0.6.0-arm64.1).
 The system check prints the architecture and page size, asks the system
 loader to resolve the player's libraries and checks Python and GTK. It
-leaves Roblox closed and can run before the first download.
+leaves Roblox closed and can run before the first download. For more
+details, run the same package with `diagnostics --json`.
 
 ### AppImage
 
 ```sh
-chmod +x Stain-0.5.2-aarch64.AppImage
-./Stain-0.5.2-aarch64.AppImage doctor --system
-./Stain-0.5.2-aarch64.AppImage --install-desktop
-./Stain-0.5.2-aarch64.AppImage
+chmod +x Stain-0.6.0-aarch64.AppImage
+./Stain-0.6.0-aarch64.AppImage doctor --system
+./Stain-0.6.0-aarch64.AppImage --install-desktop
+./Stain-0.6.0-aarch64.AppImage
 ```
 
 ### Archive without FUSE
@@ -33,8 +33,8 @@ If the AppImage cannot mount, use the archive instead. Keep the extracted
 directory together and start it through `AppRun`.
 
 ```sh
-tar -xzf Stain-0.5.2-aarch64.tar.gz
-cd Stain-0.5.2-aarch64
+tar -xzf Stain-0.6.0-aarch64.tar.gz
+cd Stain-0.6.0-aarch64
 ./AppRun doctor --system
 ./AppRun --install-desktop
 ./AppRun
@@ -48,17 +48,21 @@ shortcuts alone. If the old icon stays pinned, unpin it and pin the new entry.
 The first time you press **Open**, Stain requests the Android `arm64-v8a`
 package and verifies its signature. The ARM64 package cache and update
 timestamp live in `packages-arm64` and `last-check-arm64`. Existing launcher
-preferences and player profiles stay in place.
+preferences and player profiles stay in place. For a manual import, use a
+universal APK or supply the ARM64 split with the matching base, for example
+`./AppRun import base.apk split_config.arm64_v8a.apk`.
 
 ## Display and input
 
-Start windowed. **Settings → Resolution → Logical** is the ARM64 default.
+Start windowed. **Settings → Display → Resolution → Logical** is the ARM64 default.
 At 2× scaling it uses one quarter as many base pixels as **Native**. Choose
-**Native** if you want to use the panel's full density. **Render scale**
-changes how many of those pixels the player draws.
+**Native** to use the panel's full density or **Stretch** to choose a
+fixed size. **Render scale** applies to the size you choose. For example,
+`./AppRun play --resolution 1280x960 --scale 75` draws at 960 × 720 on
+Wayland and stretches the result to fit the window.
 
 Use **F11** or **Left Alt+Enter** to switch window modes. One Asahi tester
-reported a frozen screen after forcing fullscreen in the previous build.
+reported a frozen screen after forcing fullscreen in an earlier build.
 The cause is unknown. Avoid forcing a mode switch with desktop shortcuts.
 If you experienced that freeze, stay windowed for now.
 
