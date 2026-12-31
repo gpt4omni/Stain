@@ -1,11 +1,14 @@
 #include "ime.h"
 #include "jni_vm.h"
+#include "text_line.h"
 #include <EGL/egl.h>
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 namespace {
 // Keep cursor steps and UTF-16 conversion in agreement. Some SDL versions
@@ -39,6 +42,7 @@ struct Editor {
     std::atomic<bool> active{};
     bool composing = false;
     bool replace_only = false;
+    StainTextBox box;
 
     void reset() {
         explicit_bzero(bytes, sizeof(bytes));
@@ -46,6 +50,7 @@ struct Editor {
         all = false;
         active = composing = replace_only = false;
         id = 0;
+        box = {};
     }
 
     int step(int pos, int sign) const {
@@ -78,12 +83,13 @@ std::atomic<bool> dirty{};
 std::mutex guard;
 Editor editor;
 } // namespace
-void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial) {
+void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial, StainTextBox box) {
     std::lock_guard lock(guard);
     editor.reset();
     dirty.store(true);
-    // IDs are opaque, including zero. Only a hide notification ends focus.
+    // IDs are opaque, including zero.
     editor.id = id;
+    editor.box = box;
     editor.active = true;
     if (!initial) return;
     int n = std::min(env->GetArrayLength(initial), editor.limit + 1);
@@ -205,7 +211,9 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
         position += ((c & 0xc0) != 0x80) + (c >= 0xf0);
     }
     auto value = env->NewStringUTF(e.bytes);
-    // The callback may synchronously focus a different editor.
+    // A hide callback can arrive after the next batch of gameplay keys.
+    // Release this field under the lock, before the callback can focus another.
+    if (submit && value) e.reset();
     lock.unlock();
     edit(env, cls, id, value, submit, position);
     stain_release_string(value);
@@ -261,7 +269,15 @@ struct Canvas {
     }
 } canvas;
 
-bool draw_indicator(SDL_Window* tip, Indicator state) {
+struct Line {
+    StainTextBox box;
+    std::string value;
+    int cursor = 0;
+    int height = 0;
+    ~Line() { explicit_bzero(value.data(), value.size()); }
+};
+
+bool draw_indicator(SDL_Window* tip, Indicator state, const Line& line) {
     SDL_Surface* surface = nullptr;
     if (!canvas.renderer || canvas.surface) {
         surface = SDL_GetWindowSurface(tip);
@@ -275,7 +291,8 @@ bool draw_indicator(SDL_Window* tip, Indicator state) {
     }
     // A replacement needs repainting even if the indicator is unchanged.
     auto destination = surface ? SDL_GetSurfaceProperties(surface) : SDL_GetRendererProperties(canvas.renderer);
-    if (destination && destination == canvas.destination && state == canvas.displayed) return true;
+    if (!line.height && destination && destination == canvas.destination && state == canvas.displayed)
+        return true;
     canvas.destination = 0;
     if (!canvas.renderer) {
         canvas.surface = SDL_CreateSurface(surface->w, surface->h, surface->format);
@@ -288,25 +305,36 @@ bool draw_indicator(SDL_Window* tip, Indicator state) {
         }
     }
     SDL_Renderer* r = canvas.renderer;
-    auto rectangle = [r](float x, float y, float w, float h) {
-        SDL_FRect area{x, y, w, h};
-        SDL_RenderFillRect(r, &area);
-    };
-    SDL_SetRenderDrawColor(r, 20, 24, 32, 255);
-    SDL_RenderClear(r);
-    SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
-    SDL_RenderDebugText(r, 12, 12, "STAIN");
-    SDL_SetRenderDrawColor(r, 69, 78, 87, 255);
-    rectangle(64, 7, 1, 18);
-    if (state.selected) rectangle(74, 6, 9 * state.dots + 2, 20);
-    SDL_SetRenderDrawColor(r, 222, 230, 243, 255);
-    for (int i = 0; i < state.dots; i++) {
-        int x = 78 + 9 * i;
-        rectangle(x, 15, 5, 3);
-        rectangle(x + 1, 14, 3, 5);
+    if (line.height) {
+        static const stain::text::Fonts fonts;
+        SDL_SetRenderDrawColor(r, 0, 0, 0, 0);
+        SDL_RenderClear(r);
+        if (!fonts.draw(r, line.value.c_str(), line.cursor, line.height, state.selected)) {
+            // SDL's built-in ASCII font is a last resort on minimal desktops.
+            SDL_SetRenderDrawColor(r, 242, 242, 244, 255);
+            SDL_RenderDebugText(r, 0, 1, line.value.c_str());
+        }
+    } else {
+        auto rectangle = [r](float x, float y, float w, float h) {
+            SDL_FRect area{x, y, w, h};
+            SDL_RenderFillRect(r, &area);
+        };
+        SDL_SetRenderDrawColor(r, 20, 24, 32, 255);
+        SDL_RenderClear(r);
+        SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
+        SDL_RenderDebugText(r, 12, 12, "STAIN");
+        SDL_SetRenderDrawColor(r, 69, 78, 87, 255);
+        rectangle(64, 7, 1, 18);
+        if (state.selected) rectangle(74, 6, 9 * state.dots + 2, 20);
+        SDL_SetRenderDrawColor(r, 222, 230, 243, 255);
+        for (int i = 0; i < state.dots; i++) {
+            int x = 78 + 9 * i;
+            rectangle(x, 15, 5, 3);
+            rectangle(x + 1, 14, 3, 5);
+        }
+        SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
+        rectangle(75 + 9 * state.caret, 9, 2, 15);
     }
-    SDL_SetRenderDrawColor(r, 130, 222, 207, 255);
-    rectangle(75 + 9 * state.caret, 9, 2, 15);
     if (!SDL_RenderPresent(r)) return false;
     if (surface && (!SDL_BlitSurface(canvas.surface, nullptr, surface, nullptr) ||
                     !SDL_UpdateWindowSurface(tip))) return false;
@@ -318,7 +346,8 @@ bool draw_indicator(SDL_Window* tip, Indicator state) {
 
 void stain_ime_present(bool focused) {
     static SDL_Window* tip = nullptr;
-    static int anchor_height = 0;
+    static SDL_Window* input = nullptr;
+    static SDL_Rect anchor{};
     static bool last_focus = false;
     static bool retry = false;
     bool changed = last_focus != focused || dirty.load();
@@ -327,37 +356,77 @@ void stain_ime_present(bool focused) {
     dirty.store(false);
     last_focus = focused;
     Indicator state;
+    Line line;
     if (focused) {
         std::lock_guard lock(guard);
         focused = editor.active;
         state.selected = editor.all;
-        constexpr int visible = 16;
-        for (int i = 0; i < editor.end && state.dots < visible; i = editor.step(i, 1)) {
-            if (i < editor.cursor) ++state.caret;
-            ++state.dots;
+        line.box = editor.box;
+        if (line.box.plain) {
+            line.value.assign(editor.bytes, editor.end);
+            line.cursor = editor.cursor;
+        } else {
+            // Never copy an unknown field or credential out of the editor.
+            const int visible = line.box.width > 0 ? 128 : 16;
+            for (int i = 0; i < editor.end && state.dots < visible; i = editor.step(i, 1)) {
+                if (i < editor.cursor) ++state.caret;
+                ++state.dots;
+            }
+            if (line.box.width > 0) {
+                line.value.assign(state.dots, '*');
+                line.cursor = state.caret;
+            }
         }
     }
-    if (!tip && (!focused || !state.dots)) return;
+    // Keep input methods out of gameplay. SDL's text input state belongs
+    // to this thread, even if showKeyboard arrived on an engine worker.
+    auto parent = focused ? SDL_GetKeyboardFocus() : nullptr;
+    if (input && input != parent) {
+        SDL_StopTextInput(input);
+        input = nullptr;
+    }
+    if (parent && !input && SDL_StartTextInput(parent)) input = parent;
+
+    bool placed = line.box.width > 0;
+    bool show = focused && (placed || (state.dots && SDL_GetHintBoolean("STAIN_IME_INDICATOR", false)));
+    if (!tip && !show) return;
 
     // X11 can drop keyboard focus even for an unfocusable tooltip.
     const char* driver = SDL_GetCurrentVideoDriver();
     if (!driver || strcmp(driver, "wayland") != 0) return;
     PreserveContext previous;
     // Tooltip offsets use parent window units, even on scaled render targets.
-    auto parent = tip ? SDL_GetWindowParent(tip) : SDL_GetKeyboardFocus();
-    int w, h;
-    bool fits = focused && parent && SDL_GetWindowSize(parent, &w, &h) && w >= 256 && h >= 64;
-    if (tip && (!fits || (h != anchor_height && !SDL_SetWindowPosition(tip, 12, h - 44)))) {
+    int w = 0, h = 0;
+    bool fits = show && parent && SDL_GetWindowSize(parent, &w, &h) && w >= 256 && h >= 64;
+    SDL_Rect area{12, h - 44, 232, 32};
+    int pw = 0, ph = 0;
+    if (fits && placed)
+        fits = SDL_GetWindowSizeInPixels(parent, &pw, &ph) && pw > 0 && ph > 0;
+    if (fits && placed) {
+        const float sx = float(w) / pw, sy = float(h) / ph;
+        const auto& b = line.box;
+        line.height = std::clamp(int(std::round(b.font * sy)), 8, 72);
+        area.x = int(std::round(std::min(b.x * sx, float(w))));
+        area.w = std::min(int(std::round(std::min(b.width * sx, 4096.f))), w - area.x);
+        area.h = line.height + 6;
+        area.y = int(std::round(std::clamp((b.y + b.height * .5f) * sy - area.h * .5f, 0.f, float(h - 1))));
+        fits = area.w > 1 && area.y + area.h <= h;
+        if (fits) SDL_SetTextInputArea(parent, &area, 0);
+    }
+    if (tip && (!fits || anchor.w != area.w || anchor.h != area.h ||
+                SDL_GetWindowParent(tip) != parent ||
+                ((anchor.x != area.x || anchor.y != area.y) && !SDL_SetWindowPosition(tip, area.x, area.y)))) {
         canvas.reset();
         SDL_DestroyWindow(tip);
         tip = nullptr;
     }
     if (!fits) return;
-    if (!tip && state.dots) {
+    if (!tip) {
         if (!retained_gl) retained_gl = SDL_GL_LoadLibrary(nullptr);
         if (!retained_gl) return;
-        tip = SDL_CreatePopupWindow(parent, 12, h - 44, 232, 32,
-                                    SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE);
+        tip = SDL_CreatePopupWindow(parent, area.x, area.y, area.w, area.h,
+                                    SDL_WINDOW_TOOLTIP | SDL_WINDOW_NOT_FOCUSABLE |
+                                    (placed ? SDL_WINDOW_TRANSPARENT : 0));
         // Prefer a dedicated GLES renderer to avoid initializing a desktop
         // GL framebuffer on every open. Respect SDL overrides and fall back
         // to the window surface if this driver cannot create it.
@@ -365,10 +434,10 @@ void stain_ime_present(bool focused) {
             canvas.renderer = SDL_CreateRenderer(tip, "opengles2");
     }
     if (tip) {
-        anchor_height = h;
+        anchor = area;
         // Retry a failed presentation once on the next tick. Avoid a
         // permanent redraw loop if the backend stays unavailable.
-        retry = !draw_indicator(tip, state) && changed;
+        retry = !draw_indicator(tip, state, line) && changed;
     }
 }
 

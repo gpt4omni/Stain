@@ -23,6 +23,8 @@ class PortableTar(unittest.TestCase):
             path.chmod(0o755)
         (self.app / "LICENSE").write_text("test")
         (self.app / "usr/legal").symlink_to("../LICENSE")
+        for helper in ("launcher.py", "webview.py"):
+            (self.app / "usr/bin" / helper).write_text(helper)
 
     def build(self, version="1.2.3"):
         out = io.BytesIO()
@@ -41,6 +43,10 @@ class PortableTar(unittest.TestCase):
                 self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, 0))
             for name in builder["ENTRY_POINTS"]:
                 self.assertEqual(tar.getmember(f"{root}/{name}").mode, 0o755)
+            for helper in ("launcher.py", "webview.py"):
+                path = f"{root}/usr/bin/{helper}"
+                self.assertEqual(tar.getmember(path).mode, 0o644)
+                self.assertEqual(tar.extractfile(path).read(), helper.encode())
             self.assertEqual(tar.getmember(f"{root}/LICENSE").mode, 0o644)
             self.assertEqual(tar.getmember(f"{root}/usr/legal").linkname, "../LICENSE")
 

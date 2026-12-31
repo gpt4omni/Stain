@@ -2,6 +2,15 @@
 set -eu
 entry=$(readlink -f -- "$0")
 usr=${entry%/*}/usr
+if [ "${1-}" = --install-desktop ]; then
+    if [ "$#" -ne 1 ]; then
+        echo 'Usage: --install-desktop takes no arguments.' >&2
+        exit 2
+    fi
+    # The AppImage mount disappears when AppRun exits. Register the image
+    # itself, or the resolved AppRun for an extracted archive.
+    exec /usr/bin/python3 -IB "$usr/bin/desktop.py" "${APPIMAGE:-$entry}"
+fi
 if [ "$#" -ne 2 ] || [ "$1" != doctor ] || [ "$2" != --system ]; then
     exec "$usr/bin/stain" "$@"
 fi
@@ -39,4 +48,18 @@ from gi.repository import Gtk, Gdk, GLib' 2>/dev/null; then
 else
     echo 'The graphical launcher needs GTK 4 and PyGObject. On Fedora install gtk4 and python3-gobject.' >&2
     echo 'You can also pass play to skip the graphical launcher.' >&2
+fi
+if DISPLAY= WAYLAND_DISPLAY= GDK_BACKEND=none /usr/bin/python3 -IBc 'import gi
+gi.require_version("Soup", "3.0")
+try:
+    gi.require_version("WebKit", "6.0")
+    from gi.repository import WebKit
+except ValueError:
+    gi.require_version("WebKit2", "4.1")
+    from gi.repository import WebKit2 as WebKit
+from gi.repository import Soup
+assert (WebKit.get_major_version(), WebKit.get_minor_version()) >= (2, 42)' 2>/dev/null; then
+    echo 'WebKitGTK is available for game pages and server lists.'
+else
+    echo 'Optional Roblox web pages need WebKitGTK. On Fedora install webkitgtk6.0.' >&2
 fi

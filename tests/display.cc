@@ -13,6 +13,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <barrier>
 #include <cmath>
 #include <cstdio>
@@ -491,6 +492,56 @@ static void test_stale_replacements(SDL_Window* main) {
         phase.arrive_and_wait();
     }
     renderer.join();
+
+    // A driver may return SUBOPTIMAL on every present, even after a
+    // same-size rebuild. Exercise the single-chain result with and without
+    // a per-swapchain result, including a degraded acquire on later frames.
+    resize(3024, 1964);
+    active = create_test_chain(3024, 1964);
+    queue_result = suboptimal;
+    int status;
+    for (int i = 0; i < 32; ++i) {
+        acquire_result = i ? suboptimal : 0;
+        CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+        status = suboptimal;
+        info.results = i % 2 ? nullptr : &status;
+        int expected = i ? 0 : suboptimal;
+        CHECK(present(nullptr, &info) == expected);
+        CHECK(!info.results || status == expected);
+        if (!i) active = create_test_chain(3024, 1964);
+    }
+    // A new target gets a fresh hint and one retry for a stale request.
+    // Alternating smaller replacements must not re-arm a consumed hint.
+    resize(3456, 2234);
+    queue_result = acquire_result = 0;
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    CHECK(present(nullptr, &info) == suboptimal);
+    queue_result = acquire_result = suboptimal;
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    CHECK(!present(nullptr, &info));
+    active = create_test_chain(3024, 1964);
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    CHECK(present(nullptr, &info) == suboptimal);
+    for (int i = 0; i < 8; ++i) {
+        active = i % 2 ? create_test_chain(3024, 1964) : create_test_chain(1728, 1117);
+        queue_result = i % 2 ? suboptimal : 0;
+        CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+        CHECK(!present(nullptr, &info));
+    }
+    // Never turn errors, unrelated chains or ambiguous batches into success.
+    for (int error : {out_of_date, -4, -1, -2}) {
+        queue_result = error;
+        CHECK(present(nullptr, &info) == error);
+    }
+    queue_result = suboptimal;
+    uint64_t chains[]{active, active + 1};
+    uint32_t indices[]{image, 0};
+    TestPresentInfo batch{1000001001, nullptr, 0, nullptr, 2, chains, indices, nullptr};
+    CHECK(present(nullptr, &batch) == suboptimal);
+    batch.count = 1;
+    batch.swaps = &chains[1];
+    CHECK(present(nullptr, &batch) == suboptimal);
+    queue_result = acquire_result = 0;
 }
 
 static void test_egl(void* window, SDL_Window* main) {
@@ -773,6 +824,123 @@ static void test_key_repeat(SDL_WindowID id) {
     stain_on_event(nullptr);
 }
 
+static bool defer_fullscreen = false;
+static int deferred_requests = 0;
+static Uint64 extra_time = 0;
+static std::atomic<Uint64> fixed_time{};
+extern "C" Uint64 __real_SDL_GetTicksNS();
+extern "C" Uint64 __wrap_SDL_GetTicksNS() {
+    auto now = fixed_time.load();
+    return now ? now : __real_SDL_GetTicksNS();
+}
+extern "C" Uint64 __real_SDL_GetTicks();
+extern "C" Uint64 __wrap_SDL_GetTicks() { return __real_SDL_GetTicks() + extra_time; }
+extern "C" bool __real_SDL_SetWindowFullscreen(SDL_Window*, bool);
+extern "C" bool __wrap_SDL_SetWindowFullscreen(SDL_Window* window, bool target) {
+    if (!defer_fullscreen) return __real_SDL_SetWindowFullscreen(window, target);
+    ++deferred_requests;
+    return true;
+}
+
+static void test_fullscreen_key(SDL_WindowID id) {
+    auto* main = SDL_GetWindowFromID(id);
+    CHECK(main);
+    auto fullscreen = [main] { return (SDL_GetWindowFlags(main) & SDL_WINDOW_FULLSCREEN) != 0; };
+    auto push = [](SDL_WindowID window, bool down, Uint64 ms, bool repeat = false,
+                   SDL_KeyboardID device = 1, SDL_Keymod mods = 0, SDL_Scancode key = SDL_SCANCODE_F11) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.windowID = window;
+        e.key.which = device;
+        e.key.mod = mods;
+        e.key.timestamp = SDL_MS_TO_NS(ms);
+        e.key.scancode = key;
+        e.key.key = key == SDL_SCANCODE_F11 ? SDLK_F11 : SDLK_RETURN;
+        e.key.down = down;
+        e.key.repeat = repeat;
+        CHECK(SDL_PushEvent(&e));
+    };
+    stain_display_client_ready(true);
+    push(UINT32_MAX, true, 1); // An IME popup has its own keyboard focus.
+    push(UINT32_MAX, false, 2);
+    CHECK(stain_pump() && !fullscreen());
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP)
+            CHECK(e.key.scancode != SDL_SCANCODE_F11);
+    });
+    push(id, true, 5, false, 1, SDL_KMOD_CTRL | SDL_KMOD_ALT);
+    push(id, false, 6);
+    CHECK(stain_pump() && !fullscreen());
+    push(id, true, 10);
+    CHECK(stain_pump() && fullscreen());
+    push(id, false, 10, false, 2); // A different keyboard cannot release F11.
+    push(id, true, 11); // Duplicate without a repeat flag.
+    CHECK(stain_pump() && fullscreen());
+    push(id, true, 20, true);
+    CHECK(stain_pump() && fullscreen());
+    push(id, false, 30);
+    push(id, true, 30); // Adjacent release/press at one timestamp is also a repeat.
+    CHECK(stain_pump() && fullscreen());
+    push(id, false, 40);
+    CHECK(stain_pump() && fullscreen());
+    push(id, true, 50);
+    push(id, false, 60);
+    CHECK(stain_pump() && !fullscreen());
+
+    // A focus change can drop the release entirely.
+    push(id, true, 70);
+    CHECK(stain_pump() && fullscreen());
+    SDL_Event focus{};
+    focus.window.windowID = id;
+    focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    CHECK(SDL_PushEvent(&focus));
+    focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+    CHECK(SDL_PushEvent(&focus));
+    push(id, true, 80);
+    push(id, false, 90);
+    CHECK(stain_pump() && !fullscreen());
+    CHECK(stain_pump());
+    defer_fullscreen = true;
+    for (int t : {100, 120, 140}) {
+        push(id, true, t);
+        push(id, false, t + 1);
+        CHECK(stain_pump() && deferred_requests == 1);
+    }
+    // Ignore a denied request until the timeout, then allow one manual retry.
+    extra_time = 2100;
+    push(id, true, 160);
+    push(id, false, 161);
+    CHECK(stain_pump() && deferred_requests == 2);
+    extra_time = 0;
+    defer_fullscreen = false;
+    CHECK(SDL_SetWindowFullscreen(main, true));
+    CHECK(stain_pump() && fullscreen());
+    push(id, true, 180);
+    push(id, false, 181);
+    CHECK(stain_pump() && !fullscreen());
+    static int enters;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+            CHECK(e.key.scancode == SDL_SCANCODE_RETURN);
+            ++enters;
+        }
+    });
+    for (int t : {200, 220}) {
+        push(id, true, t, false, 1, SDL_KMOD_LALT, SDL_SCANCODE_RETURN);
+        push(id, true, t + 1, true, 1, 0, SDL_SCANCODE_RETURN);
+        push(id, false, t + 2, false, 1, 0, SDL_SCANCODE_RETURN);
+        CHECK(stain_pump() && fullscreen() == (t == 200) && !enters);
+    }
+    for (SDL_Keymod mod : {0, int(SDL_KMOD_RALT | SDL_KMOD_MODE), int(SDL_KMOD_CTRL | SDL_KMOD_LALT)}) {
+        push(id, true, 240, false, 1, mod, SDL_SCANCODE_RETURN);
+        push(id, false, 241, false, 1, 0, SDL_SCANCODE_RETURN);
+        CHECK(stain_pump() && !fullscreen());
+    }
+    CHECK(enters == 6);
+    stain_on_event(nullptr);
+    stain_display_client_ready(false);
+}
+
 static void test_drag_batch(SDL_WindowID id) {
     // Use SDL's real dummy driver. Switching relative mode in the button
     // callback flushes mouse motion still in SDL's queue.
@@ -889,24 +1057,41 @@ static void test_wait() {
     stain_on_event([](const SDL_Event& e) {
         if (e.type == SDL_EVENT_USER) ++delivered;
     });
-    auto post = [] {
-        SDL_Event e{.type = SDL_EVENT_USER};
-        CHECK(SDL_PushEvent(&e));
+    // Start the worker before timing the burst. Creating a fresh native
+    // thread for each event can consume the whole tick under emulation.
+    constexpr int runs = 4;
+    std::barrier posted(2);
+    std::thread worker([&] {
+        for (int i = 0; i < runs * 2; ++i) {
+            posted.arrive_and_wait();
+            SDL_Event e{.type = SDL_EVENT_USER};
+            CHECK(SDL_PushEvent(&e));
+            posted.arrive_and_wait();
+        }
+    });
+    auto post = [&] {
+        posted.arrive_and_wait();
+        posted.arrive_and_wait();
     };
-    // Draining a worker notification must leave the next one eligible in
-    // the same tick. Allow a tick boundary while starting the second thread.
-    int bursts = 0;
-    for (int i = 0; i < 4; ++i) {
-        std::thread(post).join();
+    // Keep real worker notifications and eventfd polling. Control only the
+    // sampled tick time so even an emulated CPU exercises both boundaries.
+    const auto budget = tick_ns(0, false, false, false);
+    fixed_time = __real_SDL_GetTicksNS() + 1;
+    for (int i = 0; i < runs; ++i) {
+        post();
         CHECK(!stain_display_wait(-1) && delivered == 2 * i);
         CHECK(stain_pump() && delivered == 2 * i + 1);
-        std::thread(post).join();
-        if (!stain_display_wait(-1)) ++bursts;
-        else CHECK(!stain_display_wait(-1));
+        post();
+        fixed_time += (i % 2) ? budget : budget - 1;
+        // At the exact deadline, deliver on the following tick instead.
+        if (i % 2) CHECK(stain_display_wait(-1));
+        CHECK(!stain_display_wait(-1));
         CHECK(stain_pump() && delivered == 2 * i + 2);
+        fixed_time += budget;
         CHECK(stain_display_wait(-1));
     }
-    CHECK(bursts > 0);
+    worker.join();
+    fixed_time = 0;
     stain_on_event(nullptr);
 }
 
@@ -1140,6 +1325,7 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         test_wait();
         test_key_repeat(main_id);
+        test_fullscreen_key(main_id);
     }
     int expected_scale = 0;
     for (int i = 1; i < argc; ++i) {

@@ -297,7 +297,7 @@ def report(path, run):
         print("Window dimensions or applied scale changed or were unavailable at some checkpoints.")
     elif run.geometry and None not in run.geometry:
         (w, h, ow, oh, scale), = run.geometry
-        print(f"Window   {w}×{h} SDL units   {ow}×{oh} native pixels   {scale}% applied scale")
+        print(f"Window   {w}×{h} SDL units   {ow}×{oh} base pixels   {scale}% applied scale")
         if run.scale is not None and run.scale != scale:
             print("The applied scale differs from the launch request.")
     if run.presenters:

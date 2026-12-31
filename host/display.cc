@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -122,6 +123,9 @@ struct Display {
     SDL_Window* window = nullptr;
     bool ready = false;
     bool focused = false;
+    std::optional<SDL_KeyboardID> fullscreen_key, fullscreen_enter;
+    std::optional<bool> fullscreen_request;
+    Uint64 fullscreen_deadline = 0;
     Visibility visibility = Visibility::Visible;
     bool mouse_inside = false;
     bool cursor_hidden = false;
@@ -429,9 +433,11 @@ int create_swapchain(void* device, const void* info, const VkAllocationCallbacks
         screen.swapchain = *out;
         screen.pending_images.clear();
         screen.acquire_pending = false;
-        // Some drivers report SUBOPTIMAL on every acquire. Rebuilding at
-        // the same extent must not start another recreation loop.
-        if (replaced != requested) screen.acquire_notified = false;
+        // A driver can report SUBOPTIMAL on every acquire or present.
+        // Never re-arm a consumed resize just because the client chose a
+        // different fallback extent. A new target re-arms it in sync_pixels.
+        if (replaced != requested && screen.resize_hint != ResizeHint::Sent)
+            screen.acquire_notified = false;
         // A replacement queued before the resize may arrive after its hint.
         // Share one retry between the last target and the original extent.
         // An unrelated replacement also consumes the retry.
@@ -501,7 +507,16 @@ void mark_acquire_notified() {
     if ((result && result != suboptimal) ||
         (p.results && p.results[i] && p.results[i] != suboptimal)) return result;
     std::lock_guard lock(measured_chain);
-    if (p.swaps[i] != screen.swapchain || screen.acquire_notified) return result;
+    if (p.swaps[i] != screen.swapchain) return result;
+    if (screen.acquire_notified) {
+        // Suppress a repeated successful presentation advisory only when
+        // it unambiguously belongs to our one active chain.
+        if (result == suboptimal && p.count == 1) {
+            if (p.results) p.results[i] = 0;
+            return 0;
+        }
+        return result;
+    }
     mark_acquire_notified();
     if (p.results) p.results[i] = suboptimal;
     return suboptimal;
@@ -542,6 +557,10 @@ int present(void* queue, const void* info) {
     int result = screen.viewport.pending.present([&] {
         return driver_call<profile::Stage::Present>(vkQueuePresentKHR, queue, info);
     });
+    // Share one notice between acquire and present. A batch may describe
+    // another swapchain, so never coalesce its aggregate driver result.
+    if (result == suboptimal && p && p->count == 1 && p->swaps && *p->swaps)
+        notice = 0;
     if (notice != UINT32_MAX) result = finish_notice(*p, notice, result);
     if (result != 0 && result != suboptimal) return result;
     if (stain_meter_present) measure_present(p);
@@ -557,8 +576,8 @@ int present(void* queue, const void* info) {
             if (!active || active != p->swaps[i]) continue;
             if (p->results && p->results[i] && p->results[i] != suboptimal) continue;
             screen.resize_hint = ResizeHint::Sent;
-            // Another image may already be waiting to report this resize.
-            if (!screen.pending_images.empty()) mark_acquire_notified();
+            // This also covers driver advisories arriving after the hint.
+            mark_acquire_notified();
             if (p->results && !p->results[i]) p->results[i] = suboptimal;
             return suboptimal;
         }
@@ -755,7 +774,25 @@ EGLBoolean swap_damage(EGLDisplay d, EGLSurface s, const EGLint* rects, EGLint n
     return success;
 }
 
-Proc egl_proc(const char* symbol) {
+// Only unwrapped EGL 1.0–1.5 imports may use the loader's own exports.
+// Extension discovery still belongs to the driver, even for direct imports.
+bool egl_core_import(std::string_view name) {
+    static constexpr std::string_view core[]{
+        "eglBindAPI", "eglBindTexImage", "eglChooseConfig", "eglClientWaitSync",
+        "eglCopyBuffers", "eglCreateContext", "eglCreateImage", "eglCreatePbufferFromClientBuffer",
+        "eglCreatePbufferSurface", "eglCreatePixmapSurface", "eglCreatePlatformPixmapSurface",
+        "eglCreateSync", "eglDestroyContext", "eglDestroyImage", "eglDestroySync",
+        "eglGetConfigAttrib", "eglGetConfigs", "eglGetCurrentContext", "eglGetCurrentDisplay",
+        "eglGetCurrentSurface", "eglGetError", "eglGetSyncAttrib", "eglInitialize", "eglMakeCurrent",
+        "eglQueryAPI", "eglQueryContext", "eglQueryString", "eglReleaseTexImage", "eglReleaseThread",
+        "eglSurfaceAttrib", "eglSwapInterval", "eglWaitClient", "eglWaitGL", "eglWaitNative", "eglWaitSync",
+    };
+    return std::ranges::find(core, name) != std::end(core);
+}
+
+Proc egl_proc(const char* symbol);
+
+Proc egl_lookup(const char* symbol, bool importing) {
     std::string_view name(symbol);
     SYMBOL(eglGetDisplay, get_display);
     SYMBOL(eglGetPlatformDisplay, get_platform<EGLAttrib>);
@@ -771,12 +808,24 @@ Proc egl_proc(const char* symbol) {
     }
     SYMBOL(eglGetProcAddress, egl_proc);
     SYMBOL(eglSwapBuffers, swap);
+    // Calling GLVND's eglGetProcAddress here would load EGL vendors even
+    // when a Vulkan client only links EGL and never calls it.
+    if (importing && egl_core_import(name)) {
+        static void* lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+        if (lib) {
+            if (auto addr = dlsym(lib, symbol)) return reinterpret_cast<Proc>(addr);
+        }
+    }
     auto native = eglGetProcAddress(symbol);
     if (native) {
         SYMBOL(eglSwapBuffersWithDamageKHR, swap_damage<true>);
         SYMBOL(eglSwapBuffersWithDamageEXT, swap_damage<false>);
     }
     return native;
+}
+
+Proc egl_proc(const char* symbol) {
+    return egl_lookup(symbol, false);
 }
 
 Proc android(std::string_view name) {
@@ -801,7 +850,7 @@ void* stain_graphics(const char* symbol) {
         static void* lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         return lib ? dlsym(lib, symbol) : nullptr;
     }
-    if (name.starts_with("egl")) return reinterpret_cast<void*>(egl_proc(symbol));
+    if (name.starts_with("egl")) return reinterpret_cast<void*>(egl_lookup(symbol, true));
     // GLVND may produce callable stubs for arbitrary gl-prefixed names
     // (even libc's glob). Only expose actual exports as loader symbols.
     if (name.starts_with("gl") && name.size() > 2 && name[2] >= 'A' && name[2] <= 'Z') {
@@ -815,6 +864,18 @@ void* stain_display(int* width, int* height) {
     if (!screen.window) {
         const char* id = std::getenv("FLATPAK_ID");
         SDL_SetAppMetadata("Stain", nullptr, id && *id ? id : "stain");
+        const char* resolution = SDL_getenv("STAIN_RESOLUTION");
+        // A high-density ARM laptop may otherwise allocate a full panel
+        // of pixels on every fullscreen transition, even at 2x scaling.
+#if defined(__aarch64__)
+        const bool logical = !resolution || std::string_view(resolution) != "native";
+#else
+        const bool logical = resolution && std::string_view(resolution) == "logical";
+#endif
+        // A legacy Wayland override can force 1:1 physical pixels even for a
+        // low-density window. Respect desktop scaling in explicit logical mode.
+        if (logical)
+            SDL_SetHintWithPriority(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "0", SDL_HINT_OVERRIDE);
         // SDL's libdecor path restores a cached size on the first floating
         // configure. Hyprland can send the final workspace size in that event.
         if (hyprland_session() && !SDL_GetHintBoolean(SDL_HINT_VIDEO_WAYLAND_PREFER_LIBDECOR, false))
@@ -828,7 +889,7 @@ void* stain_display(int* width, int* height) {
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_WIDTH_NUMBER, width && *width > 0 ? *width : 1280);
         SDL_SetNumberProperty(props, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, height && *height > 0 ? *height : 720);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_RESIZABLE_BOOLEAN, true);
-        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIGH_PIXEL_DENSITY_BOOLEAN, !logical);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_WAYLAND_CREATE_EGL_WINDOW_BOOLEAN, true);
         SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_VULKAN_BOOLEAN, true);
         screen.window = SDL_CreateWindowWithProperties(props);
@@ -881,8 +942,6 @@ void* stain_display(int* width, int* height) {
         screen.connection_fd = display_fd();
         screen.posted = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
         if (screen.posted >= 0) SDL_AddEventWatch(posted_event, nullptr);
-        if (!SDL_StartTextInput(screen.window))
-            std::fprintf(stderr, "Stain: SDL text input: %s\n", SDL_GetError());
     }
     stain_display_pixels(width, height);
     return &screen;
@@ -963,6 +1022,51 @@ bool stain_pump() {
     bool checked_pointer = false;
     SDL_Event release;
     bool have_release = false;
+    // Route both normal and deferred key edges here, after repeat detection.
+    auto shortcut = [&](const SDL_KeyboardEvent& key) {
+        bool enter = key.scancode == SDL_SCANCODE_RETURN;
+        if (key.windowID != main_id || (!enter && key.scancode != SDL_SCANCODE_F11)) return false;
+        auto& held = enter ? screen.fullscreen_enter : screen.fullscreen_key;
+        // The pressed key owns its release even if Alt was released first.
+        if (held == key.which) {
+            if (key.type == SDL_EVENT_KEY_UP) held.reset();
+            return true;
+        }
+        int mods = key.mod & (SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE);
+        if (held || key.type == SDL_EVENT_KEY_UP || key.repeat ||
+            mods != (enter ? SDL_KMOD_LALT : 0)) return !enter;
+        held = key.which;
+        // A second request before Wayland acknowledges the first can
+        // make SDL wait on the compositor. Never block or auto-retry.
+        bool fullscreen = SDL_GetWindowFlags(screen.window) & SDL_WINDOW_FULLSCREEN;
+        auto now = SDL_GetTicks();
+        if (screen.fullscreen_request && *screen.fullscreen_request != fullscreen &&
+            now < screen.fullscreen_deadline) return true;
+        screen.fullscreen_request.reset();
+        if (SDL_SetWindowFullscreen(screen.window, !fullscreen)) {
+            screen.fullscreen_request = !fullscreen;
+            screen.fullscreen_deadline = now + 2000;
+            checked_size = sync_pixels(main_id);
+        } else
+            std::fprintf(stderr, "Stain: SDL fullscreen: %s\n", SDL_GetError());
+        return true;
+    };
+    auto deliver = [&](const SDL_Event& event) {
+        if ((event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP) &&
+            shortcut(event.key)) return;
+        if ((event.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN && screen.fullscreen_request == true) ||
+            (event.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN && screen.fullscreen_request == false))
+            screen.fullscreen_request.reset();
+        if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_HIDDEN ||
+            event.type == SDL_EVENT_WINDOW_MINIMIZED) {
+            screen.fullscreen_key.reset();
+            screen.fullscreen_enter.reset();
+        } else if (event.type == SDL_EVENT_KEYBOARD_REMOVED) {
+            if (screen.fullscreen_key == event.kdevice.which) screen.fullscreen_key.reset();
+            if (screen.fullscreen_enter == event.kdevice.which) screen.fullscreen_enter.reset();
+        }
+        if (on_event) on_event(event);
+    };
     auto dispatch = [&](SDL_Event& event) {
         profile::add(profile::Stage::Pump);
         // SDL made progress. Keep its socket eligible for the next input burst.
@@ -977,7 +1081,7 @@ bool stain_pump() {
                 up.which == event.key.which && up.windowID == event.key.windowID &&
                 up.scancode == event.key.scancode && up.raw == event.key.raw) {
                 event.key.repeat = true;
-            } else if (on_event) on_event(release);
+            } else deliver(release);
         }
         // Popups have their own size, focus and lifetime.
         bool window = event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST;
@@ -1015,11 +1119,12 @@ bool stain_pump() {
             event.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED) {
             update_refresh_rate();
         }
-        if (event.type == SDL_EVENT_KEY_UP && screen.ready && event.key.timestamp &&
-            event.key.scancode != SDL_SCANCODE_UNKNOWN) {
+        if (event.type == SDL_EVENT_KEY_UP && event.key.timestamp &&
+            event.key.scancode != SDL_SCANCODE_UNKNOWN &&
+            (screen.ready || event.key.scancode == SDL_SCANCODE_F11)) {
             release = event;
             have_release = true;
-        } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && on_event) on_event(event);
+        } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) deliver(event);
         return true;
     };
     SDL_Event event;
@@ -1040,7 +1145,7 @@ bool stain_pump() {
         }
         if (!dispatch(event)) return false;
     }
-    if (have_release && on_event) on_event(release);
+    if (have_release) deliver(release);
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
     auto& pending = screen.viewport.pending;
@@ -1120,6 +1225,9 @@ void stain_display_close() {
     screen.egl_window.clear();
     SDL_DestroyWindow(screen.window);
     screen.cursor_hidden = false;
+    screen.fullscreen_key.reset();
+    screen.fullscreen_enter.reset();
+    screen.fullscreen_request.reset();
     screen.window = nullptr;
     {
         std::lock_guard lock(measured_chain);

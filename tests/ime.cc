@@ -11,6 +11,7 @@ namespace {
 SDL_Surface* surface;
 int updates, edits, position, length, renderer_attempts, borrowed;
 bool direct;
+bool text_active;
 bool fail_update, fail_move;
 int logical_w = 1280, logical_h = 720, popup_y, moves;
 
@@ -47,6 +48,25 @@ jvalue stain_call(JNIEnv*, jobject, const char*, const char*, const char*, const
 
 const char* SDL_GetCurrentVideoDriver() { return "wayland"; }
 SDL_Window* SDL_GetKeyboardFocus() { return reinterpret_cast<SDL_Window*>(&surface); }
+bool SDL_StartTextInput(SDL_Window* win) {
+    assert(!text_active && win == SDL_GetKeyboardFocus());
+    text_active = true;
+    return true;
+}
+bool SDL_StopTextInput(SDL_Window* win) {
+    assert(text_active && win == SDL_GetKeyboardFocus());
+    text_active = false;
+    return true;
+}
+bool SDL_GetWindowSizeInPixels(SDL_Window*, int* w, int* h) {
+    *w = logical_w * 2;
+    *h = logical_h * 2;
+    return true;
+}
+bool SDL_SetTextInputArea(SDL_Window*, const SDL_Rect* area, int) {
+    assert(area->x == 39 && area->w == 174 && area->y == 144);
+    return true;
+}
 bool SDL_GetWindowSize(SDL_Window*, int* w, int* h) {
     *w = logical_w;
     *h = logical_h;
@@ -63,8 +83,11 @@ bool SDL_SetWindowPosition(SDL_Window*, int x, int y) {
     popup_y = y;
     return true;
 }
-SDL_Window* SDL_CreatePopupWindow(SDL_Window*, int x, int y, int w, int h, SDL_WindowFlags) {
-    assert(x == 12 && w == 232 && h == 32);
+SDL_Window* SDL_CreatePopupWindow(SDL_Window*, int x, int y, int w, int h, SDL_WindowFlags flags) {
+    if (flags & SDL_WINDOW_TRANSPARENT)
+        assert(x == 39 && w == 174 && h == 14 && y == 144);
+    else
+        assert(x == 12 && w == 232 && h == 32);
     popup_y = y;
     assert(!surface);
     surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_ARGB8888);
@@ -93,16 +116,21 @@ bool SDL_UpdateWindowSurface(SDL_Window*) {
 }
 
 int main() {
+    SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), "STAIN_IME_INDICATOR");
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_RENDER_DRIVER);
     SDL_UnsetEnvironmentVariable(SDL_GetEnvironment(), SDL_HINT_FRAMEBUFFER_ACCELERATION);
     assert(!stain_ime_active());
     stain_ime_focus(stain_env(), 0, nullptr);
     assert(stain_ime_active());
     stain_ime_present(true);
-    assert(!surface);
+    assert(!surface && text_active);
     insert("abcdefghijklmno\U0001F311");
-    assert(surface && updates == 1 && edits == 1 && position == 17);
+    // A commit updates the engine once, with no second window by default.
+    assert(!surface && !renderer_attempts && !updates && edits == 1 && position == 17);
+
+    assert(SDL_SetHint("STAIN_IME_INDICATOR", "1"));
     key(SDL_SCANCODE_B);
+    assert(surface && updates == 1 && edits == 1 && position == 17);
     key(SDL_SCANCODE_B, false);
     assert(updates == 1 && edits == 1);
 
@@ -119,7 +147,7 @@ int main() {
     assert(updates == 4 && edits == 5 && position == 1);
 
     stain_ime_present(false);
-    assert(!surface);
+    assert(!surface && !text_active);
     fail_update = true;
     stain_ime_present(true);
     assert(surface && updates == 5);
@@ -213,6 +241,7 @@ int main() {
         assert(SDL_ResetHint(hint));
     }
     assert(updates == old_updates + 2);
+    assert(SDL_ResetHint("STAIN_IME_INDICATOR"));
     // Padding in an initial byte array must not reappear after replacing
     // its NUL terminator with the first character typed.
     auto env = stain_env();
@@ -264,14 +293,18 @@ int main() {
         key(code);
     assert(edits == before);
     insert("\u4f60");
-    assert(edits == before + 1 && position == 3 && length == 3);
+    assert(!surface && edits == before + 1 && position == 3 && length == 3);
     key(SDL_SCANCODE_RETURN);
+    assert(!stain_ime_active() && edits == before + 2);
+    // Enter repeats must not submit a newly focused editor.
+    stain_ime_focus(env, 0, nullptr);
+    insert("abc");
     SDL_Event held{};
     held.type = SDL_EVENT_KEY_DOWN;
     held.key.scancode = SDL_SCANCODE_RETURN;
     held.key.repeat = true;
     send(held);
-    assert(edits == before + 2);
+    assert(edits == before + 3 && stain_ime_active());
 
     // Cancellation and a lost focus both end pre-edit without a commit.
     send(preedit);
@@ -338,5 +371,25 @@ int main() {
     }
     stain_ime_blur();
     stain_ime_present(false);
+    assert(!text_active);
+    // A renderer can only tell two equal-length values apart in a known
+    // plain field. The surface remains correctly positioned at 2x density.
+    auto paint = [](const char* value, bool plain) {
+        stain_ime_focus(stain_env(), 1, nullptr, {78, 294.5f, 347, 14, 14, plain});
+        insert(value);
+        assert(surface && text_active);
+        std::string pixels(static_cast<const char*>(surface->pixels), surface->pitch * surface->h);
+        stain_ime_blur();
+        stain_ime_present(true);
+        assert(!surface && !text_active);
+        return pixels;
+    };
+    for (bool gpu : {true, false}) {
+        direct = gpu;
+        auto masked = paint("test", false);
+        assert(masked == paint("else", false));
+        auto plain = paint("test", true);
+        assert(plain != masked && plain != paint("else", true));
+    }
     stain_ime_shutdown();
 }

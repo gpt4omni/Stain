@@ -5,9 +5,10 @@
 union SDL_Event;
 
 // Main thread only. Pass requested dimensions (zero for default), receive
-// render dimensions. Stop rendering and destroy surfaces before close.
+// render dimensions. STAIN_RESOLUTION=logical opts out of high pixel density
+// at creation. Stop rendering and destroy surfaces before close.
 void* stain_display(int* width, int* height);
-// Last nonempty Android render target and native output, each one snapshot.
+// Last nonempty Android render target and SDL output, each one snapshot.
 void stain_display_pixels(int* width, int* height);
 void stain_display_output_pixels(int* width, int* height);
 // Main thread only. Last nonempty window size in SDL coordinates.

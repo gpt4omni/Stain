@@ -32,6 +32,8 @@ bool fail_platform = false;
 int pixel_w = 1280, pixel_h = 720, snapshots = 0, updates = 0;
 int java_w = pixel_w, java_h = pixel_h;
 int input_events = 0;
+bool ime_consumed;
+bool refocus_on_commit;
 void (*dispatch)(const SDL_Event&);
 bool wrong_signature = true;
 bool fail_params = false;
@@ -294,8 +296,11 @@ void sync_text(JNIEnv* env, jclass, jstring s, jint position) {
     assert(env->GetStringLength(s) == 3 && position == 3);
     trace += 'U';
 }
-void commit(JNIEnv*, jclass, jlong, jstring, jboolean, jint) {
+void commit(JNIEnv* env, jclass, jlong id, jstring text, jboolean submit, jint position) {
+    assert(id == 0 && submit && position == 3);
+    check_string(env, text, "abc");
     trace += 'K';
+    if (refocus_on_commit) stain_ime_focus(env, 1, nullptr);
 }
 
 template <class... Args> void unexpected_input(JNIEnv*, jclass, Args...) {
@@ -334,6 +339,55 @@ void test_editor() {
     assert(send() && count == 2 && position == 2);
     stain_ime_blur();
     assert(!send());
+}
+
+void test_keyboard_handoff() {
+    auto key = [](SDL_Scancode scancode, bool down, bool consumed) {
+        SDL_Event e{};
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.scancode = scancode;
+        e.key.down = down;
+        int before = input_events;
+        dispatch(e);
+        assert(input_events == before + 1 && ime_consumed == consumed);
+    };
+    auto type = [] {
+        SDL_Event e{};
+        e.type = SDL_EVENT_TEXT_INPUT;
+        e.text.text = "abc";
+        dispatch(e);
+        assert(ime_consumed);
+    };
+
+    // Even keys released during chat must reach the input adapter. It
+    // remembers which keys were pressed before the editor took focus.
+    key(SDL_SCANCODE_W, true, false);
+    stain_ime_focus(stain_env(), 0, nullptr);
+    key(SDL_SCANCODE_A, true, true);
+    type();
+    key(SDL_SCANCODE_W, false, true);
+    key(SDL_SCANCODE_A, false, true);
+    key(SDL_SCANCODE_RETURN, true, true);
+    // Gameplay resumes in the same batch, before an asynchronous hide.
+    assert(trace == "UK" && !stain_ime_active());
+    key(SDL_SCANCODE_RETURN, false, false);
+    // All four movement keys can arrive in the same SDL batch.
+    for (auto code : {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D})
+        key(code, true, false);
+    for (auto code : {SDL_SCANCODE_A, SDL_SCANCODE_W, SDL_SCANCODE_D, SDL_SCANCODE_S})
+        key(code, false, false);
+
+    // Submitting the first field may synchronously focus another field.
+    stain_ime_focus(stain_env(), 0, nullptr);
+    type();
+    refocus_on_commit = true;
+    key(SDL_SCANCODE_KP_ENTER, true, true);
+    refocus_on_commit = false;
+    key(SDL_SCANCODE_KP_ENTER, false, true);
+    type();
+    assert(trace == "UKUKU");
+    stain_ime_blur();
+    trace.clear();
 }
 
 int start() {
@@ -465,6 +519,17 @@ void test_surface_transitions() {
         assert(trace == "GWBDM" && snapshots == before + 1 && updates == published);
         trace.clear();
     }
+    for (auto mode : {SDL_EVENT_WINDOW_ENTER_FULLSCREEN, SDL_EVENT_WINDOW_LEAVE_FULLSCREEN}) {
+        send(mode);
+        stain_activity_tick();
+        assert(trace == "DM");
+        trace.clear();
+        change_size(mode == SDL_EVENT_WINDOW_ENTER_FULLSCREEN ? 1280 : 1100, 716);
+        send(mode);
+        stain_activity_tick();
+        assert(trace == "GWBDM");
+        trace.clear();
+    }
     // A logical shrink can keep the render extent. Pointer input
     // between expose events must not split their single pending redraw.
     change_size(pixel_w, pixel_h);
@@ -549,6 +614,7 @@ void stain_java_resize(int w, int h) {
 }
 void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const StainDirectInput* direct, bool consumed) {
     assert(self == activity && code == token);
+    ime_consumed = consumed;
     if (e.type == SDL_EVENT_KEYBOARD_REMOVED) assert(e.kdevice.which == 17 && direct && !consumed);
     if (e.type == SDL_EVENT_WINDOW_DESTROYED) trace += 'Q';
     if (e.type > SDL_EVENT_WINDOW_LAST) ++input_events;
@@ -744,6 +810,7 @@ int main() {
     trace.clear();
     test_surface_transitions();
     test_refresh_rates();
+    test_keyboard_handoff();
     stain_ime_focus(stain_env(), 0, nullptr);
     e = {};
     e.type = SDL_EVENT_TEXT_INPUT;

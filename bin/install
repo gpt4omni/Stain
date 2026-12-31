@@ -16,7 +16,8 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[1]
 EXECUTABLES = ("stain", "stain-runtime")
 LEGACY = (*EXECUTABLES, "packages.py")
-PROGRAMS = (*LEGACY, "launcher.py", "launcher.svg", "analyze.py")
+PRE_WEBVIEW = (*LEGACY, "launcher.py", "launcher.svg", "analyze.py")
+PROGRAMS = (*PRE_WEBVIEW, "webview.py")
 RECEIPT = ".stain-install.json"
 
 
@@ -77,13 +78,15 @@ def install_files(parser, prefix, data):
     previous = {}
     if app.is_symlink() or app.exists():
         receipt = app / RECEIPT
+        layouts = ({*LEGACY, RECEIPT}, {*PRE_WEBVIEW, RECEIPT}, {*PROGRAMS, RECEIPT})
         if (app.is_symlink() or not app.is_dir() or receipt.is_symlink()
-                or {p.name for p in app.iterdir()} not in ({*LEGACY, RECEIPT}, {*PROGRAMS, RECEIPT})):
+                or {p.name for p in app.iterdir()} not in layouts):
             parser.error(f"Unrecognized installation at {app}")
         previous = json.loads(receipt.read_text())
         if not isinstance(previous, dict):
             parser.error(f"Invalid receipt at {receipt}")
-    # Older receipts lack stain-meter.desktop. Only create it if the path is free.
+    # Older receipts can lack stain-meter.desktop or webview.py. Only add them
+    # if the corresponding paths are free.
     for path in [*(app / name for name in PROGRAMS), *entries, icon]:
         if path.is_symlink() or (path.exists() and
                 (not path.is_file() or previous.get(path.name) != digest(path))):

@@ -21,7 +21,8 @@ if [[ -z $version || -z $release ]]; then
     echo "Update the Flatpak release metadata to match CMakeLists.txt." >&2
     exit 1
 fi
-if [[ ! -x build/stain || ! -x build/stain-runtime || ! -x build/verify-android/bin/java ||
+if [[ ! -x build/stain || ! -x build/stain-runtime || ! -f build/webview.py ||
+      ! -x build/verify-android/bin/java ||
       ! -f build/verify-android/VerifyApk.class || ! -f build/verify-android/apksig.jar ]]; then
     echo "Run bin/build and bin/build-verifier before packaging Stain." >&2
     exit 1
@@ -37,7 +38,7 @@ bundle=Stain-$version-x86_64.flatpak
 # The native executables are already built. Only the Platform needs to be installed.
 flatpak build-init --arch=x86_64 "$build" "$id" "$platform" "$platform" "$branch"
 install -Dm755 build/{stain,stain-runtime} -t "$app/bin"
-install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} -t "$app/bin"
+install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py,webview.py} -t "$app/bin"
 bin/pack-verifier "$app/bin/verify-android"
 install -Dm644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} -t "$app/share/licenses/stain"
 
@@ -59,9 +60,13 @@ import ssl
 import subprocess
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk
+gi.require_version("Soup", "3.0")
+gi.require_version("WebKit", "6.0")
+from gi.repository import Gtk, Soup, WebKit
 
 packages = runpy.run_path("/app/bin/packages.py")
+viewer = runpy.run_path("/app/bin/webview.py")
+assert viewer["permitted"]("https://www.roblox.com/")
 with packages["verification_runtime"]() as runtime:
     subprocess.run([runtime / "bin/java", "-version"], check=True)
 PY

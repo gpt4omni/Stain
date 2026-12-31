@@ -3,7 +3,7 @@
 For the quick install, see the [README](../README.md#install).
 
 Replace `stain` in these examples with `flatpak run io.github.gpt4omni.Stain`
-or `./Stain-0.5.1-x86_64.AppImage` for the corresponding release package.
+or `./Stain-0.5.2-x86_64.AppImage` for the corresponding release package.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
 ```sh
@@ -38,10 +38,12 @@ then open **Stain** or run `stain` in a terminal.
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
 
-The launch screen saves preferences in `$XDG_CONFIG_HOME/stain/launcher.json`
+The launcher opens in **Split**. Select the gear, pick **Theme**, then
+**Save** to switch to Rift, Afterimage, Draft or Weave. Select **Cancel**
+to discard edits. The launcher saves preferences in `$XDG_CONFIG_HOME/stain/launcher.json`
 (normally `~/.config/stain/launcher.json`). The **Open** button applies
 them on every launch. Direct commands and desktop shortcuts use their own
-arguments. You can pass `--fps N`, `--scale N` and `--arrows camera|game`
+arguments. You can pass `--fps N`, `--scale N`, `--resolution logical|native` and `--arrows camera|game`
 in any order to `play`, `meter`, `profile` or `smoke`. Use each option at most once.
 
 With no valid installation, starting the player triggers a sync. After a
@@ -104,12 +106,29 @@ Stain uses its own keyring entries. The keyring integration test runs on
 a temporary D-Bus session when `dbus-run-session`, `gdbus` and
 `gnome-keyring-daemon` are installed.
 
+## Game pages and servers
+
+Select a game card to open its details. Scroll to **Servers** and select
+**View**. Stain opens web content requested by the player in a separate
+window. Press **Esc** or **Close** to return to Roblox. The list depends
+on the experience and the servers your account can access.
+
+The viewer uses the current sign-in for official Roblox pages. It uses
+a temporary browser session and closes when you sign out or exit Stain.
+For native installs and the AppImage, install the Python bindings for
+Soup 3 and WebKitGTK 2.42 or later (WebKit 6.0 or WebKit2 4.1). Fedora
+provides the [webkitgtk6.0 package](https://packages.fedoraproject.org/pkgs/webkitgtk/webkitgtk6.0/). Stain can
+launch games without the viewer.
+
 ## Keyboard and sound
 
 In a game, hold the interaction key until the prompt completes. Stain
 sends a single press for the duration of a hold and releases held keys
 when the window loses focus or the keyboard disconnects. Text fields still
 use desktop key repeat.
+
+Press **F11** by itself or **Left Alt+Enter** to toggle fullscreen. Allow the desktop to finish
+resizing the window. Avoid forcing fullscreen with desktop shortcuts.
 
 Game audio follows the default desktop output. If a game is quiet, check
 the Roblox volume and the Stain stream in your desktop mixer while the
@@ -163,6 +182,14 @@ presentation settings.
 
 ## Try a lower render resolution
 
+On a high-density Wayland desktop, **Settings → Resolution → Logical**
+uses the desktop window's dimensions as the base resolution. At 2× density,
+a 1280×720 window uses a 1280×720 base instead of 2560×1440. **Native**
+uses full display density. ARM64 defaults to Logical and x86-64 defaults
+to Native. You can override the choice for one launch with
+`stain play --resolution logical` or `stain play --resolution native`.
+
+**Render scale** applies to that base resolution.
 On Wayland, run `stain play --scale 75` or choose **Play at 75% render scale**
 from Stain's desktop menu. Stain keeps the same window size and adjusts
 Android display density so controls keep their apparent size, subject to
@@ -173,13 +200,13 @@ doesn't change the client's frame limit.
 `--scale` accepts a whole percentage from 25 to 100 for one launch.
 Omit it to return to 100%. Scaling requires SDL3 to obtain a viewport from
 a Wayland compositor with `wp_viewporter` support. If you request scaling on
-X11 or Stain cannot set up the scaled surface, it warns and uses native
+X11 or Stain cannot set up the scaled surface, it warns and uses the base
 resolution.
 
 To check scaling from a menu, run `stain meter --scale 75`, then
 `stain report` in another terminal. Look for `sample_current` set to `true`.
 The `render_width` and `render_height` should be roughly 75% of
-`output_width` and `output_height`. Equal dimensions indicate native resolution.
+`output_width` and `output_height`. Equal dimensions indicate 100% render scale.
 After resizing, wait for the new output dimensions and `sample_current` set
 to `true`. The previous dimensions and FPS can remain visible until the
 meter records two frames at the new size.
@@ -258,7 +285,7 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   A menu can use a different graphics API from the game. Check this line
   before comparing profiles. Older profiles omit these counts.
 - Compare `logical_width` and `logical_height` in SDL window units with
-  `output_width` and `output_height` in native pixels to check desktop scaling.
+  `output_width` and `output_height` in base pixels to check desktop scaling.
   `requested_scale_pct` records the launch option. `applied_scale_pct`
   includes fallback to 100%. `render_width` and `render_height` give Stain's
   target in pixels. The game can choose a different internal draw size.

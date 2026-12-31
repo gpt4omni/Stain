@@ -12,19 +12,21 @@ esac
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
 # Strip inherited Stain variables even when an old value is not valid UTF-8.
 export STAIN_BOOT_TRACE=$'\xff' STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
-export STAIN_FPS_TARGET=600 STAIN_ARROW_KEYS=game STAIN_TRACE_FILE=/wrong
-unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_ARROWS EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
+export STAIN_FPS_TARGET=600 STAIN_ARROW_KEYS=game STAIN_RESOLUTION=logical STAIN_TRACE_FILE=/wrong
+unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_ARROWS EXPECTED_RESOLUTION EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
 cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
 cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
 printf 'raise SystemExit(13)\n' > build/packages.py
+printf 'raise AssertionError("unexpected webview")\n' > build/webview.py
 cp packaging/stain.svg build/launcher.svg
 cat >build/launcher.py <<'TEST'
 import pathlib, sys
 assert sys.flags.isolated
 assert sys.argv[1:] == [str(pathlib.Path(__file__).with_name("stain"))]
+assert pathlib.Path(__file__).with_name("webview.py").is_file()
 print("launcher")
 TEST
 cat >build/analyze.py <<'TEST'
@@ -39,6 +41,7 @@ set -eu
 root="$HOME/data with spaces/stain"
 [[ ! -v STAIN_JNI_TRACE && ! -v STAIN_BOOT_TRACE ]]
 [[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
+[[ ${STAIN_RESOLUTION-unset} == "${EXPECTED_RESOLUTION-unset}" ]]
 [[ ${STAIN_FPS_TARGET-unset} == "${EXPECTED_FPS-unset}" ]]
 [[ ${STAIN_ARROW_KEYS-unset} == "${EXPECTED_ARROWS-unset}" ]]
 if [[ -v EXPECTED_TRACE ]]; then
@@ -83,6 +86,7 @@ root="$XDG_DATA_HOME/stain"
 [[ $(./stain --help) == *"stain report game"* ]]
 [[ $(./stain --help) == *"reports persist after exit"* ]]
 [[ $(./stain --help) == *"--scale N"* ]]
+[[ $(./stain --help) == *"--resolution logical|native"* ]]
 [[ $(./stain --help) == *"--arrows camera|game"* ]]
 [[ $(./stain) == launcher && $(./stain launcher) == launcher ]]
 [[ $(./stain analyze before after) == "before after" ]]
@@ -95,6 +99,10 @@ if ./stain smoke --scale 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'stain play --scale 75' message
 if ./stain play --arrows raw 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'camera or game' message
+if ./stain play --resolution auto 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q 'logical or native' message
+if ./stain smoke --resolution logical --resolution native 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q 'Use each option once' message
 if ./stain report game 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No gameplay sample' message
 if ./stain report unknown 2>message; then exit 1; else [[ $? == 2 ]]; fi
@@ -121,6 +129,9 @@ PY
 [[ $(EXPECTED_FPS=4000 ./stain play --fps 4000) == started ]]
 [[ $(EXPECTED_FPS=240 EXPECTED_ARROWS=game EXPECTED_SCALE=75 ./stain play --scale 75 --fps 240 --arrows game) == started ]]
 [[ $(./stain play --arrows camera) == started ]]
+[[ $(EXPECTED_RESOLUTION=native ./stain play --resolution native) == started ]]
+[[ $(EXPECTED_RESOLUTION=logical EXPECTED_SCALE=75 EXPECTED_FPS=240 EXPECTED_ARROWS=game \
+    ./stain play --resolution logical --scale 75 --fps 240 --arrows game) == started ]]
 [[ $(./stain play) == started ]]
 [[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
 [[ $(./stain play --scale 100) == started ]]
@@ -128,7 +139,7 @@ PY
 if ./stain play '1818&something' 2>/dev/null; then exit 1; fi
 
 # A smoke run cannot create or replace player reports.
-EXPECTED_SCALE=50 ./stain smoke --scale 50 >/dev/null
+EXPECTED_SCALE=50 EXPECTED_RESOLUTION=logical ./stain smoke --scale 50 --resolution logical >/dev/null
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
@@ -259,8 +270,9 @@ done
 echo stale >"$root/frames.json"
 if ./stain meter --scale 75 --scale 80 2>message; then exit 1; else [[ $? == 2 ]]; fi
 [[ $(cat "$root/frames.json") == stale ]]
-EXPECTED_SCALE=99 ./stain meter --scale 99 >/dev/null
-EXPECTED_TRACE=1 EXPECTED_FPS=360 EXPECTED_SCALE=75 ./stain profile --fps 360 --scale 75 >/dev/null
+EXPECTED_SCALE=99 EXPECTED_RESOLUTION=logical ./stain meter --scale 99 --resolution logical >/dev/null
+EXPECTED_TRACE=1 EXPECTED_FPS=360 EXPECTED_SCALE=75 EXPECTED_RESOLUTION=logical \
+    ./stain profile --fps 360 --resolution logical --scale 75 >/dev/null
 EXPECTED_TRACE=1 ./stain profile >/dev/null
 [[ $(find "$root/profiles" -name '*.jsonl' | wc -l) == 2 ]]
 [[ $(./stain report) == '{"phase":"menu"}' ]]

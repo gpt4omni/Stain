@@ -117,7 +117,7 @@
  #if defined(__APPLE__) && defined(__aarch64__)
    INFO("[macOS/m1] pthread_jit_write_protect_np(0)");
    pthread_jit_write_protect_np(0);
-@@ -766,36 +802,75 @@
+@@ -766,36 +802,103 @@
      }
      INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
  #else
@@ -170,6 +170,7 @@
 -          auto readsize = read(fd_, buffer, expectedreadsize);
 -          if(readsize != expectedreadsize) {
 -            DL_ERR("couldn't read \"%s\" segment %zd: %s, expectedreadsize=%lld, readsize=%lld, remainingBytes=%lld, file_length=%lld", name_.c_str(), i, strerror(errno), (long long)expectedreadsize, (long long)readsize, (long long)remainingBytes, (long long)file_length);
+-            return false;
 +      } else {
 +        // Preserve the preceding bytes on a shared page. Fresh anonymous pages
 +        // supply zero-filled BSS without faulting in the whole allocation.
@@ -181,25 +182,53 @@
 +          DL_ERR("cannot prepare \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
 +          return false;
 +        }
-+        auto* dest = reinterpret_cast<char*>(seg_start);
-+        size_t done = 0;
-+        while (done < phdr->p_filesz) {
-+          ssize_t n = TEMP_FAILURE_RETRY(
-+              pread64(fd_, dest + done, phdr->p_filesz - done, first + done));
-+          if (n <= 0) {
-+            DL_ERR("cannot read \"%s\" segment %zu: %s", name_.c_str(), i, n ? strerror(errno) : "EOF");
-             return false;
++        // Shared heads and BSS tails only need special handling at their
++        // edges. Keep complete aligned file pages demand-paged, including
++        // executable text. Never flush the instruction cache over that range.
++        auto copy = [&](ElfW(Addr) begin, ElfW(Addr) end) {
++          auto* dest = reinterpret_cast<char*>(begin);
++          size_t done = 0;
++          while (done < end - begin) {
++            ssize_t n = TEMP_FAILURE_RETRY(
++                pread64(fd_, dest + done, end - begin - done, first + (begin - seg_start) + done));
++            if (n <= 0) {
++              DL_ERR("cannot read \"%s\" segment %zu: %s", name_.c_str(), i, n ? strerror(errno) : "EOF");
++              return false;
++            }
++            done += n;
            }
 -          memcpy(dest, buffer, readsize);
 -          dest += readsize;
 -          remainingBytes -= readsize;
-+          done += n;
++          if (done && (prot & PROT_EXEC)) __builtin___clear_cache(dest, dest + done);
++          return true;
++        };
++        const auto lo = PAGE_END(seg_start);
++        const auto hi = PAGE_START(seg_file_end);
++        if (lo < hi && PAGE_OFFSET(first) == PAGE_OFFSET(seg_start)) {
++          if (mmap64(reinterpret_cast<void*>(lo), hi - lo, prot, MAP_FIXED | MAP_PRIVATE,
++                     fd_, first + (lo - seg_start)) == MAP_FAILED) {
++            // A filesystem can support reads without mappings. Keep the
++            // previous copy path for data only. Permission errors and
++            // executable mappings must fail closed.
++            if ((prot & PROT_EXEC) || (errno != ENODEV && errno != EOPNOTSUPP) ||
++                mmap64(reinterpret_cast<void*>(lo), hi - lo, PROT_READ | PROT_WRITE,
++                       MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
++              DL_ERR("cannot map \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
++              return false;
++            }
++            if (!copy(lo, hi)) return false;
++          }
++          if (!copy(seg_start, lo) || !copy(hi, seg_file_end)) return false;
++        } else if (!copy(seg_start, seg_file_end)) {
++          return false;
 +        }
 +        const auto bss_end = std::min(seg_end, seg_page_start + keep);
 +        if (seg_file_end < bss_end) {
-+          memset(dest + done, 0, bss_end - seg_file_end);
++          auto* bss = reinterpret_cast<char*>(seg_file_end);
++          memset(bss, 0, bss_end - seg_file_end);
++          if (prot & PROT_EXEC) __builtin___clear_cache(bss, reinterpret_cast<char*>(bss_end));
 +        }
-+        if (prot & PROT_EXEC) __builtin___clear_cache(dest, reinterpret_cast<char*>(seg_end));
 +        if (mprotect(start, length, prot) != 0 ||
 +            (head_prot != prot && mprotect(start, PAGE_SIZE, head_prot) != 0)) {
 +          DL_ERR("cannot protect \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
@@ -215,7 +244,7 @@
      if (file_length != 0) {
  #if 0
        if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {
-@@ -1033,8 +1108,8 @@
+@@ -1033,8 +1136,8 @@
        continue;
      }
 
@@ -226,7 +255,7 @@
      ssize_t size = seg_page_end - seg_page_start;
 
      ssize_t written = TEMP_FAILURE_RETRY(write(fd, reinterpret_cast<void*>(seg_page_start), size));
-@@ -1096,8 +1171,8 @@
+@@ -1096,8 +1199,8 @@
        continue;
      }
 

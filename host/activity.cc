@@ -10,6 +10,7 @@
 #include "loader.h"
 #include "looper.h"
 #include "session.h"
+#include "webview.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -362,8 +363,6 @@ void event(const SDL_Event& e) {
                 if (app.resumed) set_focus(stain_display_focused());
             }
             [[fallthrough]];
-        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
-        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
         case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
             app.surface_events |= RefreshSurface;
@@ -378,6 +377,10 @@ void event(const SDL_Event& e) {
                     app.surface_events |= RefreshSurface | PixelsChanged;
             }
             break;
+        // Mode changes and pixel changes can arrive in separate batches.
+        // Redraw immediately, but only rebuild the layout for new pixels.
+        case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+        case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
         case SDL_EVENT_WINDOW_EXPOSED:
             app.surface_events |= Redraw;
             break;
@@ -518,6 +521,7 @@ void stain_activity_tick() {
     if ((events & EngineReady) && !app.ready) {
         app.ready = true;
         stain_display_client_ready(true);
+        stain::web::ready(app.env, app.handle);
         // Initial layout can settle before the renderer starts listening.
         app.surface_events |= RefreshSurface;
     }
@@ -546,6 +550,7 @@ void stain_activity_tick() {
     if (app.ready) {
         stain::profile::Scope session_time(stain::profile::Stage::Session);
         stain::session::poll(app.env);
+        stain::web::poll(app.env);
     }
 }
 

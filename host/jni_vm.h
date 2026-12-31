@@ -10,9 +10,9 @@ JNIEnv* stain_env();  // Attaches the calling thread.
 jobject stain_object(const char* slash_class);
 const char* stain_class(jobject object);
 
-// Primitive-field snapshots returned directly to JNI callers. The VM
-// retires these once the last local and global references are released.
-// Do not use for objects stored in other Java fields or arrays.
+// Snapshots and JNI New*Array results start with a local reference. Fields
+// and object array slots hold references until replaced or retired. Avoid
+// reference cycles because the VM has no tracing garbage collector.
 jobject stain_local_object(const char* slash_class);
 // A float[] snapshot for synchronous native calls. Delete the local ref
 // after the call. Globals and borrowed array elements pin its storage.
@@ -28,7 +28,7 @@ void* stain_native(const char* slash_class, const char* name, const char* signat
 jvalue stain_call(JNIEnv*, jobject receiver, const char* slash_class,
                   const char* name, const char* signature, const jvalue* args);
 
-// Drop the host's temporary string. Explicit local copies, global references
+// Drop the host's temporary string. Local copies, stored references, globals
 // and borrowed character buffers keep it alive until their matching releases.
 void stain_release_string(jstring value);
 

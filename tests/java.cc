@@ -759,6 +759,23 @@ void check_keyboard(jobject helper) {
     assert(type() && edited == 0);
     env->CallStaticVoidMethod(gl, env->GetStaticMethodID(gl, "hideKeyboard", "()V"));
     assert(!type());
+    auto info_type = env->FindClass("com/roblox/engine/jni/model/NativeTextBoxInfo");
+    for (auto signature : {"(FFFFFZIIIIIIZZ)V", "(FFFFFZIIIIIIZZZ)V", "(FFFFFZIIIIIIZZZFFFF)V"}) {
+        auto constructor = env->GetMethodID(info_type, "<init>", signature);
+        for (float width : {347.f, 0.f}) {
+            jvalue args[19]{};
+            args[0].f = 78;
+            args[1].f = 294.5f;
+            args[2].f = width;
+            args[3].f = width ? 14 : 0;
+            args[4].f = 14;
+            auto info = env->NewObjectA(info_type, constructor, args);
+            env->CallVoidMethod(helper, method(helper, "gameActivity_showKeyboard", show),
+                                jlong(123), JNI_TRUE, initial, info);
+            assert(stain_ime_active() == (width > 0));
+            env->DeleteLocalRef(info);
+        }
+    }
 }
 
 void check_join_clock() {
@@ -805,9 +822,13 @@ void check_callbacks(jobject activity) {
     assert(stain_frame_state().phase == Phase::Menu);
     auto manager = call(activity, "getWindowManager", "()Landroid/view/WindowManager;");
     auto window = [&] { call(manager, "getMaximumWindowMetrics", "()Landroid/view/WindowMetrics;"); };
+    stain_ime_focus(env, 4, nullptr);
     start();
+    assert(!stain_ime_active());
     window();
+    stain_ime_focus(env, 9, nullptr);
     stop();
+    assert(!stain_ime_active());
     assert(!stain_frame_state().flags && !stain::join::snapshot().duration_ms);
     stain::join::enabled = true;
     // A menu load can overlap a join or a return to the app. Neither
