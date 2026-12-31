@@ -61,6 +61,14 @@ chmod +x Stain-0.5.1-x86_64.AppImage
 Use a desktop with glibc 2.38+, Python 3.11+, PyGObject and GTK 4.
 If FUSE is unavailable, run `./Stain-0.5.1-x86_64.AppImage --appimage-extract-and-run`.
 
+### ARM64 · experimental
+
+[Download the ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.1-arm64.1/Stain-0.5.1-aarch64.AppImage)
+for Linux systems with 4 KiB or 16 KiB pages. This separate build was
+cross-compiled and hasn't been run on ARM hardware. Check the
+[compatibility notes](https://github.com/gpt4omni/Stain/releases/tag/v0.5.1-arm64.1)
+before installing.
+
 ## Play
 
 - **Frame rate** — Keep the in-game limit or choose a target up to 4,000 FPS in **Settings**. Stain remembers your choice.
