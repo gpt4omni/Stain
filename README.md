@@ -61,13 +61,15 @@ chmod +x Stain-0.5.1-x86_64.AppImage
 Use a desktop with glibc 2.38+, Python 3.11+, PyGObject and GTK 4.
 If FUSE is unavailable, run `./Stain-0.5.1-x86_64.AppImage --appimage-extract-and-run`.
 
-### ARM64 · experimental
+### ARM64 and Fedora Asahi Remix · experimental
 
-[Download the ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.1-arm64.1/Stain-0.5.1-aarch64.AppImage)
-for Linux systems with 4 KiB or 16 KiB pages. This separate build was
-cross-compiled and hasn't been run on ARM hardware. Check the
-[compatibility notes](https://github.com/gpt4omni/Stain/releases/tag/v0.5.1-arm64.1)
-before installing.
+[ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.1-arm64.2/Stain-0.5.1-aarch64.AppImage)
+ · [Archive without FUSE](https://github.com/gpt4omni/Stain/releases/download/v0.5.1-arm64.2/Stain-0.5.1-aarch64.tar.gz)
+ · [Setup and compatibility](https://github.com/gpt4omni/Stain/blob/v0.5.1-arm64.2/docs/arm64.md)
+
+Build 2 targets Linux ARM64 with 4 KiB or 16 KiB pages, including Fedora
+Asahi Remix on supported Macs. Run `doctor --system` before the first
+download. We have yet to verify gameplay on Apple Silicon.
 
 ## Play
 
