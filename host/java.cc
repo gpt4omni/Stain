@@ -796,6 +796,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     if (type == "android/os/Build") {
         if (name == "CPU_ABI") return fixed(stain::android::abi);
+        if (name == "CPU_ABI2") return fixed(""); // A single supported ABI has no secondary name.
         if (name == "MODEL" || name == "DEVICE") return fixed(stain::android::device);
         if (name == "BRAND" || name == "MANUFACTURER" || name == "PRODUCT") return fixed("Stain");
         if (name == "SUPPORTED_ABIS" || name == "SUPPORTED_64_BIT_ABIS")

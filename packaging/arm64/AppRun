@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+entry=$(readlink -f -- "$0")
+usr=${entry%/*}/usr
+if [ "$#" -ne 2 ] || [ "$1" != doctor ] || [ "$2" != --system ]; then
+    exec "$usr/bin/stain" "$@"
+fi
+
+# This check also works before any Android package has been installed.
+arch=$(uname -m)
+page=$(getconf PAGESIZE)
+printf 'Architecture: %s\nPage size: %s bytes\n' "$arch" "$page"
+case "$arch/$page" in
+    aarch64/4096|aarch64/16384) ;;
+    *) echo 'This build targets aarch64 with 4096 or 16384 byte pages.' >&2; exit 1 ;;
+esac
+
+# Mirror the stain-runtime wrapper. glibc --list never enters the player.
+# Version errors can appear on stderr even when --list exits successfully.
+loader=/lib/ld-linux-aarch64.so.1
+if ! diag=$(LD_LIBRARY_PATH="\$ORIGIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    "$loader" --list "$usr/lib/stain/stain-runtime" 2>&1 >/dev/null) || [ -n "$diag" ]; then
+    printf 'Runtime library check failed.\n%s\n' "$diag" >&2
+    exit 1
+fi
+echo 'Runtime libraries resolved.'
+
+# Match the isolated interpreter in the Blood launcher. Keep GTK offline,
+# even when this is run inside a live desktop session.
+if ! /usr/bin/python3 -IBc 'import sys
+sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    echo 'Stain requires /usr/bin/python3 version 3.11 or newer.' >&2
+    exit 1
+fi
+if DISPLAY= WAYLAND_DISPLAY= GDK_BACKEND=none /usr/bin/python3 -IBc 'import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gtk, Gdk, GLib' 2>/dev/null; then
+    echo 'GTK 4 and PyGObject are available.'
+else
+    echo 'The graphical launcher needs GTK 4 and PyGObject. On Fedora install gtk4 and python3-gobject.' >&2
+    echo 'You can also pass play to skip the graphical launcher.' >&2
+fi

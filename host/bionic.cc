@@ -20,6 +20,7 @@
 #include <semaphore.h>
 #include <signal.h>
 #include <string_view>
+#include <sys/auxv.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -608,6 +609,10 @@ void* stain_bionic(const char* name) {
     MAP(android_set_abort_message, abort_message);
     MAP(__assert, android_assert);
     MAP(sysconf, android_sysconf);
+    MAP(getpagesize, getpagesize);
+    MAP(getauxval, getauxval);
+    // AArch64 glibc supplies this via libc_nonshared.a, outside dlsym's reach.
+    MAP(pthread_atfork, pthread_atfork);
     MAP(mallinfo, mallinfo2);
 
 #if defined(__aarch64__)

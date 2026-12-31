@@ -640,9 +640,30 @@ void check_fixed_strings(jobject activity) {
         auto get = env->GetStaticMethodID(locale, name, "()Ljava/lang/String;");
         check([&] { return env->CallStaticObjectMethod(locale, get); }, "en_US");
     }
+#if defined(__aarch64__)
+    constexpr auto device = "Linux aarch64", arch = "aarch64", abi = "arm64-v8a";
+#else
+    constexpr auto device = "Linux x86_64", arch = "x86_64", abi = "x86_64";
+#endif
     auto build = env->FindClass("android/os/Build");
     auto model = env->GetStaticFieldID(build, "MODEL", "Ljava/lang/String;");
-    check([&] { return env->GetStaticObjectField(build, model); }, "Linux x86_64");
+    check([&] { return env->GetStaticObjectField(build, model); }, device);
+    auto cpu = env->GetStaticFieldID(build, "CPU_ABI", "Ljava/lang/String;");
+    check([&] { return env->GetStaticObjectField(build, cpu); }, abi);
+    auto secondary = env->GetStaticFieldID(build, "CPU_ABI2", "Ljava/lang/String;");
+    check([&] { return env->GetStaticObjectField(build, secondary); }, "");
+    for (auto name : {"SUPPORTED_ABIS", "SUPPORTED_64_BIT_ABIS", "SUPPORTED_32_BIT_ABIS"}) {
+        auto id = env->GetStaticFieldID(build, name, "[Ljava/lang/String;");
+        auto list = static_cast<jobjectArray>(env->GetStaticObjectField(build, id));
+        const bool empty = !std::strcmp(name, "SUPPORTED_32_BIT_ABIS");
+        assert(list && env->GetArrayLength(list) == (empty ? 0 : 1));
+        if (!empty) assert(text(env->GetObjectArrayElement(list, 0)) == abi);
+    }
+    auto system = env->FindClass("java/lang/System");
+    auto get = env->GetStaticMethodID(system, "getProperty", "(Ljava/lang/String;)Ljava/lang/String;");
+    auto key = env->NewStringUTF("os.arch");
+    check([&] { return env->CallStaticObjectMethod(system, get, key); }, arch);
+    stain_release_string(key);
 }
 
 void check_android_version() {

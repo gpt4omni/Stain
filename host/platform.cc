@@ -295,6 +295,9 @@ void* stain_resolve(const char*,const char* name){
 }
 void stain_exports(){
     stain_audio_exports(stain_provide);
+    // Guest dlsym only sees registered symbols and direct ELF imports.
+    for (auto name : {"sysconf", "getpagesize", "getauxval"})
+        stain_provide("libc.so", name, stain_bionic(name));
     for (auto name:{"vkGetInstanceProcAddr","vkGetDeviceProcAddr","vkCreateInstance",
             "vkEnumerateInstanceExtensionProperties","vkEnumerateInstanceLayerProperties",
             "vkEnumerateInstanceVersion"}) stain_provide("libvulkan.so",name,stain_graphics(name));

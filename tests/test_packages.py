@@ -41,7 +41,7 @@ def http_body(data, expected=None):
 
 
 # Synthetic data for checking the copy and ABI paths, never executed.
-HEADER = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00\x3e\x00"
+HEADER = b"\x7fELF\x02\x01" + bytes(10) + b"\x03\x00" + pkg.ELF_MACHINE.to_bytes(2, "little")
 
 
 class Packages(unittest.TestCase):
@@ -57,9 +57,9 @@ class Packages(unittest.TestCase):
         with zipfile.ZipFile(self.base, "w") as z:
             z.writestr("assets/example", "sample")
         with zipfile.ZipFile(self.split, "w") as z:
-            z.writestr("lib/x86_64/libroblox.so", HEADER)
-            z.writestr("lib/x86_64/libunused.so", HEADER)
-            z.writestr("lib/x86_64/../../outside.so", b"ignored")
+            z.writestr(pkg.ENGINE_ENTRY, HEADER)
+            z.writestr(f"lib/{pkg.ABI}/libunused.so", HEADER)
+            z.writestr(f"lib/{pkg.ABI}/../../outside.so", b"ignored")
 
     def install(self, *files):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -181,7 +181,7 @@ class Packages(unittest.TestCase):
             self.assertEqual(pkg.verify(self.base), (42, "2.3", pkg.SIGNERS))
             self.assertEqual(run.call_args.args[0][0], self.folder / "bin/java")
             self.assertEqual(run.call_args.kwargs["cwd"], self.folder)
-            run.return_value.stdout = response(version="", split="config.x86_64")
+            run.return_value.stdout = response(version="", split=pkg.SPLIT_ID)
             self.assertEqual(pkg.verify(self.split, True), (42, "", pkg.SIGNERS))
             for invalid in (response(certs=""), response(certs=pins + "," + "a"*64),
                             response(name="com.other"), response(version=""), response(split="other"),
@@ -201,7 +201,7 @@ class Packages(unittest.TestCase):
         self.assertEqual(self.current.readlink(), Path("builds/42"))
         self.assertEqual((self.current / "libroblox.so").read_bytes(), HEADER)
         self.assertEqual({p.name for p in self.current.iterdir()},
-                         {"base.apk", "split_config.x86_64.apk", "libroblox.so", "verified.txt",
+                         {"base.apk", pkg.SPLIT, "libroblox.so", "verified.txt",
                           "resources", "version.txt", "deflated.bin"})
         self.assertEqual((self.current / "version.txt").read_text(), "2.3.4\n")
         self.assertEqual((self.current / "deflated.bin").stat().st_size, 0)
@@ -220,7 +220,7 @@ class Packages(unittest.TestCase):
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_combined_and_sync(self, check):
         with zipfile.ZipFile(self.base, "a") as z:
-            z.writestr("lib/x86_64/libroblox.so", HEADER)
+            z.writestr(pkg.ENGINE_ENTRY, HEADER)
         with patch.object(pkg, "fetch", side_effect=[io.BytesIO(listing()), self.base.open("rb")]):
             self.install()
         self.assertEqual((self.current / pkg.SPLIT).readlink(), Path(pkg.BASE))
@@ -241,7 +241,7 @@ class Packages(unittest.TestCase):
         self.root.mkdir()
         self.current.symlink_to("builds/42")
         with zipfile.ZipFile(self.base, "a") as z:
-            z.writestr("lib/x86_64/libroblox.so", HEADER)
+            z.writestr(pkg.ENGINE_ENTRY, HEADER)
         with patch.object(pkg, "fetch", return_value=io.BytesIO(listing(41))) as fetch:
             with self.assertRaisesRegex(pkg.Error, "older than installed"):
                 self.install()
@@ -397,7 +397,7 @@ class Packages(unittest.TestCase):
         with self.assertRaisesRegex(pkg.Error, "Missing"):
             self.install(self.base)
         with zipfile.ZipFile(self.base, "a") as z:
-            z.writestr("lib/x86_64/libroblox.so", b"wrong ABI")
+            z.writestr(pkg.ENGINE_ENTRY, b"wrong ABI")
         with self.assertRaisesRegex(pkg.Error, "shared library"):
             self.install(self.base)
         self.assertFalse(self.current.is_symlink())

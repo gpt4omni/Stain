@@ -1,1 +1,2 @@
-LIBC { global: *; };
+/* Keep android_* imports unversioned to exercise NDK provider lookup. */
+LIBC { global: dl*; s*; };

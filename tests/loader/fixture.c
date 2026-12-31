@@ -6,6 +6,8 @@ int AFixtureValue(void) { abort(); }
 void* dlopen(const char* path, int flags) { abort(); }
 void* dlsym(void* library, const char* name) { abort(); }
 int dlclose(void* library) { abort(); }
+int android_get_application_target_sdk_version(void) { abort(); }
+void* android_dlopen_ext(const char* path, int flags, const void* ext) { abort(); }
 #elif defined(FIXTURE_m)
 double sqrt(double x) { abort(); }
 #elif defined(FIXTURE_c)

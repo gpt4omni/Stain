@@ -38,7 +38,77 @@
    int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
    if (align == PAGE_SIZE) {
      void* mmap_ptr = mmap(nullptr, size, prot, mmap_flags, -1, 0);
-@@ -650,6 +649,8 @@
+@@ -600,19 +599,53 @@
+ #endif
+ }
+
++// A 4 KiB ELF can place the end of .text and the start of .data in the
++// same host page. Slide the entire image in 4 KiB steps, respecting ELF
++// alignment and keeping every pair of relative addresses unchanged.
++static bool FitsHostPages(const ElfW(Phdr)* table, size_t count, size_t padding,
++                          ElfW(Addr)* min_vaddr, size_t* load_size) {
++  ElfW(Addr) end = 0, writable_end = 0, executable_end = 0;
++  for (size_t i = 0; i < count; ++i) {
++    const auto& ph = table[i];
++    if (ph.p_type != PT_LOAD && ph.p_type != PT_TLS) continue;
++    if (ph.p_align > 1 && padding % ph.p_align != 0) return false;
++    if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
++    const auto start = ph.p_vaddr + padding;
++    if (start < ph.p_vaddr || start < end || ph.p_memsz > UINTPTR_MAX - start) return false;
++    if (end == 0) *min_vaddr = PAGE_START(start);
++    end = start + ph.p_memsz;
++    if (ph.p_flags & PF_W) writable_end = end;
++    if (ph.p_flags & PF_X) executable_end = end;
++    // Keep both ends across intervening read-only segments on the same page.
++    if (PAGE_START(start) < std::min(writable_end, executable_end)) return false;
++  }
++  if (end == 0 || PAGE_END(end) < end) return false;
++  *load_size = PAGE_END(end) - *min_vaddr;
++  return true;
++}
++
+ // Reserve a virtual address range big enough to hold all loadable
+ // segments of a program header table. This is done by creating a
+ // private anonymous mmap() with PROT_NONE.
+ bool ElfReader::ReserveAddressSpace(address_space_params* address_space) {
+   void* writeableAfterExec;
+   ElfW(Addr) min_vaddr;
+-  load_size_ = phdr_table_get_load_size(phdr_table_, phdr_num_, &min_vaddr, nullptr, &writeableAfterExec);
+-  if (load_size_ == 0) {
+-    DL_ERR("\"%s\" has no loadable segments", name_.c_str());
+-    return false;
++  size_t padding = 0;
++  if (PAGE_SIZE > 4096) {
++    while (!FitsHostPages(phdr_table_, phdr_num_, padding, &min_vaddr, &load_size_)) {
++      padding += 4096;
++      if (padding >= PAGE_SIZE) {
++        DL_ERR("\"%s\" has no valid W^X layout for %zu-byte pages", name_.c_str(), PAGE_SIZE);
++        return false;
++      }
++    }
++  } else {
++    load_size_ = phdr_table_get_load_size(phdr_table_, phdr_num_, &min_vaddr, nullptr, &writeableAfterExec);
++    if (load_size_ == 0) {
++      DL_ERR("\"%s\" has no loadable segments", name_.c_str());
++      return false;
++    }
+   }
+-
+-  uint8_t* addr = reinterpret_cast<uint8_t*>(min_vaddr);
+   void* start;
+
+   if (load_size_ > address_space->reserved_size) {
+@@ -636,7 +669,8 @@
+   }
+
+   load_start_ = start;
+-  load_bias_ = reinterpret_cast<uint8_t*>(start) - addr;
++  // Keep the reservation page-aligned for munmap, including the leading padding.
++  load_bias_ = reinterpret_cast<ElfW(Addr)>(start) - min_vaddr + padding;
+ #if defined(__APPLE__) && defined(__aarch64__)
+   INFO("[ Reserved Memory before extra align ] load_start_=%p load_bias_=%p", load_start_, load_bias_);
+   if(writeableAfterExec) {
+@@ -650,6 +684,8 @@
  }
 
  bool ElfReader::LoadSegments() {
@@ -47,7 +117,7 @@
  #if defined(__APPLE__) && defined(__aarch64__)
    INFO("[macOS/m1] pthread_jit_write_protect_np(0)");
    pthread_jit_write_protect_np(0);
-@@ -766,36 +767,75 @@
+@@ -766,36 +802,75 @@
      }
      INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
  #else
@@ -145,3 +215,25 @@
      if (file_length != 0) {
  #if 0
        if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {
+@@ -1033,8 +1108,8 @@
+       continue;
+     }
+
+-    ElfW(Addr) seg_page_start = PAGE_START(phdr->p_vaddr) + load_bias;
+-    ElfW(Addr) seg_page_end   = PAGE_END(phdr->p_vaddr + phdr->p_memsz) + load_bias;
++    ElfW(Addr) seg_page_start = PAGE_START(phdr->p_vaddr + load_bias);
++    ElfW(Addr) seg_page_end   = PAGE_END(phdr->p_vaddr + phdr->p_memsz + load_bias);
+     ssize_t size = seg_page_end - seg_page_start;
+
+     ssize_t written = TEMP_FAILURE_RETRY(write(fd, reinterpret_cast<void*>(seg_page_start), size));
+@@ -1096,8 +1171,8 @@
+       continue;
+     }
+
+-    ElfW(Addr) seg_page_start = PAGE_START(phdr->p_vaddr) + load_bias;
+-    ElfW(Addr) seg_page_end   = PAGE_END(phdr->p_vaddr + phdr->p_memsz) + load_bias;
++    ElfW(Addr) seg_page_start = PAGE_START(phdr->p_vaddr + load_bias);
++    ElfW(Addr) seg_page_end   = PAGE_END(phdr->p_vaddr + phdr->p_memsz + load_bias);
+
+     char* file_base = static_cast<char*>(temp_mapping) + *file_offset;
+     char* mem_base = reinterpret_cast<char*>(seg_page_start);

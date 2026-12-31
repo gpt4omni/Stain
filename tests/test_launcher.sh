@@ -4,6 +4,11 @@ set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
+case $(uname -m) in
+    aarch64|arm64) export PACKAGE_SUFFIX=-arm64 ;;
+    x86_64|amd64) export PACKAGE_SUFFIX= ;;
+    *) echo "Unsupported test host" >&2; exit 1 ;;
+esac
 export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
 # Strip inherited Stain variables even when an old value is not valid UTF-8.
 export STAIN_BOOT_TRACE=$'\xff' STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
@@ -44,10 +49,10 @@ else
     [[ ! -v STAIN_TRACE_FILE ]]
 fi
 if [[ $1 == --assets ]]; then
-    [[ $2 == "$root/packages/builds/123/base.apk" ]]
+    [[ $2 == "$root/packages$PACKAGE_SUFFIX/builds/123/base.apk" ]]
     exit 0
 fi
-[[ $1 == "--package" && $2 == "$root/packages/builds/123" && $3 == "--profile" ]]
+[[ $1 == "--package" && $2 == "$root/packages$PACKAGE_SUFFIX/builds/123" && $3 == "--profile" ]]
 if [[ ${5:-} == "--smoke" ]]; then
     [[ $# == 5 && $4 == "$root/smoke" && -d $4 ]]
     xdg="$4/xdg"
@@ -94,11 +99,11 @@ if ./stain report game 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No gameplay sample' message
 if ./stain report unknown 2>message; then exit 1; else [[ $? == 2 ]]; fi
 [[ ! -e $root ]]
-packages="$root/packages"
+packages="$root/packages$PACKAGE_SUFFIX"
 dir="$packages/builds/123"
 mkdir -p "$dir"
 ln -s builds/123 "$packages/current"
-date +%s%N | tr -d '\n' >"$root/last-check"
+date +%s%N | tr -d '\n' >"$root/last-check$PACKAGE_SUFFIX"
 echo example >"$dir/base.apk"
 echo example >"$dir/libroblox.so"
 if ./stain doctor >/dev/null; then exit 1; fi

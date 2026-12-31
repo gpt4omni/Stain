@@ -13,6 +13,8 @@ foreach(lang C CXX ASM)
  set(CMAKE_${lang}_COMPILER_TARGET aarch64-linux-gnu)
  set(CMAKE_${lang}_FLAGS_INIT "--gcc-toolchain=${CMAKE_SYSROOT}/usr")
 endforeach()
+# Keep host flags and cached CMake settings from raising the Armv8-A baseline.
+add_compile_options(-mcpu=generic -march=armv8-a)
 set(CMAKE_AR /usr/bin/llvm-ar)
 set(CMAKE_RANLIB /usr/bin/llvm-ranlib)
 set(CMAKE_STRIP /usr/bin/llvm-strip)

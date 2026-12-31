@@ -102,7 +102,8 @@ class Launcher(unittest.TestCase):
     def test_missing_or_incomplete_package_shows_install_progress(self):
         with patch.dict(os.environ, XDG_DATA_HOME=str(self.home)):
             self.assertTrue(launcher.needs_download())
-            current = self.home / "stain/packages/current"
+            packages = "packages-arm64" if os.uname().machine.lower() in ("aarch64", "arm64") else "packages"
+            current = self.home / "stain" / packages / "current"
             current.parent.mkdir(parents=True)
             current.symlink_to("builds/123")
             self.assertTrue(launcher.needs_download())

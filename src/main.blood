@@ -4,9 +4,17 @@ extern service Linux {
     fn mask(mode: u32) -> u32 = "umask"
 }
 
-priv fn help() -> str {
+priv fn package_suffix(cpu: std.os.CpuArch) -> str {
+    match cpu {
+        .Aarch64 => "-arm64",
+        .X86_64 => "",
+    }
+}
+
+priv fn help(cpu: std.os.CpuArch) -> str {
+    let platform = if cpu is .Aarch64 { "ARM64" } else { "x86-64" }
     """
-Stain 0.5.1 · Roblox for Linux x86-64
+Stain 0.5.1 · Roblox for Linux $platform
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain meter [options]         Start Roblox and record frame statistics
@@ -15,7 +23,7 @@ Stain 0.5.1 · Roblox for Linux x86-64
   stain report                  Print the latest meter sample as JSON
   stain report game             Print the latest loaded game's frame sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
-  stain sync                    Check APKPure for a signed x86-64 update
+  stain sync                    Check APKPure for a signed $platform update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
   stain smoke [options]         Run a separate 15-second startup test
@@ -290,18 +298,23 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
 priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
+    // Match the host architecture used by packages.py and launcher.py.
+    let .Some(cpu) = std.os.host_arch_raw() else {
+        std.sys.Stdio.eprintln("Stain requires x86-64 or ARM64.")
+        return 1
+    }
     if !valid(args) {
         if args.contains("--scale") || args.contains("--fps") || args.contains("--arrows") {
             std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 4000.")
             std.sys.Stdio.eprintln("--arrows takes camera or game. Try stain play --scale 75 --fps 240 --arrows game.")
         } else {
-            std.sys.Stdio.eprintln(help())
+            std.sys.Stdio.eprintln(help(cpu))
         }
         return 2
     }
     let command = args[0]
     if command == "help" || command == "--help" {
-        std.sys.Stdio.write_out(help())?
+        std.sys.Stdio.write_out(help(cpu))?
         std.sys.Stdio.write_out("\n")?
         return 0
     }
@@ -321,7 +334,8 @@ priv fn run(args: Vec<str>) -> u8
         for i in 1..args.len() { argv.push(args[i].clone()) }
         return execute(argv, std.sys.Env.snapshot())
     }
-    let packages = "$root/packages"
+    let suffix = package_suffix(cpu)
+    let packages = "$root/packages$suffix"
     let helper = "$dir/packages.py"
     if command == "report" {
         let gameplay = args.len() == 2
@@ -355,7 +369,7 @@ priv fn run(args: Vec<str>) -> u8
     }
     std.sys.Fs.make_dir_all(root)?
     let now = std.sys.Clock.wall().ns
-    let stamp = "$root/last-check"
+    let stamp = "$root/last-check$suffix"
     let manual = command == "sync" || command == "import"
     let last = std.num.parse_i64(std.sys.Fs.read_text(stamp) ?? "") ?? 0
     let due = last < 0 || last > now || now - last >= 86400000000000

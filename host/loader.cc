@@ -54,7 +54,8 @@ const char* ndk_library(std::string_view name) {
     if (name.starts_with("vk")) return "libvulkan.so";
     if (name.starts_with("SL_") || name.starts_with("slCreate")) return "libOpenSLES.so";
     if (name.starts_with("XA_") || name.starts_with("xaCreate")) return "libOpenMAXAL.so";
-    if (name.starts_with("dl")) return "libdl.so";
+    if (name.starts_with("dl") || name == "android_dlopen_ext" ||
+        name == "android_get_application_target_sdk_version") return "libdl.so";
     return "libc.so";
 }
 

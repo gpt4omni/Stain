@@ -26,11 +26,6 @@ for module in src runtime surface meter depot; do
     mkdir "$module"
     cp "$root/$module"/*.blood "$module/"
 done
-# Keep the architecture-specific payload separate from an existing x86-64 install.
-sed -i -e 's/Roblox for Linux x86-64/Roblox for Linux ARM64/' \
-       -e 's/signed x86-64 update/signed ARM64 update/' \
-       -e 's|"\$root/packages"|"$root/packages-arm64"|' src/main.blood
-grep -Fq '"$root/packages-arm64"' src/main.blood || { echo "Missing ARM64 package isolation" >&2; exit 1; }
 
 # Blood passes the target triple. Only the executable link needs the target
 # startup objects, glibc and GCC support libraries from the sysroot.

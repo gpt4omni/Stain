@@ -15,14 +15,17 @@ bin=$app/usr/bin
 lib=$app/usr/lib/stain
 docs=$app/usr/share/doc/stain
 mkdir -p "$bin" "$lib" "$docs" "$app/usr/share/applications"
-install -m755 packaging/appimage/AppRun "$app/"
+install -m755 packaging/arm64/AppRun "$app/"
 install -m755 "$work/blood/stain" packaging/appimage/stain-runtime "$bin/"
 install -m644 tools/{launcher,packages,analyze}.py packaging/launcher.svg "$bin/"
 cp -a "$work/java/verify-android" "$bin/"
 install -m755 "$work/stain-runtime" "$lib/"
 touch -r "$lib/stain-runtime" "$bin/stain-runtime"
-for library in libSDL3.so.0 libelf.so.1 libdeflate.so.0 libzip.so.5 libbz2.so.1.0 \
-               libjson-c.so.5 libgcc_s.so.1 libstdc++.so.6 libsecret-1.so.0; do
+# Mesa and LLVM share the player process. Resolve libstdc++, libgcc_s and
+# libelf from the host to match its graphics drivers.
+# The pinned libzip needs libcrypto.so.3, while Fedora 45 ships .so.4.
+for library in libSDL3.so.0 libdeflate.so.0 libzip.so.5 libbz2.so.1.0 \
+               libjson-c.so.5 libsecret-1.so.0 libcrypto.so.3; do
     install -m755 "$sys/lib/aarch64-linux-gnu/$library" "$lib/$library"
 done
 llvm-strip "$lib/libSDL3.so.0"
@@ -30,7 +33,7 @@ ln -s libbz2.so.1.0 "$lib/libbz2.so.1"
 install -m644 LICENSE host/{NOTICE,THIRD-PARTY-NOTICES.md} "$docs/"
 install -m644 packaging/arm64/SOURCES.md packaging/arm64/debian-trixie.sha256 "$docs/"
 install -m644 "$sys/share/licenses/SDL3/LICENSE.txt" "$docs/SDL3.txt"
-for p in libelf1t64 libdeflate0 libzip5 libbz2-1.0 libjson-c5 gcc-14-base libsecret-1-0; do
+for p in libdeflate0 libzip5 libbz2-1.0 libjson-c5 gcc-14-base libsecret-1-0 libssl3t64; do
     bsdtar -xOf "$work"/deb/pool/"$p"_*.deb 'data.tar.*' |
         bsdtar -xOf - "./usr/share/doc/$p/copyright" > "$docs/$p.txt"
 done

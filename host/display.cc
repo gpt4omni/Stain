@@ -34,7 +34,7 @@ namespace {
 namespace profile = stain::profile;
 
 // SDL supplies opaque Vulkan handles even with only the Vulkan loader installed.
-// These are the x86-64 ABI structures needed for the surface translation.
+// These are the 64-bit ABI structures needed for the surface translation.
 struct InstanceInfo {
     uint32_t type;
     const void* next;

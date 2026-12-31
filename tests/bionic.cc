@@ -13,6 +13,7 @@
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/auxv.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -264,8 +265,11 @@ int main() {
     assert(stain_bionic("memcpy") == nullptr);
     assert(lookup<int*()>("__errno")() == &errno);
     auto conf = lookup<long(int)>("sysconf");
-    assert(conf(0x27) == getpagesize());
-    assert(conf(0x28) == getpagesize());
+    auto page = lookup<int()>("getpagesize")();
+    auto aux = lookup<unsigned long(unsigned long)>("getauxval");
+    assert(page == getpagesize() && aux(AT_PAGESZ) == static_cast<unsigned long>(page));
+    assert(conf(0x27) == page && conf(0x28) == page);
+    assert(lookup<decltype(pthread_atfork)>("pthread_atfork") == pthread_atfork);
     assert(conf(0x61) == sysconf(_SC_NPROCESSORS_ONLN));
     assert(conf(-1) == -1 && errno == EINVAL);
     char value[92];

@@ -1,5 +1,12 @@
 namespace stain
 
+test "host CPU selects package cache, update timestamp and help" {
+    assert package_suffix(.X86_64) == ""
+    assert package_suffix(.Aarch64) == "-arm64"
+    assert help(.Aarch64).contains("signed ARM64 update")
+    assert help(.X86_64).contains("signed x86-64 update")
+}
+
 test "package directory and command validation" {
     assert valid(["launcher"])
     assert !valid(["launcher", "play"])
