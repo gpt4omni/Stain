@@ -3,18 +3,17 @@
 </h1>
 <p align="center"><strong>Stupidly fast. Lightweight. Written in Blood.</strong></p>
 <p align="center">
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.2/Stain-0.5.2-x86_64.flatpak"><strong>Download Flatpak</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.flatpak"><strong>Download Flatpak</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.2/Stain-0.5.2-x86_64.AppImage"><strong>Download AppImage</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.AppImage"><strong>Download AppImage</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.5.2">0.5.2 release notes</a>
+  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.6.0">0.6.0 release notes</a>
 </p>
 
-Stain runs the Android edition of Roblox on Linux. Choose your
-FPS target and render scale in **Settings**, then select **Save** and
-**Open**. The launcher exits when the player starts. Together, the
-launcher binary and native host weigh **1.25 MiB** on x86-64, excluding Roblox
-and bundled dependencies.
+Stain brings the Android edition of Roblox to Linux. Set a frame rate,
+pick a resolution and press **Open**. The launcher exits when the player
+starts. Together, the x86-64 launcher and native host weigh **1.30 MiB**,
+excluding Roblox and bundled dependencies.
 
 [Blood](https://github.com/anomalyco/blood) powers the launcher, event loop,
 asset index, display calculations and frame meter. Native C and C++ adapters
@@ -22,11 +21,16 @@ connect the player to Linux. GTK 4 and Python provide the desktop controls.
 
 <p align="center">
   <img src="docs/split-launcher.png" width="48%" alt="Stain’s Split launcher with a red and black striped S, quick settings and Open">
-  <img src="docs/split-settings.png" width="48%" alt="Split settings showing FPS target, render scale, resolution, performance data, arrows and theme">
+  <img src="docs/split-settings.png" width="48%" alt="Display settings for a stretched 1280×960 base at 75% render scale">
 </p>
 
-**Split** is the new default. Select the gear, choose **Theme** and press
-**Save** to switch designs. Your game settings stay the same.
+**New in 0.6** · [True stretch](docs/guide.md#true-stretch) ·
+[Rejoin](docs/guide.md#rejoin-a-public-server) ·
+[Custom shaders](docs/guide.md#optional-shaders) ·
+[FastFlags](docs/guide.md#fastflags)
+
+**Split** is the default theme. To change it, open **Settings → General → Theme**
+and select **Save**. You keep your game settings across all five designs.
 
 <details>
 <summary>See Rift, Afterimage, Draft and Weave</summary>
@@ -51,12 +55,12 @@ automatically. See [first-install help](docs/guide.md#if-the-first-roblox-instal
 
 ### Flatpak · recommended
 
-Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.5.2/Stain-0.5.2-x86_64.flatpak)
+Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.flatpak)
 in your software center and select **Install**. Or run these commands
 from your downloads folder with [Flatpak](https://flatpak.org/setup/) installed.
 
 ```sh
-flatpak install --user --bundle ./Stain-0.5.2-x86_64.flatpak
+flatpak install --user --bundle ./Stain-0.6.0-x86_64.flatpak
 flatpak run io.github.gpt4omni.Stain
 ```
 
@@ -65,23 +69,23 @@ and settings separate from the AppImage and native installs.
 
 ### AppImage · portable
 
-Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.2/Stain-0.5.2-x86_64.AppImage),
+Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.AppImage),
 make it executable and run it.
 
 ```sh
-chmod +x Stain-0.5.2-x86_64.AppImage
-./Stain-0.5.2-x86_64.AppImage
+chmod +x Stain-0.6.0-x86_64.AppImage
+./Stain-0.6.0-x86_64.AppImage
 ```
 
 Use a desktop with glibc 2.38+, Python 3.11+, PyGObject and GTK 4.
 For in-app web pages such as the server list, install [WebKitGTK](docs/guide.md#game-pages-and-servers).
-If FUSE is unavailable, run `./Stain-0.5.2-x86_64.AppImage --appimage-extract-and-run`.
+If FUSE is unavailable, run `./Stain-0.6.0-x86_64.AppImage --appimage-extract-and-run`.
 
 ### ARM64 and Fedora Asahi Remix · experimental
 
-[ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.2-arm64.1/Stain-0.5.2-aarch64.AppImage)
- · [Archive without FUSE](https://github.com/gpt4omni/Stain/releases/download/v0.5.2-arm64.1/Stain-0.5.2-aarch64.tar.gz)
- · [Setup and compatibility](https://github.com/gpt4omni/Stain/blob/v0.5.2-arm64.1/docs/arm64.md)
+[ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.6.0-arm64.1/Stain-0.6.0-aarch64.AppImage)
+ · [Archive without FUSE](https://github.com/gpt4omni/Stain/releases/download/v0.6.0-arm64.1/Stain-0.6.0-aarch64.tar.gz)
+ · [Setup and compatibility](https://github.com/gpt4omni/Stain/blob/v0.6.0-arm64.1/docs/arm64.md)
 
 The ARM64 build targets Linux with 4 KiB or 16 KiB pages, including Fedora
 Asahi Remix on supported Macs. Keep the AppImage in a permanent folder
@@ -89,25 +93,41 @@ and run these commands there to check your system and add Stain to your
 desktop app menu.
 
 ```sh
-chmod +x Stain-0.5.2-aarch64.AppImage
-./Stain-0.5.2-aarch64.AppImage doctor --system
-./Stain-0.5.2-aarch64.AppImage --install-desktop
+chmod +x Stain-0.6.0-aarch64.AppImage
+./Stain-0.6.0-aarch64.AppImage doctor --system
+./Stain-0.6.0-aarch64.AppImage --install-desktop
 ```
 
 We haven't verified this build on Apple Silicon. On Asahi, start windowed
-and leave **Resolution** on **Logical** to limit HiDPI memory use.
+and leave **Settings → Display → Resolution** on **Logical** to limit HiDPI memory use.
 
 ## Play
 
-- **Frame rate** — Keep the in-game limit or choose a target up to 4,000 FPS in **Settings**. Stain remembers your choice.
-- **Mouse and keyboard** — Hold the right mouse button to keep turning past the window edge. Keep an interaction key held to complete timed prompts. Desktop repeat still works in text fields.
-- **Fullscreen** — Toggle with **F11** or **Left Alt+Enter**.
-- **Camera** — Left and right arrows follow your mouse sensitivity. For games with their own arrow controls, choose **Settings → Left/right arrows → Game keys**.
-- **Audio** — Game sound follows your default desktop output.
-- **Resolution** — On Wayland, choose **Native** for full display density or **Logical** for the desktop’s window dimensions. Adjust **Render scale** from 25% to 100% of that size.
-- **Sign-in** — An unlocked desktop keyring can restore your session. Sign out in Roblox to clear it.
+| I want to… | How |
+| --- | --- |
+| Get more frames | Choose **Display → FPS target** up to 4,000, or use **In-game**. Set a separate **Background FPS** limit to save power when you switch windows. |
+| Fill my screen at 4∶3 | Choose **Display → Resolution → Stretch**, pick a preset or type a size, then press **F11** in the player. Requires Wayland with viewport support. |
+| Go back to the same server | Choose a public server under **Servers → View**. After it loads, use **Rejoin** in the launcher or **Ctrl+Shift+J** from Home. Ordinary Play doesn't supply a server ID. |
+| Turn faster | Hold **←** or **→**. The default turn rate is double 0.5's. Change **General → Arrow speed** or use **Game keys** for steering. |
+| Adjust audio | Set **General → Volume**. Press **Ctrl+Shift+M** to mute or unmute for this session. |
+| Use a shader | On Wayland, choose **Shaders** for Vivid, Sharpen, CRT or a trusted `.fx` file. [Experimental](docs/guide.md#optional-shaders). Requires Gamescope and the native build or AppImage. |
+| Manage FastFlags | Open **Settings → FastFlags** to review, import and save allowlisted settings for the next launch. Roblox may ignore individual flags. |
+| Stay signed in | Unlock your desktop keyring. Sign out in Roblox to clear the saved session. |
+
+Hold the right mouse button to turn past the window edge. Hold an interaction
+key to complete a timed prompt. Press **F11** or **Left Alt+Enter** to toggle
+fullscreen. See the [player guide](docs/guide.md) for shortcuts, examples and
+troubleshooting.
 
 ## Performance
+
+On Roblox Home, 0.6.0 made **86% fewer camera checks** during scrolling.
+In a game it still checked on every tick. In eight Baseplate launches
+we saw higher median 1% lows and lower average FPS than 0.5.2.
+Background work varied enough that we can't attribute the FPS difference
+to Stain alone. [See the 0.6 test results and measurements](docs/benchmarks-0.6.md).
+
+### Earlier benchmarks
 
 Compared with 0.4.0 across 24 local runs, Stain 0.5.0 cut median RAM use
 by **24 MiB** in 1 Player Baseplate and **29 MiB** in Tower of Hell. It averaged
@@ -126,18 +146,20 @@ Stain reads uncompressed assets directly from the mapped APK. In a
 getting a view of 605 assets took **1.22 ms** with the mapped reader
 and **33.59 ms** with the ZIP reader.
 
-To measure your setup, choose **Settings → Performance data → Detailed profile**,
+To measure your setup, choose **Settings → General → Performance data → Detailed profile**,
 select **Save**, then **Open**. Play for at least a minute, close the player
 and run one of the following commands.
 
 ```sh
 flatpak run io.github.gpt4omni.Stain analyze
 # Or, for the AppImage
-./Stain-0.5.2-x86_64.AppImage analyze
+./Stain-0.6.0-x86_64.AppImage analyze
 ```
 
-The report includes frame times, gameplay RAM, CPU use, GPU activity when available and
-time spent waiting on the driver. Recording is off by default.
+The report includes FPS, 1% lows, gaps longer than 100 ms, gameplay RAM,
+CPU use, GPU activity when available and time spent waiting on the driver.
+Recording is off by default. Run `stain diagnostics` for a local summary of
+your setup and any saved measurements.
 
 ## About Stain
 

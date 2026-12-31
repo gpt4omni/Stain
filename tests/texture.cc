@@ -48,6 +48,11 @@ int main() {
     // flipped to top/bottom. A negative modifier keeps zero channels black.
     expect({0xf0,0,0x0f,0,0xff,0xff,0,0}, {0,0xf8,31,0,0x50,0x50,0x50,0x50});
     expect({0xf0,0,0x0f,1,0xff,0xff,0,0}, {0,0xf8,31,0,0,0,0x55,0x55});
+    // Reverse the two solid halves. BC1 always stores the larger endpoint first.
+    expect({0x0f,0,0xf0,0,0xff,0xff,0,0}, {0,0xf8,31,0,5,5,5,5});
+    // Solid halves with grey values 2 and 5 are both closer to interpolated
+    // colors after quantization. They must use selectors 3 and 2 respectively.
+    expect({0,0,0,6,0,0,0,0}, {0x21,8,0,0,0xaf,0xaf,0xaf,0xaf});
     // Red base 31, delta -4. The second half rounds to 27 out of 31.
     expect({0xfc,0,0,2,0xff,0xff,0,0}, {0,0xf8,0,0xd8,0x50,0x50,0x50,0x50});
     // White and black selectors in different columns over light grey.
@@ -79,6 +84,23 @@ int main() {
         assert(!std::memcmp(full.get() + 68 + 8 * i, expected.data(), 8));
     }
 
+    // A smaller texture has 32 cache slots. Force both collisions and
+    // repeats, and compare every block with an independent uncached call.
+    auto tiled = image({}, 32, 32);
+    tiled.resize(68 + 64 * 8);
+    put(tiled, 64, 64 * 8);
+    auto expected = tiled;
+    put(expected, 28, 0x83f0);
+    for (unsigned i = 0; i < 64; ++i) {
+        Block block{uint8_t(std::min(i, 39u)),0x74,0x29,0x0c,0x39,0x3c,0xbb,0x9c};
+        auto isolated = stain::etc1_to_bc1(image(block));
+        assert(isolated);
+        std::memcpy(tiled.data() + 68 + 8 * i, block.data(), 8);
+        std::memcpy(expected.data() + 68 + 8 * i, isolated.get() + 68, 8);
+    }
+    auto actual = stain::etc1_to_bc1(tiled);
+    assert(actual && !std::memcmp(actual.get(), expected.data(), expected.size()));
+
     auto ktx = image({0xff,0xff,0xff,0,0,0,0,0});
     put(ktx, 56, 3);
     for (int i = 0; i < 2; ++i) {
@@ -89,6 +111,18 @@ int main() {
     assert(converted && converted[68] == 255);
     assert(converted[76] == 8 && converted[88] == 8);
     assert(converted[80] == 0 && converted[92] == 0);
+
+    // The metadata precedes every mip size. A one-row level stays one
+    // row high while its width shrinks, including the final 1x1 mip.
+    auto strip = ktx;
+    strip.insert(strip.begin() + 64, {4,0,0,0,'k',0,'v',0});
+    put(strip, 60, 8);
+    put(strip, 40, 1);
+    auto row = stain::etc1_to_bc1(strip);
+    assert(row && !std::memcmp(row.get() + 64, strip.data() + 64, 8));
+    assert(!std::memcmp(row.get() + 72, converted.get() + 64, ktx.size() - 64));
+    strip.pop_back();
+    assert(!stain::etc1_to_bc1(strip));
 
     // Every partial block uses only visible selectors. Change both ETC1
     // planes outside the image, then check the replicated BC1 edges.
@@ -143,6 +177,7 @@ int main() {
         assert(!stain::etc1_to_bc1(bad));
     }
     assert(!stain::etc1_to_bc1(image({0xfb,0,0,2,0,0,0,0}))); // differential overflow
+    assert(!stain::etc1_to_bc1(image({0,0,4,2,0,0,0,0}))); // differential underflow
     ktx.push_back(0);
     assert(!stain::etc1_to_bc1(ktx));
 }

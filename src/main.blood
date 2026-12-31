@@ -6,9 +6,12 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.5.2 · Roblox for Linux x86-64
+Stain 0.6.0 · Roblox for Linux x86-64
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
+  stain rejoin [options]        Rejoin the last saved public server
+  stain flags [args...]         List, check, import, reset or export FastFlags
+  stain shaders [args...]       List or launch experimental Gamescope effects
   stain meter [options]         Start Roblox and record frame statistics
   stain profile [options]       Record frame and host timing intervals to a new local file
   stain analyze [FILE [FILE]]   Summarize the latest profile or compare two runs
@@ -18,18 +21,28 @@ Stain 0.5.2 · Roblox for Linux x86-64
   stain sync                    Check APKPure for a signed x86-64 update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
+  stain diagnostics [--json]    Show local system diagnostics
   stain smoke [options]         Run a separate 15-second startup test
 
   Meter reports persist after exit. Ordinary play leaves them unchanged.
 
   --fps N     Request 30 to 4000 FPS for this launch (default in-game setting).
-  --resolution logical|native
-              Choose the base resolution before render scaling.
-              Logical uses fewer pixels on scaled Wayland displays.
+  --background-fps off|N
+              Set a limit of 15 to 240 FPS when unfocused (default off).
+  --volume N  Set volume from 0 (mute) to 100% (default 100%).
+  --resolution logical|native|WIDTHxHEIGHT
+              Choose the base size before --scale. Logical uses fewer pixels
+              on scaled Wayland displays. Wayland stretches custom sizes
+              like 1920x1080 to fit the window. Choose a width of 320 to 7680
+              and a height of 180 to 4320.
   --scale N   Wayland render scale for one launch, 25 to 100% (default 100%).
               Lower values render fewer pixels and may soften the image.
-  --arrows camera|game   Left and right turn with mouse sensitivity (default)
-                         or pass through to the game as keys.
+  --arrows camera|game
+              Left and right turn the camera using mouse sensitivity (default)
+              or pass through to the game as keys.
+  --arrow-speed N
+              Camera turn speed from 25 to 500% (default 200%). Use 100 for
+              the previous speed. Has no effect with --arrows game.
 """
 }
 
@@ -103,20 +116,37 @@ priv fn number(value: str) -> bool {
     (std.num.parse_u64(value) ?? 0) <= 9223372036854775807
 }
 
-priv fn valid_option(flag: str, value: str) -> bool {
-    if flag == "--arrows" { return value == "camera" || value == "game" }
-    if flag == "--resolution" { return value == "logical" || value == "native" }
+priv fn in_range(value: str, low: u64, high: u64) -> bool {
     let n = std.num.parse_u64(value) ?? return false
-    if value != "$n" { return false }
+    n >= low && n <= high && value == "$n"
+}
+
+priv fn valid_resolution(value: str) -> bool {
+    if value == "logical" || value == "native" { return true }
+    if value.len() < 7 || value.len() > 9 { return false }
+    let size = value.split("x")
+    size.len() == 2 && in_range(size[0], 320, 7680) && in_range(size[1], 180, 4320)
+}
+
+priv fn valid_option(flag: str, value: str) -> bool {
     match flag {
-        "--scale" => n >= 25 && n <= 100,
-        "--fps" => n >= 30 && n <= 4000,
+        "--arrows" => value == "camera" || value == "game",
+        "--arrow-speed" => in_range(value, 25, 500),
+        "--resolution" => valid_resolution(value),
+        "--scale" => in_range(value, 25, 100),
+        "--fps" => in_range(value, 30, 4000),
+        "--background-fps" => value == "off" || in_range(value, 15, 240),
+        "--volume" => in_range(value, 0, 100),
         _ => false,
     }
 }
 
+priv fn launches_game(command: str) -> bool {
+    command == "play" || command == "rejoin" || command == "meter" || command == "profile" || command == "smoke"
+}
+
 priv fn valid_options(args: Vec<str>) -> bool {
-    if args.len() % 2 == 0 || args.len() > 9 { return false }
+    if args.len() % 2 == 0 { return false }
     for i in 0..(args.len() / 2) {
         let flag = args[2 * i + 1]
         if !valid_option(flag, args[2 * i + 2]) { return false }
@@ -127,17 +157,27 @@ priv fn valid_options(args: Vec<str>) -> bool {
     true
 }
 
+// These standalone tools parse their own arguments and do not need an installed game.
+priv fn helper_script(command: str) -> str {
+    match command {
+        "flags" => "fastflags.py",
+        "shaders" => "shaders.py",
+        "diagnostics" => "diagnostics.py",
+        _ => "",
+    }
+}
+
 priv fn valid(args: Vec<str>) -> bool {
     if args.is_empty() { return true }
+    if launches_game(args[0]) { return valid_options(args) }
     let n = args.len()
     match args[0] {
-        "play" | "meter" | "profile" | "smoke" => valid_options(args),
         "launcher" | "sync" | "doctor" | "help" | "--help" => n == 1,
         "analyze" => n <= 3,
         "report" => n == 1 || (n == 2 && args[1] == "game"),
         "import" => n == 2 || n == 3,
         "assets" => n == 1 || (n == 2 && args[1] == "zip"),
-        _ => false,
+        _ => !helper_script(args[0]).is_empty(),
     }
 }
 
@@ -154,6 +194,13 @@ priv fn selected(root: str) -> str needs { std.sys.Fs } {
         actual.push("$file ${info.len} ${info.modified.ns} ${info.inode}\n")
     }
     if actual == expected { dir } else { "" }
+}
+
+// Avoid an install or update for an empty history. The runtime validates the
+// actual record after acquiring the player profile lock.
+priv fn has_saved_server(profile: str) -> bool needs { std.sys.Fs } {
+    let record = std.sys.Fs.lstat("$profile/last-server") ?? return false
+    record.kind is .File && record.len > 0
 }
 
 @derive(Copy, std.Json)
@@ -184,7 +231,7 @@ priv fn report_notice(code: i64, path: str, packages: str, runtime: str) -> str 
 
 priv fn updater(path: str, root: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/python3")
-    std.sys.arg(mut cmd, "-I")
+    std.sys.arg(mut cmd, "-IB")
     std.sys.arg(mut cmd, path)
     std.sys.arg(mut cmd, args[0])
     std.sys.arg(mut cmd, "--root")
@@ -236,13 +283,24 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
     env = env.set("XDG_CACHE_HOME", "$xdg/cache")?
     env = env.set("XDG_CONFIG_HOME", "$xdg/config")?
     env = env.set("XDG_STATE_HOME", "$xdg/state")?
+    if command == "rejoin" { env = env.set("STAIN_REJOIN", "1")? }
+    let game_keys = false
+    let arrow_speed = "200"
     for i in 0..((args.len() - 1) / 2) {
         let flag = args[2 * i + 1]
         let value = args[2 * i + 2]
         if flag == "--scale" && value != "100" { env = env.set("STAIN_RENDER_SCALE", value)? }
         if flag == "--resolution" { env = env.set("STAIN_RESOLUTION", value)? }
         if flag == "--fps" { env = env.set("STAIN_FPS_TARGET", value)? }
-        if flag == "--arrows" && value == "game" { env = env.set("STAIN_ARROW_KEYS", value)? }
+        if flag == "--background-fps" && value != "off" { env = env.set("STAIN_BACKGROUND_FPS", value)? }
+        if flag == "--volume" && value != "100" { env = env.set("STAIN_VOLUME", value)? }
+        if flag == "--arrows" { game_keys = value == "game" }
+        if flag == "--arrow-speed" { arrow_speed = value.clone() }
+    }
+    if game_keys {
+        env = env.set("STAIN_ARROW_KEYS", "game")?
+    } else if arrow_speed != "200" {
+        env = env.set("STAIN_ARROW_SPEED", arrow_speed)?
     }
     let argv = runtime_args(binary, build, profile, args)
     if command == "assets" { return execute(argv, env) }
@@ -296,10 +354,13 @@ priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
-        if args.contains("--scale") || args.contains("--fps") || args.contains("--arrows") || args.contains("--resolution") {
+        if launches_game(args[0]) {
             std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 4000.")
-            std.sys.Stdio.eprintln("--resolution takes logical or native. --arrows takes camera or game.")
-            std.sys.Stdio.eprintln("Try stain play --scale 75 --resolution logical --fps 240 --arrows game.")
+            std.sys.Stdio.eprintln("--background-fps takes off or 15 to 240. --volume takes 0 to 100.")
+            std.sys.Stdio.eprintln("--arrows takes camera or game. --arrow-speed takes 25 to 500.")
+            std.sys.Stdio.eprintln("--resolution takes logical, native or WIDTHxHEIGHT (width 320 to 7680, height 180 to 4320).")
+            std.sys.Stdio.eprintln("Use a lowercase x and whole numbers without leading zeros.")
+            std.sys.Stdio.eprintln("Try stain play --scale 75 --resolution 1920x1080 --fps 240 --arrow-speed 250.")
         } else {
             std.sys.Stdio.eprintln(help())
         }
@@ -312,8 +373,16 @@ priv fn run(args: Vec<str>) -> u8
         return 0
     }
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    // Python helpers import siblings. Keep bytecode caches out of the installed
+    // bundle so its contents continue to match the installer receipt.
     if command == "launcher" {
-        return execute(["/usr/bin/python3", "-I", "$dir/launcher.py", "$dir/stain"], std.sys.Env.snapshot())
+        return execute(["/usr/bin/python3", "-IB", "$dir/launcher.py", "$dir/stain"], std.sys.Env.snapshot())
+    }
+    let script = helper_script(command)
+    if !script.is_empty() {
+        let argv: Vec<str> = ["/usr/bin/python3", "-IB", "$dir/$script"]
+        for i in 1..args.len() { argv.push(args[i].clone()) }
+        return execute(argv, std.sys.Env.snapshot())
     }
     let home = std.sys.Env.var("HOME") ?? ""
     let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
@@ -322,8 +391,12 @@ priv fn run(args: Vec<str>) -> u8
         return 1
     }
     let root = "$data/stain"
+    if command == "rejoin" && !has_saved_server("$root/player") {
+        std.sys.Stdio.eprintln("No saved server to rejoin. Choose a public server from Servers first.")
+        return 1
+    }
     if command == "analyze" {
-        let argv: Vec<str> = ["/usr/bin/python3", "-I", "$dir/analyze.py", "$root/profiles"]
+        let argv: Vec<str> = ["/usr/bin/python3", "-IB", "$dir/analyze.py", "$root/profiles"]
         for i in 1..args.len() { argv.push(args[i].clone()) }
         return execute(argv, std.sys.Env.snapshot())
     }

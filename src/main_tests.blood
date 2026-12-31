@@ -8,6 +8,9 @@ test "package directory and command validation" {
     assert valid(["analyze", "before.jsonl", "after.jsonl"])
     assert !valid(["analyze", "a", "b", "c"])
     assert valid(["play"])
+    assert valid(["rejoin"])
+    assert !valid(["rejoin", "12345"])
+    assert !valid(["rejoin", "--instance", "12345"])
     assert valid(["meter"])
     assert !valid(["meter", "game"])
     assert !valid(["play", "../32"])
@@ -22,8 +25,24 @@ test "package directory and command validation" {
     assert valid(["import", "base.apk", "split.apk"])
 }
 
+test "standalone commands delegate arguments only to bundled helpers" {
+    assert helper_script("flags") == "fastflags.py"
+    assert valid(["flags"])
+    assert valid(["flags", "check", "-"])
+    assert valid(["flags", "import", "--", "-my flags.json"])
+    assert helper_script("shaders") == "shaders.py"
+    assert valid(["shaders", "list"])
+    assert valid(["shaders", "rejoin", "effect", "--volume", "0"])
+    assert helper_script("diagnostics") == "diagnostics.py"
+    assert valid(["diagnostics", "--json"])
+    for command in ["unknown", "../fastflags.py", "fastflags", "flags.py"] {
+        assert helper_script(command).is_empty()
+        assert !valid([command.clone()])
+    }
+}
+
 test "render scale accepts only whole percentages on launch commands" {
-    for command in ["play", "meter", "profile", "smoke"] {
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
         for percent in 25..=100 {
             assert valid([command.clone(), "--scale", "$percent"])
         }
@@ -41,19 +60,56 @@ test "render scale accepts only whole percentages on launch commands" {
 }
 
 test "base resolution combines with render scale and cannot repeat" {
-    for command in ["play", "meter", "profile", "smoke"] {
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--resolution", "native"])
         assert valid([command.clone(), "--resolution", "logical", "--scale", "75", "--arrows", "game", "--fps", "120"])
         assert valid([command.clone(), "--fps", "60", "--scale", "100", "--arrows", "camera", "--resolution", "native"])
+        assert valid([command.clone(), "--resolution", "1920x1080", "--scale", "75", "--fps", "60",
+            "--arrows", "camera", "--background-fps", "15", "--volume", "0", "--arrow-speed", "500"])
         assert !valid([command.clone(), "--resolution"])
         assert !valid([command.clone(), "--resolution", "logical", "--scale", "75", "--resolution", "native"])
-        for value in ["", "auto", "Logical", "logical ", "--scale", "1080", "100", "1920x1080"] {
+        assert !valid([command.clone(), "--resolution", "320x180", "--resolution", "logical"])
+        for value in ["", "auto", "Logical", "logical ", "--scale", "1080", "100"] {
             assert !valid([command.clone(), "--resolution", value.clone()])
         }
     }
     assert !valid(["assets", "--resolution", "logical"])
     assert !valid(["report", "--resolution", "logical"])
     assert !valid(["launcher", "--resolution", "logical"])
+}
+
+test "custom base size requires two canonical decimal dimensions in range" {
+    for value in ["320x180", "7680x4320", "320x4320", "7680x180", "853x481", "1080x1920"] {
+        assert valid(["play", "--resolution", value.clone()])
+    }
+    for value in [
+        "319x180", "320x179", "7681x4320", "7680x4321", "0x0", "320x", "x180", "320xx180", "320x180x",
+        "320X180", "320×180", "３２０x１８０", "0320x180", "320x0180", "+320x180", "320x+180", "320x-180",
+        "320.0x180", "320x180 ", " 320x180", "320x180\n", "320 x180", "320x 180", "18446744073709551936x180",
+    ] {
+        assert !valid(["play", "--resolution", value.clone()])
+    }
+}
+
+test "background limits and volume accept only canonical whole numbers" {
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
+        assert valid([command.clone(), "--background-fps", "off", "--volume", "100"])
+        assert valid([command.clone(), "--volume", "0", "--background-fps", "240"])
+        assert !valid([command.clone(), "--volume"])
+        assert !valid([command.clone(), "--background-fps"])
+        assert !valid([command.clone(), "--volume", "0", "--volume", "100"])
+        assert !valid([command.clone(), "--background-fps", "off", "--background-fps", "15"])
+    }
+    for n in 0..=100 { assert valid(["play", "--volume", "$n"]) }
+    for n in 15..=240 { assert valid(["play", "--background-fps", "$n"]) }
+    for value in ["", "-1", "101", "00", "off", "+25", "25.0", "25%", "25 ", " 25", "18446744073709551616"] {
+        assert !valid(["play", "--volume", value.clone()])
+    }
+    for value in ["", "0", "14", "241", "OFF", "off ", "015", "+15", "15.0", "15 ", " 15", "18446744073709551631"] {
+        assert !valid(["play", "--background-fps", value.clone()])
+    }
+    assert !valid(["launcher", "--background-fps", "15"])
+    assert !valid(["assets", "--volume", "0"])
 }
 
 test "report accepts only the gameplay selector" {
@@ -146,8 +202,22 @@ test "a new load and leave can keep a prior game or return to a fresh menu" {
     }
 }
 
+test "camera arrow speed accepts one whole percentage from 25 to 500" {
+    for n in 25..=500 { assert valid(["play", "--arrow-speed", "$n"]) }
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
+        assert valid([command.clone(), "--arrows", "camera", "--arrow-speed", "100"])
+        assert valid([command.clone(), "--arrow-speed", "200", "--arrows", "game"])
+        assert !valid([command.clone(), "--arrow-speed"])
+        assert !valid([command.clone(), "--arrow-speed", "100", "--arrow-speed", "200"])
+    }
+    for value in ["", "24", "501", "025", "+25", "-25", "25.0", "25%", "25 ", " 25", "18446744073709551641"] {
+        assert !valid(["play", "--arrow-speed", value.clone()])
+    }
+    assert !valid(["launcher", "--arrow-speed", "250"])
+}
+
 test "arrow mode combines with display options and cannot repeat" {
-    for command in ["play", "meter", "profile", "smoke"] {
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--arrows", "camera"])
         assert valid([command.clone(), "--scale", "75", "--fps", "240", "--arrows", "game"])
         assert valid([command.clone(), "--arrows", "game", "--scale", "75", "--fps", "240"])
@@ -163,7 +233,7 @@ test "arrow mode combines with display options and cannot repeat" {
 }
 
 test "frame targets and scale can be combined in either order" {
-    for command in ["play", "meter", "profile", "smoke"] {
+    for command in ["play", "rejoin", "meter", "profile", "smoke"] {
         assert valid([command.clone(), "--fps", "30"])
         assert valid([command.clone(), "--fps", "2000", "--scale", "25"])
         assert valid([command.clone(), "--fps", "4000"])

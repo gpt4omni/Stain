@@ -9,6 +9,7 @@
 #include "ime.h"
 #include "activity.h"
 #include "looper.h"
+#include "rejoin.h"
 #include "session.h"
 #include "web_bus.h"
 
@@ -35,6 +36,9 @@ namespace fs = std::filesystem;
 using std::string;
 using std::string_view;
 constexpr char package[] = "com.roblox.client";
+// The callbacks can run on different workers. Order each successful phase
+// transition with its matching server selection, outside the frame path.
+std::mutex experience_events;
 struct alignas(8) Pixels {
     jint width, height;
 };
@@ -204,7 +208,7 @@ fs::path path_of(JNIEnv* env, jobject obj) {
 
 jvalue file(JNIEnv* env, const fs::path& path) {
     if (path.empty()) return none;
-    auto obj = stain_object("java/io/File");
+    auto obj = stain_local_object("java/io/File");
     set_path(env, obj, path);
     return ref(obj);
 }
@@ -312,7 +316,7 @@ Network active_network() {
     return active;
 }
 
-jvalue network_query(JNIEnv* env, jobject obj, string_view type, string_view name,
+jvalue network_query(jobject obj, string_view type, string_view name,
                      string_view sig, const jvalue* args) {
     constexpr jint wifi = 1, ethernet = 9;
     constexpr jint wifi_transport = 1, ethernet_transport = 3;
@@ -357,7 +361,7 @@ jvalue network_query(JNIEnv* env, jobject obj, string_view type, string_view nam
             return boolean(current);
         if (name == "getType") return integer(current ? legacy_type : -1);
         if (name == "getTypeName" && current)
-            return ref(env->NewStringUTF(legacy_type == wifi ? "WIFI" : "ETHERNET"));
+            return ref(stain_local_string_utf(legacy_type == wifi ? "WIFI" : "ETHERNET"));
     } else if (type == "android/net/NetworkCapabilities" && name == "hasTransport" && args) {
         return boolean(active.capabilities && obj == active.capabilities &&
             ((transport == stain::Transport::Wifi && args[0].i == wifi_transport) ||
@@ -499,7 +503,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (!handle) handle = env->NewStringUTF(key.value);
         return ref(handle);
     };
-    auto text = [env](const string& str) { return ref(env->NewStringUTF(str.c_str())); };
+    auto text = [](const string& str) { return ref(stain_local_string_utf(str.c_str())); };
     auto one = [](const char* cls) { return ref(singleton(cls)); };
     auto arg = [args](size_t index = 0) { return args ? args[index].l : nullptr; };
     if (stain_input_call(obj, method, signature, args, result)) return result;
@@ -535,7 +539,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
         if (name == "length") return integer(env->GetStringLength(s));
         if (name == "isEmpty") return boolean(env->GetStringLength(s) == 0);
-        if (name == "toString") return ref(obj);
+        if (name == "toString") return ref(env->NewLocalRef(obj));
     }
     if (type.starts_with("java/lang/")) {
         for (const auto& box : boxes) {
@@ -543,7 +547,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             if (name == box.unbox) return boxed(env, obj, box, nullptr);
             if ((name == "valueOf" || name == "<init>") && args &&
                 sig.size() >= 3 && sig[1] == *box.descriptor && sig[2] == ')') {
-                if (name == "valueOf") obj = stain_object(box.type);
+                if (name == "valueOf") obj = stain_local_object(box.type);
                 boxed(env, obj, box, args);
                 return name == "<init>" ? none : ref(obj);
             }
@@ -560,7 +564,8 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             if (key == "path.separator") return fixed(":");
             if (key == "line.separator") return fixed("\n");
             if (key == "java.io.tmpdir") return text(app.data / "cache");
-            if (sig.starts_with("(Ljava/lang/String;Ljava/lang/String;)")) return ref(arg(1));
+            if (sig.starts_with("(Ljava/lang/String;Ljava/lang/String;)"))
+                return ref(env->NewLocalRef(arg(1)));
             return none;
         }
     }
@@ -622,7 +627,7 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         }
     }
     if (type == "android/net/ConnectivityManager" || type == "android/net/NetworkCapabilities" ||
-        type == "android/net/NetworkInfo") return network_query(env, obj, type, name, sig, args);
+        type == "android/net/NetworkInfo") return network_query(obj, type, name, sig, args);
     if (type == "android/content/Context" || type == "android/content/ContextWrapper" ||
         type == "android/app/Application" || type.ends_with("Activity")) {
         if (name == "hasWindowFocus" && sig == "()Z" && type.ends_with("Activity"))
@@ -912,26 +917,33 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     using Phase = StainFrameState::Phase;
     // The menu loads place zero, sometimes while a join is pending.
-    // Require a positive place ID without retaining it.
+    // Only a positive place can confirm a pending public server selection.
     if (sig == "(J)V" && ((helper && name == "gameActivity_onGameLoaded") ||
                          (gl && name == "gameLoadedCallback"))) {
         if (!args || args[0].j <= 0) return none;
+        std::lock_guard guard(experience_events);
         auto state = stain::join::state.load();
         const auto attempt = state.attempt;
         while (state.phase == Phase::Joining && state.attempt == attempt) {
-            if (stain::join::transition(state, {Phase::Game, state.flags, attempt})) break;
+            if (stain::join::transition(state, {Phase::Game, state.flags, attempt})) {
+                stain::rejoin::loaded(attempt, args[0].j);
+                break;
+            }
         }
         return none;
     }
     const bool failed = gl && name == "exitGameWithError" && sig == "(I)V";
     if (failed || (helper && name == "gameActivity_onExperienceStop" && sig == "(D)V") ||
         (gl && name == "gameDidLeave" && sig == "()V")) {
+        std::unique_lock guard(experience_events);
         auto state = stain::join::state.load();
         const auto attempt = state.attempt;
         const auto result = failed ? Phase::Failed : Phase::Left;
         while (state.phase == Phase::Joining || state.phase == Phase::Game ||
                (failed && state.phase == Phase::Left)) {
             if (stain::join::transition(state, {result, state.flags, attempt})) {
+                stain::rejoin::stopped(attempt);
+                guard.unlock();
                 stain_ime_blur();
                 break;
             }
@@ -956,9 +968,12 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
             return none;
         }
         if (name == "gameActivity_onExperienceStart" && sig == "()V") {
+            std::unique_lock guard(experience_events);
             auto state = stain::join::state.load();
             while (state.phase != Phase::Startup) {
                 if (stain::join::transition(state, {Phase::Joining, 0, state.attempt + 1})) {
+                    stain::rejoin::started(state.attempt + 1);
+                    guard.unlock();
                     // The previous screen can disappear without hiding its editor.
                     stain_ime_blur();
                     break;

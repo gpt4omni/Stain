@@ -5,6 +5,7 @@ union SDL_Event;
 // Text goes directly to the active engine textbox. The Android callback can
 // change focus on any thread. SDL emits UTF-8 on the window thread.
 using StainEdit = void (*)(JNIEnv*, jclass, jlong, jstring, jboolean, jint);
+// Geometry is in Android render pixels before the desktop stretches the frame.
 struct StainTextBox {
     float x{}, y{}, width{}, height{}, font{};
     bool plain{};

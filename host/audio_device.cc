@@ -3,13 +3,49 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <cerrno>
-#include <ctime>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <vector>
 
 namespace stain::audio {
 namespace {
-constexpr int minimum_pull_frames = 16;
+int percent = 100;
+bool muted = false;
+std::mutex outputs_mutex;
+std::vector<SDL_AudioDeviceID> outputs;
+
+int configured_volume() {
+    if (const auto* text = std::getenv("STAIN_VOLUME")) {
+        if (text[0] == '0' && text[1]) return 100;
+        const auto* end = text + std::strlen(text);
+        unsigned value;
+        auto result = std::from_chars(text, end, value);
+        if (result.ec == std::errc{} && result.ptr == end && value <= 100)
+            return int(value);
+    }
+    return 100;
+}
+
+float gain() { return muted ? 0.f : percent / 100.f; }
+
+// SDL applies device gain on top of the guest's per-stream volume. Never
+// hold outputs_mutex while entering SDL: a player callback can be running.
+bool add_output(SDL_AudioDeviceID device) {
+    std::unique_lock lock(outputs_mutex);
+    // A shortcut can change the target while the stream is opening.
+    for (float applied = 1.f; applied != gain();) {
+        applied = gain();
+        lock.unlock();
+        if (!SDL_SetAudioDeviceGain(device, applied)) return false;
+        lock.lock();
+    }
+    outputs.push_back(device);
+    return true;
+}
 
 // SDL caches hints and errors in thread-local storage. The game can open,
 // write and close a stream on different workers, each with its own cache.
@@ -27,6 +63,8 @@ void report_error() {
 } // namespace
 
 bool init() {
+    percent = configured_volume();
+    muted = false;
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
         report_error();
         return false;
@@ -37,11 +75,38 @@ bool init() {
     return true;
 }
 
+int volume() { return percent; }
+
+bool toggle_mute() {
+    std::unique_lock lock(outputs_mutex);
+    const auto active = outputs;
+    muted = !muted;
+    const float target = gain();
+    lock.unlock();
+    // IDs remain safe to pass to SDL even if a mixer closes concurrently.
+    for (auto device : active) SDL_SetAudioDeviceGain(device, target);
+    return muted;
+}
+
 SDL_AudioStream* open_stream(const SDL_AudioSpec& spec, SDL_AudioStreamCallback callback, void* data) {
     cleanup_on_exit();
     auto stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, callback, data);
-    if (!stream) report_error();
-    return stream;
+    if (stream && add_output(SDL_GetAudioStreamDevice(stream))) return stream;
+    report_error();
+    if (stream) SDL_DestroyAudioStream(stream);
+    return nullptr;
+}
+
+void close_stream(SDL_AudioStream* stream) {
+    cleanup_on_exit();
+    // Wait for any in-flight refill before the player or its handles die.
+    SDL_SetAudioStreamGetCallback(stream, nullptr, nullptr);
+    const auto device = SDL_GetAudioStreamDevice(stream);
+    {
+        std::lock_guard lock(outputs_mutex);
+        std::erase(outputs, device);
+    }
+    SDL_DestroyAudioStream(stream);
 }
 
 int PullPeriod::observe(int bytes, int bytes_per_second, Uint64 now_ns) {
@@ -61,7 +126,7 @@ int PullPeriod::queue_target(int bytes, int bytes_per_second, int frame_bytes, U
     // frames, too few for SDL's resampler to look ahead on the next burst.
     const int chunk = std::min(bytes, bytes_per_second);
     const int burst = observe(chunk, bytes_per_second, now_ns);
-    return burst + std::max(chunk, minimum_pull_frames * frame_bytes);
+    return burst + std::max(chunk, resampler_frames * frame_bytes);
 }
 
 // SDL calls back under its own stream lock. Never take the writer mutex
@@ -102,7 +167,7 @@ bool Device::open(int rate, int channels, int frames, int count) {
     // to look ahead. A large opening period must not become a permanent
     // queue minimum if the user switches to a lower-latency output.
     frame_bytes = channels * sizeof(int16_t);
-    minimum = std::clamp(frames * (count ? count : 2), 2 * minimum_pull_frames, rate) * frame_bytes;
+    minimum = std::clamp(frames * (count ? count : 2), 2 * resampler_frames, rate) * frame_bytes;
     maximum = rate * frame_bytes;
 
     const char* driver = SDL_GetCurrentAudioDriver();
@@ -132,7 +197,7 @@ bool Device::open(int rate, int channels, int frames, int count) {
     if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &output, &burst) ||
         output.freq <= 0 || !SDL_ResumeAudioStreamDevice(stream)) {
         report_error();
-        SDL_DestroyAudioStream(stream);
+        close_stream(stream);
         stream = nullptr;
         return false;
     }
@@ -190,9 +255,7 @@ void Device::close() {
     wake();
     std::lock_guard lock(writer);
     if (!stream) return;
-    cleanup_on_exit();
-    SDL_SetAudioStreamGetCallback(stream, nullptr, nullptr);
-    SDL_DestroyAudioStream(stream);
+    close_stream(stream);
     stream = nullptr;
 }
 } // namespace stain::audio

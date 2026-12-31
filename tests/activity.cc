@@ -1,5 +1,6 @@
 // Exercise the host's real JNI registration and activity looper without an APK.
 #include "activity.h"
+#include "audio_device.h"
 #include "display.h"
 #include "ime.h"
 #include "input.h"
@@ -8,6 +9,10 @@
 #include "join.h"
 #include "loader.h"
 #include "looper.h"
+#include "rejoin.h"
+#include "session.h"
+#include "web_bus.h"
+#include "webview.h"
 
 #include <SDL3/SDL_events.h>
 #undef NDEBUG
@@ -23,6 +28,8 @@
 #include <unistd.h>
 
 namespace {
+int mute_toggles;
+Uint64 camera_now{};
 std::string trace;
 std::string observed;
 std::string startup;
@@ -341,6 +348,38 @@ void test_editor() {
     assert(!send());
 }
 
+void test_mute_shortcut() {
+    auto send = [](bool down, SDL_Keymod mods, bool repeat = false) {
+        SDL_Event e{};
+        e.key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.key.down = down;
+        e.key.scancode = SDL_SCANCODE_M;
+        e.key.mod = mods;
+        e.key.repeat = repeat;
+        dispatch(e);
+    };
+    constexpr auto chord = SDL_KMOD_LCTRL | SDL_KMOD_RSHIFT;
+    auto before = input_events;
+    send(true, chord);
+    send(true, chord, true);
+    send(true, chord);
+    send(false, 0);
+    assert(mute_toggles == 1 && input_events == before);
+    send(true, chord | SDL_KMOD_LALT);
+    send(false, 0);
+    send(true, 0);
+    send(false, 0);
+    assert(mute_toggles == 1 && input_events == before + 4);
+    stain_ime_focus(stain_env(), 0, nullptr);
+    send(true, chord);
+    send(false, 0);
+    assert(mute_toggles == 1 && input_events == before + 6);
+    stain_ime_blur();
+    send(true, chord);
+    send(false, chord);
+    assert(mute_toggles == 2 && input_events == before + 6);
+}
+
 void test_keyboard_handoff() {
     auto key = [](SDL_Scancode scancode, bool down, bool consumed) {
         SDL_Event e{};
@@ -396,6 +435,114 @@ int start() {
     last_rates = nullptr;
     return stain_activity_start(&trace, "/package/base.apk", "/profile/files", "/package", 1280, 720,
                                 &dispatch);
+}
+
+// Exercise the real activity, persisted selection, and JNI publisher together.
+// The fake engine does not open a browser or load a client package.
+stain::session::User test_user;
+void (*on_account_check)();
+int rejoin_messages;
+constexpr char target[] = "placeId=42&gameInstanceId=12345678-1234-4321-8123-123456789abc";
+
+jstring web_key(JNIEnv* env, jclass) { return env->NewStringUTF("test"); }
+jstring web_id(JNIEnv* env, jclass, jstring, jstring) { return env->NewStringUTF("test.id"); }
+jobject web_subscribe(JNIEnv*, jclass, jstring, jobject callback, jboolean) { return callback; }
+void web_publish(JNIEnv* env, jclass, jstring id, jstring payload) {
+    assert(env == stain_env() && trace.ends_with('M'));
+    check_string(env, id, "Linking.detectURL");
+    check_string(env, payload, std::string(R"({"url":"roblox://experiences/start?)") + target + R"("})");
+    ++rejoin_messages;
+}
+
+void test_rejoin() {
+    using Phase = StainFrameState::Phase;
+    namespace rejoin = stain::rejoin;
+    char scratch[] = "activity-rejoin-XXXXXX";
+    assert(mkdtemp(scratch));
+    rejoin::configure(scratch);
+    rejoin::requested(target);
+    rejoin::published(true);
+    rejoin::started(1);
+    rejoin::loaded(1, 42);
+    rejoin::configure(scratch);
+    assert(rejoin::last() == target);
+
+    observer = nullptr;
+    stain::join::state.store({});
+    stain::web::enable();
+    assert(start() == 0);
+    stain_activity_rejoin();
+    stain_activity_engine_ready();
+    stain_activity_tick();
+    assert(!rejoin_messages);
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_MINIMIZED});
+    test_user.id = 7;
+    stain::join::state.store({Phase::Menu});
+    stain_activity_tick();
+    assert(!rejoin_messages);
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_RESTORED});
+    dispatch(SDL_Event{.type = SDL_EVENT_WINDOW_FOCUS_GAINED});
+    stain_activity_tick();
+    stain_activity_tick();
+    assert(rejoin_messages == 1);
+
+    // A manual selection or a newer join supersedes the queued request,
+    // even if the entire attempt starts and finishes between ticks.
+    stain_activity_rejoin();
+    stain::web::dismiss();
+    stain_activity_tick();
+    stain_activity_tick();
+    assert(rejoin_messages == 1);
+    unsigned attempt = 0;
+    for (auto next : {Phase::Joining, Phase::Game, Phase::Failed, Phase::Left}) {
+        stain_activity_rejoin();
+        stain::join::state.store({next, 0, ++attempt});
+        stain_activity_tick();
+        stain::join::state.store({Phase::Left, 0, attempt});
+        stain_activity_tick();
+        assert(rejoin_messages == 1);
+    }
+
+    // A new explicit shortcut from Left is valid and sends just once.
+    SDL_Event key{.type = SDL_EVENT_KEY_DOWN};
+    key.key.scancode = SDL_SCANCODE_J;
+    key.key.mod = SDL_KMOD_CTRL | SDL_KMOD_SHIFT;
+    dispatch(key);
+    stain_activity_tick();
+    key.type = SDL_EVENT_KEY_UP;
+    dispatch(key);
+    stain_activity_tick();
+    assert(rejoin_messages == 2);
+
+    // A worker can supersede the request during account and record lookup.
+    auto other_join = +[] {
+        stain::join::state.store({Phase::Joining, 0, stain_frame_state().attempt + 1});
+    };
+    for (auto event : {stain::web::dismiss, other_join}) {
+        on_account_check = event;
+        stain_activity_rejoin();
+        stain_activity_tick();
+        stain::join::state.store({Phase::Left, 0, stain_frame_state().attempt});
+        stain_activity_tick();
+        assert(!on_account_check && rejoin_messages == 2);
+    }
+
+    test_user.id = 0;
+    stain_activity_rejoin();
+    stain_activity_tick();
+    test_user.id = 7;
+    stain_activity_tick();
+    assert(rejoin_messages == 2);
+    stain_activity_rejoin();
+    rejoin::clear();
+    stain_activity_tick();
+    assert(rejoin_messages == 2 && !stain_env()->ExceptionCheck());
+
+    stain::web::stop();
+    stain_activity_stop();
+    stain::join::state.store({});
+    test_user = {};
+    assert(rmdir(scratch) == 0);
 }
 
 void test_refresh_rates() {
@@ -570,6 +717,16 @@ void test_surface_transitions() {
 }
 } // namespace
 
+namespace stain::session {
+void restore(JNIEnv*) {}
+void poll(JNIEnv*, bool) {}
+User user() {
+    if (auto event = std::exchange(on_account_check, nullptr)) std::thread(event).join();
+    return test_user;
+}
+std::string web_session(jlong&) { std::abort(); }
+} // namespace stain::session
+
 jvalue stain_call(JNIEnv*, jobject, const char*, const char*, const char*, const jvalue*) {
     return {};
 }
@@ -607,6 +764,10 @@ void stain_display_pixels(int* w, int* h) {
     *w = pixel_w;
     *h = pixel_h;
 }
+void stain_display_logical_size(int* w, int* h) {
+    *w = pixel_w;
+    *h = pixel_h;
+}
 void stain_java_resize(int w, int h) {
     ++updates;
     java_w = w;
@@ -625,6 +786,11 @@ void stain_direct_input(const SDL_Event& e, jobject self, jlong code, const Stai
 
 void* stain_symbol(void*, const char* symbol) {
     std::string_view s(symbol);
+    if (s.starts_with("Java_com_roblox_protocols_webview_WebViewProtocol_get"))
+        return reinterpret_cast<void*>(web_key);
+    if (s.ends_with("_MessageBus_getMessageId")) return reinterpret_cast<void*>(web_id);
+    if (s.ends_with("_MessageBus_doSubscribeRaw")) return reinterpret_cast<void*>(web_subscribe);
+    if (s.ends_with("_MessageBus_publishRaw")) return reinterpret_cast<void*>(web_publish);
     if (s == "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2LeaveGame")
         return have_leave ? reinterpret_cast<void*>(leave_game) : nullptr;
     if (s.ends_with("_nativeInitClientSettings")) return reinterpret_cast<void*>(frame_rate_settings);
@@ -677,6 +843,9 @@ void* stain_symbol(void*, const char* symbol) {
         return reinterpret_cast<void*>(configure<jobject>);
     return nullptr;
 }
+
+std::uint64_t stain_display_tick_start() { return camera_now; }
+bool stain::audio::toggle_mute() { return (++mute_toggles & 1) != 0; }
 
 int main() {
     assert(unsetenv("STAIN_ARROW_KEYS") == 0);
@@ -773,6 +942,36 @@ int main() {
     assert(trace == "FAD>GWBDMM");
     assert(camera_queries == 2 && !camera_centered);
     trace.clear();
+    // A free menu pointer polls on the deadline and interaction edges.
+    // Never delay a release, first join, game tick, or return from play.
+    using Phase = StainFrameState::Phase;
+    for (auto menu : {Phase::Menu, Phase::Left, Phase::Failed}) {
+        stain::join::state.store({menu});
+        const int before_camera = camera_queries;
+        stain_activity_tick();
+        camera_now += 3'999'999;
+        stain_activity_tick();
+        assert(camera_queries == before_camera + 1);
+        ++camera_now;
+        stain_activity_tick();
+        assert(camera_queries == before_camera + 2);
+        request_camera = true;
+        dispatch(SDL_Event{.type = SDL_EVENT_MOUSE_BUTTON_DOWN});
+        stain_activity_tick();
+        assert(camera_queries == before_camera + 3 && camera_centered);
+        request_camera = false;
+        stain_activity_tick();
+        assert(camera_queries == before_camera + 4 && !camera_centered);
+        stain::join::state.store({Phase::Joining});
+        stain_activity_tick();
+        stain::join::state.store({Phase::Game});
+        stain_activity_tick();
+        stain_activity_tick();
+        assert(camera_queries == before_camera + 7);
+        assert(trace == "MMMMMMMM");
+        trace.clear();
+    }
+    stain::join::state.store({});
     // A keyboard can disconnect mid-hold without a focus change or key up.
     auto before_removal = input_events;
     SDL_Event unplug{};
@@ -810,6 +1009,7 @@ int main() {
     trace.clear();
     test_surface_transitions();
     test_refresh_rates();
+    test_mute_shortcut();
     test_keyboard_handoff();
     stain_ime_focus(stain_env(), 0, nullptr);
     e = {};
@@ -963,6 +1163,7 @@ int main() {
     stain::join::state.store({});
     have_leave = true;
 
+    test_rejoin();
     assert(unsetenv("STAIN_VERSION_NAME") == 0);
     for (auto* setting : {&have_policy, &have_platform, &have_channel, &have_rates, &have_preferences}) {
         *setting = false;

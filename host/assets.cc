@@ -10,11 +10,13 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
@@ -26,7 +28,7 @@ namespace {
 namespace profile = stain::profile;
 using profile::Stage;
 constexpr std::string_view prefix = "assets/";
-enum class Access { Metadata, Payload, ZipOnly };
+enum class Access { Metadata, Guest, Original, ZipOnly };
 
 // Drop one-use input pages from read-only file mappings. Existing views
 // stay valid. Leave partial pages to their neighbors.
@@ -79,29 +81,50 @@ struct Entry {
     size_t cache_offset;
     std::unique_ptr<uint8_t[]> owned;
     const uint8_t* data = nullptr;
-    std::unique_ptr<uint8_t[]> bc1;
-    std::once_flag converted;
+    std::unique_ptr<uint8_t[]> alternate;
+    std::once_flag alternate_once;
     std::atomic<bool> ready{};
-    const bool texture;
+    bool convertible;
+    bool primary_bc1 = false;
 
     Entry(const depot_Entry& z, size_t offset, bool eligible)
         : zip{uint32_t(z.data), uint32_t(z.size), uint32_t(z.compressed), z.crc, z.method},
-          cache_offset(offset), texture(eligible) {}
+          cache_offset(offset), convertible(eligible) {}
 
-    // Keep the mapped bytes for existing readers and verification. A texture
-    // may have been opened already when the renderer selects its device.
-    const uint8_t* guest_data() {
-        if (!texture || !stain_etc1_fallback) return data;
-        std::call_once(converted, [&] {
-            profile::Scope scope(Stage::Convert);
-            bc1 = stain::etc1_to_bc1({data, zip.size});
-            if (bc1) profile::add(Stage::Convert, zip.size);
-            if (bc1 && !owned) release_pages(data, zip.size);
-        });
-        return bc1 ? bc1.get() : data;
+    std::unique_ptr<uint8_t[]> convert(const uint8_t* raw) const {
+        profile::Scope scope(Stage::Convert);
+        auto bc1 = stain::etc1_to_bc1({raw, zip.size});
+        if (bc1) profile::add(Stage::Convert, zip.size);
+        return bc1;
     }
 
-    void load(const Mapping& apk, const Mapping& cache, bool zip_only) {
+    std::unique_ptr<uint8_t[]> decode(const uint8_t* source, bool zip_only) const {
+        // Both the uncached fallback and the benchmark control require
+        // exactly the declared output length and the APK's CRC.
+        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[zip.size]);
+        if (!buf) return {};
+        if (zip.method == 0) {
+            std::memcpy(buf.get(), source, zip.size);
+        } else {
+            profile::Scope scope(Stage::Inflate);
+            auto decoder = libdeflate_alloc_decompressor();
+            if (!decoder) return {};
+            size_t consumed = 0;
+            auto status = libdeflate_deflate_decompress_ex(
+                decoder, source, zip.compressed, buf.get(), zip.size, &consumed, nullptr);
+            libdeflate_free_decompressor(decoder);
+            // Repeated opens reuse the result. A device change can fault
+            // the input pages back in. Leave the benchmark control alone.
+            if (!zip_only) release_pages(source, zip.compressed);
+            if (status != LIBDEFLATE_SUCCESS || consumed != zip.compressed) return {};
+            profile::add(Stage::Deflate, consumed);
+            profile::add(Stage::Inflate, zip.size);
+        }
+        if (libdeflate_crc32(0, buf.get(), zip.size) != zip.crc) return {};
+        return buf;
+    }
+
+    void load(const Mapping& apk, const Mapping& cache, bool zip_only, bool fallback) {
         auto source = apk.data + zip.data;
         if (!zip_only) {
             if (zip.method == 0) {
@@ -122,30 +145,36 @@ struct Entry {
             }
         }
 
-        // Both the uncached fallback and the benchmark control require
-        // exactly the declared output length and the APK's CRC.
-        std::unique_ptr<uint8_t[]> buf(new (std::nothrow) uint8_t[zip.size]);
+        auto buf = decode(source, zip_only);
         if (!buf) return;
-        if (zip.method == 0) {
-            std::memcpy(buf.get(), source, zip.size);
-        } else {
-            profile::Scope scope(Stage::Inflate);
-            auto decoder = libdeflate_alloc_decompressor();
-            if (!decoder) return;
-            size_t consumed = 0;
-            auto status = libdeflate_deflate_decompress_ex(
-                decoder, source, zip.compressed, buf.get(), zip.size, &consumed, nullptr);
-            libdeflate_free_decompressor(decoder);
-            // The fallback retains the decoded copy. No later read needs
-            // these compressed input pages. Leave the benchmark control alone.
-            if (!zip_only) release_pages(source, zip.compressed);
-            if (status != LIBDEFLATE_SUCCESS || consumed != zip.compressed) return;
-            profile::add(Stage::Deflate, consumed);
-            profile::add(Stage::Inflate, zip.size);
+        // On a cache miss no raw view has escaped yet. Keep just the
+        // converted image until a reader actually needs the original.
+        if (fallback && convertible) {
+            if (auto bc1 = convert(buf.get())) {
+                buf = std::move(bc1);
+                primary_bc1 = true;
+            } else {
+                convertible = false;
+            }
         }
-        if (libdeflate_crc32(0, buf.get(), zip.size) != zip.crc) return;
         owned = std::move(buf);
         data = owned.get();
+    }
+
+    const uint8_t* bytes(const Mapping& apk, bool fallback) {
+        if (!convertible || fallback == primary_bc1) return data;
+        // The device can change while existing readers still hold views.
+        // Never replace either published representation.
+        std::call_once(alternate_once, [&] {
+            if (primary_bc1) {
+                alternate = decode(apk.data + zip.data, false);
+            } else {
+                alternate = convert(data);
+                if (alternate && !owned) release_pages(data, zip.size);
+            }
+        });
+        if (alternate) return alternate.get();
+        return primary_bc1 ? nullptr : data;
     }
 };
 
@@ -154,7 +183,8 @@ struct Entry {
 struct AAssetManager {
     Mapping apk, cache;
     std::unordered_map<std::string_view, Entry> entries;
-    std::vector<std::string_view> names;
+    std::mutex directory_mutex;
+    std::unordered_map<std::string, std::string> directories;
 
     bool init(const char* path) {
         profile::Scope scope(Stage::AssetIndex);
@@ -162,8 +192,8 @@ struct AAssetManager {
         auto start = stain_directory(apk.data, apk.size);
         auto end = stain_directory_end(apk.data, apk.size);
         if (!start || end <= start || end + 22 > apk.size) return false;
-        // The EOCD count bounds the number of assets. Reserve buckets once
-        // without allocating an Entry for each non-asset.
+        // The EOCD count includes non-assets. Reserve enough buckets
+        // to avoid a resize while validating the directory.
         auto count = apk.data[end + 10] + (apk.data[end + 11] << 8);
         entries.reserve(count);
         size_t offset = 0;
@@ -180,10 +210,11 @@ struct AAssetManager {
             if (name.find('\0') != name.npos ||
                 !entries.try_emplace(name, z, offset, texture).second)
                 return false;
-            names.push_back(name);
             if (z.method == 8) offset += z.size;
         }
         if (count || entries.empty()) return false;
+        // Keep lookup chains short without retaining buckets for non-assets.
+        entries.rehash(2 * entries.size());
         if (offset) {
             std::string filename(path);
             filename.resize(filename.rfind('/') + 1);
@@ -199,13 +230,50 @@ struct AAssetManager {
         return true;
     }
 
-    Entry* view(std::string_view name, Access access = Access::Payload) {
+    std::string_view directory(const char* requested) {
+        std::string path(requested);
+        if (!path.empty() && path.back() != '/') path += '/';
+        std::lock_guard lock(directory_mutex);
+        auto it = directories.find(path);
+        if (it != directories.end()) return it->second;
+
+        std::vector<std::string_view> files;
+        size_t size = 0;
+        for (const auto& [key, entry] : entries) {
+            auto name = key;
+            if (!name.starts_with(path)) continue;
+            name.remove_prefix(path.size());
+            if (name.find('/') != name.npos) continue;
+            files.push_back(name);
+            size += name.size() + 1;
+        }
+        // The ZIP names lack C terminators. Pack each enumerated directory
+        // once, without retaining misses or allocating per filename. The
+        // map never erases a listing and rehash preserves references.
+        if (files.empty()) return {};
+        std::sort(files.begin(), files.end());
+        std::string listing;
+        listing.reserve(size);
+        for (auto file : files) {
+            listing += file;
+            listing += '\0';
+        }
+        return directories.emplace(std::move(path), std::move(listing)).first->second;
+    }
+
+    struct View {
+        const Entry* entry;
+        const uint8_t* data;
+    };
+
+    View view(std::string_view name, Access access = Access::Guest) {
         auto it = entries.find(name);
         if (it == entries.end()) {
             profile::add(Stage::AssetMiss);
-            return nullptr;
+            return {};
         }
         auto& entry = it->second;
+        const bool fallback = access == Access::Guest && stain_etc1_fallback;
         // Repeated lookups can skip the once callback machinery. Publish
         // the complete result, including a failed decode, to later readers.
         if (!entry.ready.load(std::memory_order_acquire)) {
@@ -214,15 +282,17 @@ struct AAssetManager {
             // Only immutable metadata may be used while a load is in flight.
             if (access == Access::Metadata) {
                 profile::add(Stage::AssetHit);
-                return &entry;
+                return {&entry, nullptr};
             }
             std::call_once(entry.once, [&] {
-                entry.load(apk, cache, access == Access::ZipOnly);
+                entry.load(apk, cache, access == Access::ZipOnly, fallback);
                 entry.ready.store(true, std::memory_order_release);
             });
         }
-        profile::add(entry.data ? Stage::AssetHit : Stage::AssetMiss);
-        return entry.data ? &entry : nullptr;
+        auto data = entry.data;
+        if (data && access != Access::Metadata) data = entry.bytes(apk, fallback);
+        profile::add(data ? Stage::AssetHit : Stage::AssetMiss);
+        return data ? View{&entry, data} : View{};
     }
 
     // Reopening /proc/self/fd keeps the original inode, even across an
@@ -240,39 +310,32 @@ struct AAsset {
     off_t pos;
 };
 
-namespace {
-std::unique_ptr<AAssetManager> manager;
-
 struct AAssetDir {
-    std::vector<std::string> files;
+    std::string_view files;
     size_t pos = 0;
 };
+
+namespace {
+std::unique_ptr<AAssetManager> manager;
 
 AAssetManager* AAssetManager_fromJava(void*, void*) { return manager.get(); }
 
 AAsset* AAssetManager_open(AAssetManager* mgr, const char* name, int mode) {
     if (!mgr || !name || mode < 0 || mode > 3) return nullptr;
-    auto entry = mgr->view(name);
-    return entry ? new (std::nothrow) AAsset{entry, entry->guest_data(), 0} : nullptr;
+    auto [entry, data] = mgr->view(name);
+    return entry ? new (std::nothrow) AAsset{entry, data, 0} : nullptr;
 }
 
 AAssetDir* AAssetManager_openDir(AAssetManager* mgr, const char* path) {
     if (!mgr || !path) return nullptr;
-    std::string dir(path);
-    if (!dir.empty() && dir.back() != '/') dir += '/';
-    auto result = std::make_unique<AAssetDir>();
-    for (auto name : mgr->names) {
-        if (!name.starts_with(dir)) continue;
-        name.remove_prefix(dir.size());
-        if (name.find('/') == name.npos) result->files.emplace_back(name);
-    }
-    std::sort(result->files.begin(), result->files.end());
-    return result.release();
+    return new (std::nothrow) AAssetDir{mgr->directory(path)};
 }
 
 const char* AAssetDir_getNextFileName(AAssetDir* dir) {
     if (!dir || dir->pos >= dir->files.size()) return nullptr;
-    return dir->files[dir->pos++].c_str();
+    auto file = dir->files.data() + dir->pos;
+    dir->pos += std::strlen(file) + 1;
+    return file;
 }
 
 void AAssetDir_rewind(AAssetDir* dir) { if (dir) dir->pos = 0; }
@@ -323,7 +386,7 @@ int AAsset_openFileDescriptor(AAsset* asset, off_t* start, off_t* length) {
 
 // Enumerate independently, checking file count, names, sizes, contents and EOF.
 // libzip handles only verification, outside both timed sections.
-bool verify() {
+bool verify(const std::vector<std::string_view>& names) {
     int fd = manager->open_apk();
     if (fd < 0) return false;
     std::unique_ptr<zip_t, decltype(&zip_discard)> zip(zip_fdopen(fd, 0, nullptr), zip_discard);
@@ -341,8 +404,8 @@ bool verify() {
         std::string_view name(st.name);
         if (!name.starts_with(prefix) || name.ends_with('/')) continue;
         name.remove_prefix(prefix.size());
-        if (index == manager->names.size() || name != manager->names[index++]) return false;
-        auto entry = manager->view(name);
+        if (index == names.size() || name != names[index++]) return false;
+        auto [entry, data] = manager->view(name, Access::Original);
         if (!entry || entry->zip.size != st.size) return false;
         std::unique_ptr<zip_file_t, decltype(&zip_fclose)> file(
             zip_fopen_index(zip.get(), i, 0), zip_fclose);
@@ -350,12 +413,12 @@ bool verify() {
         size_t pos = 0;
         while (pos < st.size) {
             auto n = zip_fread(file.get(), buf, std::min(sizeof(buf), st.size - pos));
-            if (n <= 0 || std::memcmp(entry->data + pos, buf, n)) return false;
+            if (n <= 0 || std::memcmp(data + pos, buf, n)) return false;
             pos += n;
         }
         if (zip_fread(file.get(), buf, 1) != 0) return false;
     }
-    return index == manager->names.size();
+    return index == names.size();
 }
 } // namespace
 
@@ -369,19 +432,27 @@ bool stain_assets_init(const char* path) {
 
 bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
     if (!manager || !name || !bytes) return false;
-    auto entry = manager->view(name, data ? Access::Payload : Access::Metadata);
+    auto [entry, payload] = manager->view(name, data ? Access::Guest : Access::Metadata);
     if (!entry) return false;
-    if (data) *data = entry->guest_data();
+    if (data) *data = payload;
     *bytes = entry->zip.size;
     return true;
 }
 
 int stain_assets_benchmark(bool zip_only) {
     if (!manager) return 1;
-    auto access = zip_only ? Access::ZipOnly : Access::Payload;
-    auto pass = [access] {
-        for (auto name : manager->names) {
-            if (!manager->view(name, access)) return false;
+    auto access = zip_only ? Access::ZipOnly : Access::Original;
+    // Only the benchmark needs archive order. Every key points into the
+    // same central-directory mapping, so the name address orders records.
+    std::vector<std::string_view> names;
+    names.reserve(manager->entries.size());
+    for (const auto& [name, entry] : manager->entries) names.push_back(name);
+    std::sort(names.begin(), names.end(), [](auto a, auto b) {
+        return std::less<const char*>{}(a.data(), b.data());
+    });
+    auto pass = [access, &names] {
+        for (auto name : names) {
+            if (!manager->view(name, access).entry) return false;
         }
         return true;
     };
@@ -392,9 +463,9 @@ int stain_assets_benchmark(bool zip_only) {
     // Consume the payload in both paths, including the page faults a view
     // alone can defer. Use the same streaming workload and entry order.
     uint32_t crc = 0;
-    for (auto name : manager->names) {
-        auto entry = manager->view(name, access);
-        crc = libdeflate_crc32(crc, entry->data, entry->zip.size);
+    for (auto name : names) {
+        auto [entry, data] = manager->view(name, access);
+        crc = libdeflate_crc32(crc, data, entry->zip.size);
     }
     auto consumed = Clock::now();
     for (int i = 0; i < 64; ++i) if (!pass()) return 1;
@@ -404,11 +475,11 @@ int stain_assets_benchmark(bool zip_only) {
         bytes += entry.zip.size;
         if (!entry.owned) mapped += entry.zip.size;
     }
-    bool ok = verify();
+    bool ok = verify(names);
     using Micros = std::chrono::duration<double, std::micro>;
     std::printf("{\"assets\":%zu,\"bytes\":%zu,\"mapped_bytes\":%zu,"
                 "\"stream_us\":%.3f,\"crc32\":%u,\"first_us\":%.3f,\"repeat64_us\":%.3f,\"verified\":%s}\n",
-                manager->names.size(), bytes, mapped, Micros(consumed - start).count(), crc, Micros(first - start).count(),
+                names.size(), bytes, mapped, Micros(consumed - start).count(), crc, Micros(first - start).count(),
                 Micros(end - consumed).count(), ok ? "true" : "false");
     return ok ? 0 : 1;
 }

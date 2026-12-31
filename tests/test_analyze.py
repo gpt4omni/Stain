@@ -22,6 +22,20 @@ def sample(game=True, **changes):
     }, **changes)
 
 
+def timing(gaps_us, overflow=(), **changes):
+    retained = sorted(gaps_us, reverse=True)
+    gaps = retained + list(overflow)
+    n = len(retained)
+    return sample(presents=len(gaps), frame_count=n, frame_overflow=len(overflow),
+                  p50_ms=retained[n // 2] / 1000 if n else None,
+                  p95_ms=retained[n // 20] / 1000 if n else None,
+                  p99_ms=retained[n // 100] / 1000 if n else None,
+                  max_ms=max(gaps) / 1000 if gaps else None,
+                  frame_tail_1pct_us=sum(retained[:(n + 99) // 100]),
+                  frames_over_60hz=sum(us > 16_667 for us in gaps),
+                  frames_over_100ms=sum(us > 100_000 for us in gaps), **changes)
+
+
 class Analysis(unittest.TestCase):
     def setUp(self):
         files = tempfile.TemporaryDirectory()
@@ -53,6 +67,84 @@ class Analysis(unittest.TestCase):
         old = self.save("old.jsonl", sample(), row, sample(rss_mib=None))
         self.assertNotIn("Gameplay RSS", self.output(old))
         self.assertNotIn("Game RSS MiB", self.output(old, a))
+
+    def test_process_high_water_is_distinct_from_sampled_peaks(self):
+        menu = sample(False, rss_mib=1800, peak_rss_mib=2100)
+        shutdown = sample(rss_mib=None, peak_rss_mib=2500,
+                          stages={"shutdown": {"count": 1, "ns": 1, "max_ns": 1, "units": 0}})
+        a = self.save("1.jsonl", menu, sample(), sample(rss_mib=900, peak_rss_mib=2100), shutdown)
+        b = self.save("2.jsonl", sample(), sample(rss_mib=810, peak_rss_mib=2000))
+        output = self.output(a, b)
+        self.assertIn("Peak RSS 1,800.0 MiB sampled", output)
+        self.assertIn("Process high-water RSS   2,500.0 MiB", output)
+        self.assertIn("900.0 MiB sampled peak", output)
+        self.assertRegex(output, r"Game peak MiB.*-10\.0%")
+        self.assertRegex(output, r"Process peak MiB.*-20\.0%")
+        old = self.save("old.jsonl", sample(), sample(peak_rss_mib=None))
+        self.assertNotIn("Process high-water", self.output(old))
+        self.assertNotIn("Process peak MiB", self.output(old, b))
+
+    def test_median_of_checkpoint_lows_uses_mean_of_longest_gaps(self):
+        first = timing([1_000] * 99 + [20_000])
+        second = timing([2_000] * 99 + [4_000, 6_000])
+        third = timing([1_000] * 198 + [10_000] * 3)
+        join = timing([900_000], stages={"join": {"count": 1, "ns": 1, "max_ns": 1, "units": 0}})
+        path = self.save("1.jsonl", timing([800_000]), first, second, join, third)
+        run = analyze.read(path)
+        self.assertEqual(run.lows, [50, 200, 100])
+        self.assertEqual(run.median_low, 100)
+        self.assertEqual(run.typical("p99_ms"), 4)
+        self.assertEqual(run.over_100ms, 0)
+        other = self.save("2.jsonl", sample(), timing([1_000] * 198 + [3_000, 7_000]))
+        output = self.output(path, other)
+        self.assertIn("1% low   100.0 FPS median over 3 checkpoints   50.0 FPS worst checkpoint", output)
+        self.assertIn("a single gap", output)
+        self.assertRegex(output, r"Median 1% low FPS.*\+100\.0%")
+
+    def test_gap_rate_counts_overflow_and_time_without_presents(self):
+        burst = timing([1_000] * 99 + [100_000], overflow=[100_001, 150_000])
+        path = self.save("1.jsonl", sample(), burst, timing([], interval_ms=2500),
+                         timing([2_700_000], interval_ms=1500))
+        run = analyze.read(path)
+        self.assertEqual(run.lows[0], 10)
+        self.assertEqual(len(run.lows), 2)
+        self.assertEqual(run.over_100ms, 3)
+        self.assertEqual(run.long_gaps_per_minute, 36)
+        clean = self.save("2.jsonl", sample(), timing([10_000] * 100))
+        output = self.output(path, clean)
+        self.assertIn("2 frames omitted from percentiles and 1% lows", output)
+        self.assertIn("Completed gaps over 100 ms   3 in 5.00 s measured   (36.00/min)", output)
+        self.assertIn("without presents total 2.50 s", output)
+        self.assertRegex(output, r">100 ms gaps/min.*-100\.0%")
+        self.assertNotIn("Median 1% low FPS", output)
+        line = next(s for s in self.output(clean, path).splitlines() if s.startswith(">100 ms gaps/min"))
+        self.assertTrue(line.endswith("0.000 →    36.000"))
+
+    def test_older_empty_and_partial_rows_do_not_imply_a_zero_tail(self):
+        older = self.save("1.jsonl", sample(), sample(max_ms=1500))
+        empty = self.save("2.jsonl", sample(), timing([]))
+        for path in (older, empty):
+            self.assertNotIn("1% low", self.output(path))
+            self.assertNotIn("Completed gaps over 100 ms", self.output(path))
+        measured = timing([1_000, 110_000])
+        mixed = self.save("3.jsonl", sample(), measured, sample())
+        full = self.save("4.jsonl", sample(), measured)
+        output = self.output(mixed, full)
+        self.assertIn("Some checkpoints lack 1% low data", output)
+        self.assertIn("Some checkpoints lack counts of gaps over 100 ms", output)
+        self.assertIn("1 in 1.00 s measured", self.output(mixed))
+        self.assertNotIn("Median 1% low FPS", output)
+        self.assertNotIn(">100 ms gaps/min", output)
+
+    def test_inconsistent_timing_and_memory_counters(self):
+        row = timing([1_000] * 101)
+        for bad in (dict(row, frame_tail_1pct_us=1), dict(row, frame_tail_1pct_us=2**33),
+                    dict(row, frame_tail_1pct_us=-1), dict(row, frame_count=1.5),
+                    dict(row, frames_over_100ms=True), dict(row, frames_over_100ms=1),
+                    dict(row, frames_over_100ms=102, frames_over_60hz=102),
+                    dict(row, peak_rss_mib=-1), dict(timing([]), frame_tail_1pct_us=1)):
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                analyze.read(self.save("1.jsonl", sample(), bad))
 
     def test_weighted_throughput_excludes_loading_and_incomplete_transitions(self):
         file = self.save("99.jsonl", sample(False, presents=3000), sample(presents=1900),
@@ -333,6 +425,18 @@ class Analysis(unittest.TestCase):
         with latest.open("ab") as stream:
             stream.write(b'{"elapsed_ms":')
         self.assertIn("100.0 FPS", self.output())
+
+    def test_open_stream_uses_same_validation_and_does_not_close_the_input(self):
+        first = timing([1_000], elapsed_ms=1000)
+        last = timing([110_000], elapsed_ms=2000)
+        path = self.save("1.jsonl", first, last)
+        stream = io.BytesIO(path.read_bytes() + b'{"elapsed_ms":')
+        self.assertEqual(analyze.read_stream(stream), analyze.read(path))
+        self.assertFalse(stream.closed)
+        with self.assertRaisesRegex(ValueError, "nonconsecutive"):
+            analyze.read_stream(io.BytesIO(path.read_bytes() * 2))
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            analyze.read_stream(io.BytesIO(b"x" * 65537))
 
     def test_no_performance_claims_for_menus_or_failed_joins(self):
         self.save("1.jsonl", sample(False), sample(join_duration_ms=40),

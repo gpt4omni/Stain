@@ -82,9 +82,13 @@ struct Checkpoint {
     Snapshot snapshot;
     bool profile_ready{};
 };
-inline Checkpoint checkpoint(bool finish) {
-    std::lock_guard guard(timing_mutex);
-    return {snapshot_locked(), profile::cut(finish)};
+inline std::optional<Checkpoint> checkpoint(bool finish) {
+    // A periodic checkpoint already holds the sampling lock. Never make
+    // a presenter wait on a preempted join callback through that lock.
+    std::unique_lock guard(timing_mutex, std::defer_lock);
+    if (finish) guard.lock();
+    else if (!guard.try_lock()) return {};
+    return Checkpoint{snapshot_locked(), profile::cut(finish)};
 }
 
 // Bind a possible failure to the attempt in which the call began. Never

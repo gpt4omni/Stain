@@ -8,28 +8,51 @@ export XDG_DATA_HOME="$tmp/data with spaces" HOME=$tmp
 # Strip inherited Stain variables even when an old value is not valid UTF-8.
 export STAIN_BOOT_TRACE=$'\xff' STAIN_JNI_TRACE=1 STAIN_METER=/wrong STAIN_RENDER_SCALE=62
 export STAIN_FPS_TARGET=600 STAIN_ARROW_KEYS=game STAIN_RESOLUTION=logical STAIN_TRACE_FILE=/wrong
+export STAIN_BACKGROUND_FPS=180 STAIN_VOLUME=50 STAIN_REJOIN=1 STAIN_ARROW_SPEED=123
 unset EXPECTED_SCALE EXPECTED_FPS EXPECTED_ARROWS EXPECTED_RESOLUTION EXPECTED_TRACE EXIT_BEFORE_SAMPLE HOLD_PROFILE
+unset EXPECTED_BACKGROUND_FPS EXPECTED_VOLUME EXPECTED_REJOIN EXPECTED_ARROW_SPEED EXPECTED_SYNC
 mkdir -p "$tmp"/{bin,build,packaging}
 cp "$repo/bin/install" "$tmp/bin/"
 cp "$repo"/packaging/{stain.desktop,stain-meter.desktop,stain.svg} "$tmp/packaging/"
 cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
-printf 'raise SystemExit(13)\n' > build/packages.py
+cat >build/packages.py <<'TEST'
+import os, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
+if "EXPECTED_SYNC" not in os.environ:
+    raise SystemExit(13)
+assert sys.argv[1:] == ["sync", "--root", os.environ["XDG_DATA_HOME"] + "/stain/packages"]
+print("updated")
+TEST
 printf 'raise AssertionError("unexpected webview")\n' > build/webview.py
+printf 'READY = True\n' > build/flags_ui.py
 cp packaging/stain.svg build/launcher.svg
 cat >build/launcher.py <<'TEST'
-import pathlib, sys
-assert sys.flags.isolated
+import importlib.util, pathlib, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
 assert sys.argv[1:] == [str(pathlib.Path(__file__).with_name("stain"))]
 assert pathlib.Path(__file__).with_name("webview.py").is_file()
+spec = importlib.util.spec_from_file_location("flags_ui", pathlib.Path(__file__).with_name("flags_ui.py"))
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert module.READY
 print("launcher")
 TEST
 cat >build/analyze.py <<'TEST'
 import os, sys
-assert sys.flags.isolated
+assert sys.flags.isolated and sys.dont_write_bytecode
 assert sys.argv[1] == os.environ["XDG_DATA_HOME"] + "/stain/profiles"
 print(*sys.argv[2:])
 TEST
+cat >build/fastflags.py <<'TEST'
+import json, pathlib, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
+if sys.argv[1:] == ["check", "-"]:
+    raise SystemExit(14)
+print(json.dumps([pathlib.Path(__file__).name, *sys.argv[1:]]))
+TEST
+cp build/fastflags.py build/shaders.py
+cp build/fastflags.py build/diagnostics.py
 cat >build/stain-runtime <<'TEST'
 #!/bin/bash
 set -eu
@@ -38,7 +61,11 @@ root="$HOME/data with spaces/stain"
 [[ ${STAIN_RENDER_SCALE-unset} == "${EXPECTED_SCALE-unset}" ]]
 [[ ${STAIN_RESOLUTION-unset} == "${EXPECTED_RESOLUTION-unset}" ]]
 [[ ${STAIN_FPS_TARGET-unset} == "${EXPECTED_FPS-unset}" ]]
+[[ ${STAIN_BACKGROUND_FPS-unset} == "${EXPECTED_BACKGROUND_FPS-unset}" ]]
+[[ ${STAIN_VOLUME-unset} == "${EXPECTED_VOLUME-unset}" ]]
+[[ ${STAIN_REJOIN-unset} == "${EXPECTED_REJOIN-unset}" ]]
 [[ ${STAIN_ARROW_KEYS-unset} == "${EXPECTED_ARROWS-unset}" ]]
+[[ ${STAIN_ARROW_SPEED-unset} == "${EXPECTED_ARROW_SPEED-unset}" ]]
 if [[ -v EXPECTED_TRACE ]]; then
     [[ $STAIN_TRACE_FILE == "$root/profiles/"*.jsonl && ! -e $STAIN_TRACE_FILE ]]
     [[ -v STAIN_METER ]]
@@ -78,13 +105,29 @@ bin/install --no-build >/dev/null
 cd "$HOME/.local/bin"
 [[ -L stain ]]
 root="$XDG_DATA_HOME/stain"
-[[ $(./stain --help) == *"stain report game"* ]]
-[[ $(./stain --help) == *"reports persist after exit"* ]]
-[[ $(./stain --help) == *"--scale N"* ]]
-[[ $(./stain --help) == *"--resolution logical|native"* ]]
-[[ $(./stain --help) == *"--arrows camera|game"* ]]
+help=$(./stain --help)
+for term in "Stain 0.6.0" "stain report game" "reports persist after exit" "stain rejoin" "stain flags" \
+    "stain shaders" "experimental Gamescope effects" "stain diagnostics [--json]" \
+    "--scale N" "--resolution logical|native|WIDTHxHEIGHT" "--arrows camera|game" "--arrow-speed N" "default 200%" \
+    "--background-fps off|N" "--volume N"; do
+    [[ $help == *"$term"* ]]
+done
 [[ $(./stain) == launcher && $(./stain launcher) == launcher ]]
 [[ $(./stain analyze before after) == "before after" ]]
+# Standalone helpers own their syntax and exit status. Running them needs no game install.
+[[ $(./stain flags) == '["fastflags.py"]' ]]
+[[ $(./stain flags --help) == '["fastflags.py", "--help"]' ]]
+[[ $(./stain flags import -- '-my flags.json') == '["fastflags.py", "import", "--", "-my flags.json"]' ]]
+if ./stain flags check -; then exit 1; else [[ $? == 14 ]]; fi
+[[ $(./stain diagnostics --json) == '["diagnostics.py", "--json"]' ]]
+[[ $(./stain shaders list) == '["shaders.py", "list"]' ]]
+[[ $(./stain shaders rejoin effect --volume 0) == '["shaders.py", "rejoin", "effect", "--volume", "0"]' ]]
+# Importing sibling tools must leave the installed bundle safe to replace.
+[[ ! -e "$HOME/.local/lib/stain/__pycache__" ]]
+"$HOME/bin/install" --no-build >/dev/null
+if ./stain rejoin 12345 2>message; then exit 1; else [[ $? == 2 ]]; fi
+if ./stain rejoin >output 2>message; then exit 1; else [[ $? == 1 && ! -s output ]]; fi
+grep -q 'No saved server.*Servers' message
 for bad in 24 101 75.5 "75 --other" 18446744073709551691; do
     if ./stain meter --scale "$bad" >output 2>message; then exit 1; else [[ $? == 2 ]]; fi
     [[ ! -s output ]]
@@ -94,8 +137,17 @@ if ./stain smoke --scale 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'stain play --scale 75' message
 if ./stain play --arrows raw 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'camera or game' message
-if ./stain play --resolution auto 2>message; then exit 1; else [[ $? == 2 ]]; fi
-grep -q 'logical or native' message
+if ./stain play --arrow-speed 501 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q -- '--arrow-speed takes 25 to 500' message
+for bad in auto 319x180 7680x4321 0320x180 320x0180 320X180 320×180 '320x180 '; do
+    if ./stain play --resolution "$bad" >output 2>message; then exit 1; else [[ $? == 2 ]]; fi
+    [[ ! -s output ]]
+    grep -q 'logical, native or WIDTHxHEIGHT' message
+done
+if ./stain rejoin --volume 101 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q -- '--volume takes 0 to 100' message
+if ./stain profile --background-fps 14 2>message; then exit 1; else [[ $? == 2 ]]; fi
+grep -q -- '--background-fps takes off or 15 to 240' message
 if ./stain smoke --resolution logical --resolution native 2>message; then exit 1; else [[ $? == 2 ]]; fi
 grep -q 'Use each option once' message
 if ./stain report game 2>message; then exit 1; else [[ $? == 1 ]]; fi
@@ -119,14 +171,44 @@ with open("verified.txt", "w") as receipt:
         print(f, st.st_size, st.st_mtime_ns, st.st_ino, file=receipt)
 PY
 ./stain doctor >/dev/null
+[[ $(EXPECTED_SYNC=1 ./stain sync) == updated ]]
 [[ $(./stain) == launcher ]]
 [[ $(EXPECTED_FPS=2000 EXPECTED_SCALE=25 ./stain play --scale 25 --fps 2000) == started ]]
 [[ $(EXPECTED_FPS=4000 ./stain play --fps 4000) == started ]]
 [[ $(EXPECTED_FPS=240 EXPECTED_ARROWS=game EXPECTED_SCALE=75 ./stain play --scale 75 --fps 240 --arrows game) == started ]]
 [[ $(./stain play --arrows camera) == started ]]
+[[ $(./stain play --arrow-speed 200) == started ]]
+[[ $(EXPECTED_ARROW_SPEED=100 ./stain play --arrow-speed 100) == started ]]
+[[ $(EXPECTED_ARROW_SPEED=25 ./stain play --arrow-speed 25 --arrows camera) == started ]]
+[[ $(EXPECTED_ARROWS=game ./stain play --arrow-speed 500 --arrows game) == started ]]
+[[ $(EXPECTED_ARROWS=game ./stain play --arrows game --arrow-speed 25) == started ]]
 [[ $(EXPECTED_RESOLUTION=native ./stain play --resolution native) == started ]]
 [[ $(EXPECTED_RESOLUTION=logical EXPECTED_SCALE=75 EXPECTED_FPS=240 EXPECTED_ARROWS=game \
     ./stain play --resolution logical --scale 75 --fps 240 --arrows game) == started ]]
+[[ $(EXPECTED_RESOLUTION=320x180 EXPECTED_VOLUME=0 EXPECTED_BACKGROUND_FPS=15 \
+    ./stain play --resolution 320x180 --volume 0 --background-fps 15) == started ]]
+# A missing, empty or linked record is never sent to the runtime. It validates
+# the contents of a real record while the launcher holds the profile lock.
+record="$root/player/last-server"
+mkdir "$record"
+if ./stain rejoin 2>message; then exit 1; else [[ $? == 1 ]]; fi
+grep -q 'No saved server' message
+rmdir "$record"
+touch "$record"
+if ./stain rejoin 2>message; then exit 1; else [[ $? == 1 ]]; fi
+grep -q 'No saved server' message
+ln -sf ../last-check "$record"
+if ./stain rejoin 2>message; then exit 1; else [[ $? == 1 ]]; fi
+grep -q 'No saved server' message
+rm "$record"
+printf 'placeId=1&gameInstanceId=11111111-1111-4111-8111-111111111111\n' >"$record"
+chmod 600 "$record"
+[[ $(EXPECTED_REJOIN=1 ./stain rejoin) == started ]]
+[[ $(EXPECTED_REJOIN=1 EXPECTED_RESOLUTION=1920x1080 EXPECTED_FPS=144 EXPECTED_ARROW_SPEED=500 \
+    EXPECTED_SCALE=75 EXPECTED_BACKGROUND_FPS=240 EXPECTED_VOLUME=55 \
+    ./stain rejoin --fps 144 --scale 75 --resolution 1920x1080 --arrows camera --background-fps 240 --volume 55 \
+    --arrow-speed 500) == started ]]
+[[ $(./stain play --background-fps off --volume 100) == started ]]
 [[ $(./stain play) == started ]]
 [[ $(EXPECTED_SCALE=75 ./stain play --scale 75) == started ]]
 [[ $(./stain play --scale 100) == started ]]
@@ -134,7 +216,8 @@ PY
 if ./stain play '1818&something' 2>/dev/null; then exit 1; fi
 
 # A smoke run cannot create or replace player reports.
-EXPECTED_SCALE=50 EXPECTED_RESOLUTION=logical ./stain smoke --scale 50 --resolution logical >/dev/null
+EXPECTED_SCALE=50 EXPECTED_RESOLUTION=7680x4320 EXPECTED_VOLUME=0 \
+    ./stain smoke --scale 50 --resolution 7680x4320 --volume 0 >/dev/null
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
@@ -149,6 +232,8 @@ for mode in play smoke; do
     [[ $ready == ready ]]
     if [[ $mode == play ]]; then
         blocked=meter
+        if timeout 5 ./stain rejoin >output 2>message; then exit 1; else [[ $? == 1 && ! -s output ]]; fi
+        grep -q 'already using this profile' message
         ./stain smoke >/dev/null
         ./stain doctor >/dev/null
         ./stain assets
@@ -264,10 +349,14 @@ for latest in '{"phase":"menu","game_loaded":false,"join_status":"left"}' \
 done
 echo stale >"$root/frames.json"
 if ./stain meter --scale 75 --scale 80 2>message; then exit 1; else [[ $? == 2 ]]; fi
+if ./stain meter --resolution 320x179 2>message; then exit 1; else [[ $? == 2 ]]; fi
+[[ $(EXPECTED_REJOIN=1 ./stain rejoin) == started ]]
+[[ $(cat "$root/game.json") == "$game" ]]
 [[ $(cat "$root/frames.json") == stale ]]
-EXPECTED_SCALE=99 EXPECTED_RESOLUTION=logical ./stain meter --scale 99 --resolution logical >/dev/null
-EXPECTED_TRACE=1 EXPECTED_FPS=360 EXPECTED_SCALE=75 EXPECTED_RESOLUTION=logical \
-    ./stain profile --fps 360 --resolution logical --scale 75 >/dev/null
+EXPECTED_SCALE=99 EXPECTED_RESOLUTION=853x481 EXPECTED_BACKGROUND_FPS=60 \
+    ./stain meter --scale 99 --resolution 853x481 --background-fps 60 >/dev/null
+EXPECTED_TRACE=1 EXPECTED_FPS=360 EXPECTED_SCALE=75 EXPECTED_RESOLUTION=1080x1920 \
+    ./stain profile --fps 360 --resolution 1080x1920 --scale 75 >/dev/null
 EXPECTED_TRACE=1 ./stain profile >/dev/null
 [[ $(find "$root/profiles" -name '*.jsonl' | wc -l) == 2 ]]
 [[ $(./stain report) == '{"phase":"menu"}' ]]

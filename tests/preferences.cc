@@ -90,14 +90,50 @@ int main() {
     assert(!prefs.commit(pending.c_str(), file.c_str()));
     assert(read(file) == settings("60", "8") && visible() == read(file));
 
-    // A nested file is not the player's sibling save.
+    // A change to the camera must survive a launch override and a restart.
+    auto camera = [](std::string fps, std::string sensitivity) {
+        return "<Properties><int name=\"FramerateCap\">" + fps +
+               "</int><float name=\"MouseSensitivity\">" + sensitivity +
+               "</float><token name=\"CameraMode\">0</token></Properties>";
+    };
+    std::ofstream(file) << camera("60", "0.35");
+    prefs.configure(root, 90);
+    assert(visible() == camera("90", "0.35"));
+    std::ofstream(pending) << camera("90", "0.85");
+    assert(!prefs.commit(pending.c_str(), file.c_str()));
+    assert(visible() == camera("90", "0.85") && read(file) == camera("60", "0.85"));
+    prefs.configure(root, 0);
+    assert(!prefs.view(file) && read(file) == camera("60", "0.85"));
+
+    // Moving the old file aside hides the snapshot. A retry of a failed save
+    // must still restore the original limit and keep the edited sensitivity.
+    prefs.configure(root, 4000);
+    assert(!prefs.commit(file.c_str(), file.c_str()) && visible() == camera("4000", "0.85"));
+    assert(!prefs.commit(file.c_str(), (root / "backup").c_str()) && !prefs.view(file));
+    fs::create_directory(file);
+    std::ofstream(pending) << camera("4000", "1.00");
+    assert(prefs.commit(pending.c_str(), file.c_str()) == -1 && !prefs.view(file));
+    assert(read(pending) == camera("4000", "1.00"));
+    fs::remove(file);
+    assert(!prefs.commit(pending.c_str(), file.c_str()));
+    assert(visible() == camera("4000", "1.00") && read(file) == camera("60", "1.00"));
+
+    // A nested file is not the player's sibling save. The new file and its
+    // chosen limit take precedence over the old snapshot on later saves.
     prefs.configure(root, 144);
+    auto prior = prefs.view(file);
+    assert(prior);
     fs::create_directory(pending);
     const auto nested = fs::path(pending) / "child";
-    std::ofstream(nested) << settings("144");
+    assert(prefs.commit(nested.c_str(), file.c_str()) == -1 && prefs.view(file) == prior);
+    std::ofstream(nested) << camera("144", "1.25");
     assert(!prefs.commit(nested.c_str(), file.c_str()));
-    assert(read(file) == settings("144"));
+    assert(read(file) == camera("144", "1.25") && !prefs.view(file));
+    assert(*prior == camera("144", "1.00"));
     fs::remove(pending);
+    std::ofstream(pending) << camera("144", "1.50");
+    assert(!prefs.commit(pending.c_str(), file.c_str()));
+    assert(read(file) == camera("144", "1.50"));
 
     // At the file size limit, a wider launch cap would block unrelated saves.
     auto full = settings("60");
@@ -105,6 +141,8 @@ int main() {
     std::ofstream(file) << full;
     prefs.configure(root, 30);
     assert(prefs.active() && visible().size() == full.size());
+    std::ofstream(pending) << visible();
+    assert(!prefs.commit(pending.c_str(), file.c_str()) && read(file) == full);
     prefs.configure(root, 4000);
     assert(!prefs.active() && read(file) == full);
     full = settings("60", "5");

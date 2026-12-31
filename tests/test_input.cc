@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     std::fprintf(stderr, "%s:%d failed %s\n", __FILE__, __LINE__, #expr); \
@@ -21,7 +23,8 @@ int objects;
 constexpr jlong handle = 0x123456789L;
 StainWindowSize window{1280, 720, 2.f, 2.f};
 SDL_Window* const main_window = reinterpret_cast<SDL_Window*>(&window);
-bool focused, relative, reject_capture;
+bool focused, auxiliary_focus, relative, reject_capture;
+SDL_Window* const auxiliary_window = reinterpret_cast<SDL_Window*>(&auxiliary_focus);
 SDL_MouseButtonFlags mouse_state;
 SDL_FPoint restored;
 int warps;
@@ -184,6 +187,17 @@ void mouse() {
         send(e, SDL_EVENT_MOUSE_WHEEL);
         CHECK(motions == before + 1 && sample.action == 8 && sample.sx == .25f && sample.sy == -2);
     }
+    // Ignore an invalid axis while retaining any useful scroll on the other.
+    int before = motions;
+    e.wheel.y = NAN;
+    send(e, SDL_EVENT_MOUSE_WHEEL);
+    CHECK(motions == before + 1 && sample.sx == .25f && !sample.sy);
+    e.wheel.x = INFINITY;
+    send(e, SDL_EVENT_MOUSE_WHEEL);
+    CHECK(motions == before + 1);
+    e.wheel.y = -.125f;
+    send(e, SDL_EVENT_MOUSE_WHEEL);
+    CHECK(motions == before + 2 && !sample.sx && sample.sy == -.125f);
 
     // Only losing the last button cancels the whole GameActivity gesture.
     e = {};
@@ -228,24 +242,30 @@ void fingers() {
     window = {1100, 716, 1, 1};
     send(e, SDL_EVENT_FINGER_MOTION);
     CHECK(sample.x == 550 && sample.y == 179);
+    // A fixed render target may be stretched to a different aspect ratio.
+    // Touch coordinates are already normalized on each axis.
+    window = {1280, 720, .5f, .75f};
+    send(e, SDL_EVENT_FINGER_MOTION);
+    CHECK(sample.x == 640 && sample.y == 180);
+    window = {1100, 716, 1, 1};
     e.tfinger.fingerID = 5;
     send(e, SDL_EVENT_FINGER_UP);
     CHECK(sample.action == 6 && sample.count == 2);
     e.tfinger.fingerID = 9;
     send(e, SDL_EVENT_FINGER_MOTION);
-    CHECK(sample.first_id == 1 && sample.action == 2 && sample.down == sample.time - 40);
+    CHECK(sample.first_id == 1 && sample.action == 2 && sample.down == sample.time - 50);
     CHECK(sample.x == 825 && sample.y == 358);
     for (int i = 0; i < 10; ++i) {
         e.tfinger.fingerID = i + 10;
         send(e, SDL_EVENT_FINGER_DOWN);
     }
-    CHECK(motions == 12 && sample.count == 8);
+    CHECK(motions == 13 && sample.count == 8);
     window = {1280, 720, 2, 2};
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST);
     CHECK(sample.action == 3 && sample.x == 960 && sample.y == 360);
     e.tfinger.touchID = SDL_MOUSE_TOUCHID;
     send(e, SDL_EVENT_FINGER_DOWN);
-    CHECK(motions == 13);
+    CHECK(motions == 14);
 }
 
 void pointer_resize() {
@@ -351,6 +371,36 @@ void pointer_resize() {
         send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
         CHECK(near(sample.x, 238.5f / units) && near(sample.y, 285.75f / units));
         CHECK(direct ? !sample.buttons : sample.action == 3);
+
+        // The same fixed target covers a wide desktop window and then a
+        // narrow one. A change to just the window size remaps both axes.
+        window = {1280, 720, .5f, .75f};
+        e = {};
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = 1920;
+        e.button.y = 240;
+        send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, path);
+        CHECK(sample.x == 960 && sample.y == 180 && sample.buttons);
+        window = {1280, 720, 2.f, 1.5f};
+        e = {};
+        e.motion.x = 480;
+        e.motion.y = 120;
+        e.motion.xrel = -3.25f;
+        e.motion.yrel = 2.5f;
+        send(e, SDL_EVENT_MOUSE_MOTION, path);
+        CHECK(sample.x == 960 && sample.y == 180 && sample.dx == -6.5f && sample.dy == 3.75f);
+        e = {};
+        e.wheel.mouse_x = 480;
+        e.wheel.mouse_y = 120;
+        e.wheel.y = -.25f;
+        send(e, SDL_EVENT_MOUSE_WHEEL, path);
+        CHECK(sample.x == 960 && sample.y == 180 && sample.sy == -.25f);
+        e = {};
+        e.button.button = SDL_BUTTON_LEFT;
+        e.button.x = 480;
+        e.button.y = 120;
+        send(e, SDL_EVENT_MOUSE_BUTTON_UP, path);
+        CHECK(sample.x == 960 && sample.y == 180 && !sample.buttons);
     }
     window = {1280, 720, 2, 2};
 }
@@ -514,6 +564,54 @@ void camera() {
         send(lost, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
         CHECK(!relative && !sample.buttons && sample.x == 639 && sample.y == 359 && warps == before);
     }
+    // The virtual pointer retains past travel in engine units. Resizing a
+    // stretched window moves only its anchor, even before SDL's size event.
+    for (bool center : {false, true}) {
+        focused = true;
+        window = {1280, 720, .5f, .75f};
+        button.button.x = 300;
+        button.button.y = 200;
+        stain_input_camera(center);
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        CHECK(relative && sample.x == (center ? 640 : 150) && sample.y == (center ? 360 : 150));
+        motion.motion.xrel = 200.5f;
+        motion.motion.yrel = -99;
+        send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+        CHECK(sample.dx == 100.25f && sample.dy == -74.25f);
+        CHECK(sample.x == (center ? 640 : 150) + 100.25f && sample.y == (center ? 360 : 150) - 74.25f);
+
+        window = {1280, 720, 2.f, 1.5f};
+        const float x = center ? 640 : 600, y = center ? 360 : 300;
+        motion.motion.xrel = motion.motion.yrel = 0;
+        send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+        CHECK(sample.x == x + 100.25f && sample.y == y - 74.25f && !sample.dx && !sample.dy);
+        send(resized, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, &api);
+        send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+        CHECK(sample.x == x && sample.y == y);
+        motion.motion.xrel = -50.125f;
+        motion.motion.yrel = 49.5f;
+        send(motion, SDL_EVENT_MOUSE_MOTION, &api);
+        CHECK(sample.x == x && sample.y == y && sample.dx == -100.25f && sample.dy == 74.25f);
+        send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+        stain_input_camera(false);
+        CHECK(!relative && restored.x == (center ? 320 : 300) && restored.y == (center ? 240 : 200));
+    }
+
+    // A wheel or release can be the first event after a logical shrink.
+    for (bool scroll : {false, true}) {
+        window = {1280, 720, .5f, .75f};
+        button.button.x = 2400;
+        button.button.y = 900;
+        send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+        window = {1280, 720, 2.f, 1.5f};
+        if (scroll) {
+            send(wheel, SDL_EVENT_MOUSE_WHEEL, &api);
+            CHECK(sample.x == 1278 && sample.y == 718.5f);
+        }
+        send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+        CHECK(!relative && restored.x == 639 && restored.y == 479);
+        CHECK(!sample.buttons && sample.x == 1278 && sample.y == 718.5f);
+    }
     window = {1280, 720, 2, 2};
 
     // Keep small increments after a long turn, even when a single
@@ -601,15 +699,21 @@ void camera() {
     focused = false;
     stain_input_camera(true);
     CHECK(!relative);
+    // A queued center-lock request must never capture another SDL window.
+    auxiliary_focus = true;
+    stain_input_camera(true);
+    CHECK(!relative);
+    auxiliary_focus = false;
 }
 
 // Camera arrows use elapsed time and the player's own mouse response.
 // Keep the nanosecond clock independent of SDL key repeat and frame rate.
 Uint64 ticks = 10000000000;
 bool editing;
-void arrow_camera() {
+void arrow_camera(unsigned percent) {
     using Phase = StainFrameState::Phase;
     auto& state = stain::join::state;
+    const double degrees_per_second = 120. * percent / 100.;
     static double distance;
     static int pans, presses, releases;
     StainDirectInput api{};
@@ -623,6 +727,8 @@ void arrow_camera() {
     };
     api.pan = [](JNIEnv*, jclass, float x, float y, float dx, float dy) {
         CHECK(std::isfinite(x) && std::isfinite(y) && dx != 0 && !dy);
+        sample.x = x;
+        sample.y = y;
         ++pans;
         distance += dx;
     };
@@ -698,18 +804,20 @@ void arrow_camera() {
             }
             ticks += interval;
             key(sc, false);
-            CHECK(std::abs(distance * 17.5 - (sc == right ? 60 : -60)) < .001);
+            CHECK(std::abs(distance * 17.5 - (sc == right ? .5 : -.5) * degrees_per_second) < .001);
             const int sent = pans;
             tick(10000000);
             CHECK(pans == sent);
         }
     }
+    // Once loaded, changing the environment cannot alter subsequent holds.
+    CHECK(!setenv("STAIN_ARROW_SPEED", "31", 1));
     // Opposing arrows pause the turn. Removing just one resumes the other.
     distance = 0;
     key(right, true);
     ticks += 10000000;
     key(left, true);
-    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+    CHECK(std::abs(distance * 17.5 - .01 * degrees_per_second) < .001);
     tick(500000000);
     event.kdevice.which = 2;
     send(event, SDL_EVENT_KEYBOARD_REMOVED, &api);
@@ -722,18 +830,18 @@ void arrow_camera() {
     key(right, true);
     tick(2000000000);
     key(right, false);
-    CHECK(std::abs(distance * 17.5 - 6) < .001);
+    CHECK(std::abs(distance * 17.5 - .05 * degrees_per_second) < .001);
     distance = 0;
     key(left, true);
     ticks += 125000;
     key(left, false);
-    CHECK(std::abs(distance * 17.5 + .015) < .00001);
+    CHECK(std::abs(distance * 17.5 + .000125 * degrees_per_second) < .00001);
 
     // A short tap queued in one SDL batch still pans for its actual hold.
     distance = 0;
     key(right, true, 0, false, 12000000);
     key(right, false, 0, false, 2000000);
-    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+    CHECK(std::abs(distance * 17.5 - .01 * degrees_per_second) < .001);
     // A stale timestamp must not underflow into a large camera jump.
     key(left, true);
     tick(10000000);
@@ -745,7 +853,7 @@ void arrow_camera() {
     key(left, false);
     tick(10000000);
     key(right, false);
-    CHECK(std::abs(distance * 17.5 - 1.2) < .001);
+    CHECK(std::abs(distance * 17.5 - .01 * degrees_per_second) < .001);
 
     // A held turn must never resume in chat or a new game, or after focus
     // loss even when SDL repeats the old press after restoring the window.
@@ -775,7 +883,49 @@ void arrow_camera() {
         key(right, false);
     }
     CHECK(!pans && count == presses && count == releases);
+
+    // A locked arrow turn uses the current game center even if the
+    // published window size changes before the next mouse or resize event.
+    focused = true;
+    window = {1280, 720, .5f, .75f};
+    event = {};
+    event.motion.windowID = 1;
+    send(event, SDL_EVENT_MOUSE_MOTION);
+    stain_input_camera(true, &api);
+    key(right, true);
+    window = {1280, 720, 2.f, 1.5f};
+    ticks += 10000000;
+    stain_input_camera(true, &api);
+    CHECK(pans == 1 && sample.x == 640 && sample.y == 360);
+    key(right, false);
+    stain_input_camera(false, &api);
+    send(event, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    window = {1280, 720, 2, 2};
     state.store({});
+}
+
+void arrow_speeds() {
+    // Each launch reads its speed once. Exercise the actual callback path
+    // at both limits, at the old rate and with rejected launcher values.
+    constexpr struct { const char* text; unsigned percent; } settings[] = {
+        {"25", 25}, {"100", 100}, {"175", 175}, {"500", 500},
+        {"", 200}, {"24", 200}, {"501", 200}, {"025", 200}, {"+25", 200},
+        {" 25", 200}, {"25%", 200}, {"99.5", 200}, {"4294967321", 200},
+    };
+    for (auto [text, percent] : settings) {
+        auto child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            CHECK(!setenv("STAIN_ARROW_SPEED", text, 1));
+            arrow_camera(percent);
+            _exit(0);
+        }
+        int status{};
+        CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
+    }
+    CHECK(!unsetenv("STAIN_ARROW_SPEED"));
+    arrow_camera(200);
+    CHECK(!unsetenv("STAIN_ARROW_SPEED"));
 }
 
 int transitions;
@@ -811,6 +961,18 @@ void zoom_edges() {
     lock(false);
     wheel(-1);
     lock(true);
+    lock(false);
+    CHECK(!transitions);
+
+    // SDL's keyboard focus can leave the game before the loss notification.
+    // Neither a wheel before relock nor one during a lock should change pacing.
+    auxiliary_focus = true;
+    wheel(1);
+    auxiliary_focus = false;
+    lock(true);
+    auxiliary_focus = true;
+    wheel(1);
+    auxiliary_focus = false;
     lock(false);
     CHECK(!transitions);
 
@@ -1026,8 +1188,15 @@ void game_keys() {
     e.key.which = 2;
     send(e, SDL_EVENT_KEY_DOWN, &api);
     CHECK(held[SDL_SCANCODE_F]);
+    // A late release from the old keyboard cannot end its replacement's
+    // hold. An aggregate release still counts.
+    e.key.which = 1;
+    send(e, SDL_EVENT_KEY_UP, &api);
+    CHECK(held[SDL_SCANCODE_F]);
+    e.key.which = 0;
     send(e, SDL_EVENT_KEY_UP, &api);
     CHECK(!held[SDL_SCANCODE_F]);
+    e.key.which = 2;
 
     // Hold E while moving. Each send advances the clock by 10 ms. Two
     // seconds of desktop key repeat and text must leave the hold intact.
@@ -1154,6 +1323,13 @@ void direct_events() {
     e.button.button = SDL_BUTTON_MIDDLE;
     send(e, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
     CHECK(buttons == 3 && pressed && index == 2);
+    // A horizontal-only or invalid wheel has no direct callback. It must
+    // not reset the position used when releasing the held mouse buttons.
+    SDL_Event ignored{};
+    ignored.wheel.x = 1;
+    send(ignored, SDL_EVENT_MOUSE_WHEEL, &api);
+    ignored.wheel.y = INFINITY;
+    send(ignored, SDL_EVENT_MOUSE_WHEEL, &api);
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
     CHECK(buttons == 6 && !pressed && keys == 4);
     send(e, SDL_EVENT_MOUSE_BUTTON_UP, &api);
@@ -1194,7 +1370,10 @@ void* stain_native(const char* cls, const char* name, const char* sig) {
 StainWindowSize stain_window_size() { return window; }
 SDL_Window* SDL_GetWindowFromID(SDL_WindowID id) { return id == 1 ? main_window : nullptr; }
 SDL_WindowID SDL_GetWindowID(SDL_Window* w) { CHECK(w == main_window); return 1; }
-SDL_Window* SDL_GetKeyboardFocus() { return focused ? main_window : nullptr; }
+SDL_Window* SDL_GetKeyboardFocus() {
+    return auxiliary_focus ? auxiliary_window : focused ? main_window : nullptr;
+}
+bool stain_display_focused() { return SDL_GetKeyboardFocus() == main_window; }
 SDL_MouseButtonFlags SDL_GetMouseState(float*, float*) { return mouse_state; }
 bool SDL_SetWindowRelativeMouseMode(SDL_Window* w, bool enabled) {
     CHECK(w == main_window && enabled != relative);
@@ -1219,7 +1398,7 @@ int main() {
     camera();
     game_keys();
     direct_events();
-    arrow_camera();
+    arrow_speeds();
     zoom_edges();
     CHECK(objects == 2);
 }

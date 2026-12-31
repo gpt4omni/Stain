@@ -1,4 +1,5 @@
 #include "session.h"
+#include "rejoin.h"
 
 #include "jni_vm.h"
 #include "keyring.h"
@@ -228,8 +229,11 @@ std::string web_session(jlong& account) {
 void login(std::string_view data, bool switching) {
     auto account = parse_user(data);
     std::lock_guard lock(state.mutex);
-    if ((switching && !account) ||
-        (account && account->id != state.current.id && (state.current.id || remembered())))
+    // An implicit switch can arrive without a preceding logout. After a
+    // fresh sign-in we cannot associate an old selection with this account.
+    const bool different = account && account->id != state.current.id;
+    if (switching || different) rejoin::clear();
+    if ((switching && !account) || (different && (state.current.id || remembered())))
         forget_locked();
     if (account && *account != state.current) {
         state.startup.reset();
@@ -242,6 +246,7 @@ void login(std::string_view data, bool switching) {
 
 void logout() {
     std::lock_guard lock(state.mutex);
+    rejoin::clear();
     forget_locked();
 }
 
@@ -250,7 +255,10 @@ void changed() { state.dirty = true; }
 void poll(JNIEnv* env, bool closing) {
     if (state.profile.empty()) return;
     auto now = Clock::now();
-    if (!state.dirty.exchange(false) && !closing && now < state.next) return;
+    // Most ticks have no notification. Only write the shared flag when
+    // processing one or doing the scheduled refresh.
+    if (!closing && now < state.next && !state.dirty.load(std::memory_order_relaxed)) return;
+    state.dirty.exchange(false);
     state.next = now + 30s;
     std::unique_lock lock(state.mutex);
     if (!state.current.id) return;

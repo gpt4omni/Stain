@@ -21,6 +21,7 @@ from tools import launcher
 
 
 THEMES = ("split", "rift", "afterimage", "draft", "weave")
+SERVER = b"placeId=123&gameInstanceId=12345678-1234-1234-1234-123456789abc\n"
 
 
 class Launcher(unittest.TestCase):
@@ -66,6 +67,22 @@ class Launcher(unittest.TestCase):
         self.assertEqual(loaded, launcher.Settings(67, 144, "profile", "game", "split"))
         self.assertEqual(self.config.read_bytes(), raw)
 
+    def test_camera_speed_is_independent_of_game_keys_and_preserves_old_speed(self):
+        self.assertEqual(launcher.Settings().arrow_speed, 200)
+        for speed in (25, 100, 137, 200, 500):
+            settings = launcher.Settings(arrow_speed=speed)
+            with self.subTest(speed=speed):
+                args = ["--scale", "100"]
+                if speed != 200:
+                    args.extend(["--arrow-speed", str(speed)])
+                self.assertEqual(settings.command("stain"), ["stain", "play", *args])
+                self.assertEqual(settings.command("stain", rejoin=True), ["stain", "rejoin", *args])
+                launcher.save_settings(self.config, settings._replace(arrows="game"))
+                game = launcher.load_settings(self.config)
+                self.assertEqual(game.arrow_speed, speed)
+                self.assertEqual(game.command("stain"), ["stain", "play", "--scale", "100",
+                                                         "--arrows", "game"])
+
     def test_theme_round_trip_does_not_change_player_arguments(self):
         base = launcher.Settings(67, 144, "profile", "game")
         self.assertEqual(base.theme, "split")
@@ -93,6 +110,78 @@ class Launcher(unittest.TestCase):
                         args.extend(["--resolution", mode])
                     self.assertEqual(loaded.command("stain"), args)
 
+    def test_stretch_presets_custom_sizes_and_play_options(self):
+        presets = [f"{w}x{h}" for w, h, _ in launcher.STRETCH_PRESETS]
+        self.assertIn("1280x960", presets)
+        self.assertEqual(len(presets), len(set(presets)))
+        for size in (*presets, "320x180", "7680x4320", "321x4320", "7680x181", "1213x907"):
+            with self.subTest(size=size):
+                settings = launcher.Settings(75, 144, "profile", "game", "weave", size, 15, 0)
+                launcher.save_settings(self.config, settings)
+                loaded = launcher.load_settings(self.config)
+                self.assertEqual(loaded, settings)
+                expected = ["--scale", "75", "--fps", "144", "--arrows", "game",
+                            "--resolution", size, "--background-fps", "15", "--volume", "0"]
+                self.assertEqual(loaded.command("stain"), ["stain", "profile", *expected])
+                self.assertEqual(loaded.command("stain", rejoin=True),
+                                 ["stain", "rejoin", *expected])
+        self.assertEqual(launcher.Settings(background_fps=240, volume=99).command("stain"),
+                         ["stain", "play", "--scale", "100", "--background-fps", "240",
+                          "--volume", "99"])
+        self.assertEqual(launcher.Settings(background_fps=73).command("stain")[-1], "73")
+
+    def test_stretch_rejects_invalid_and_noncanonical_sizes(self):
+        self.config.parent.mkdir(parents=True)
+        for size in ("", "stretch", "320", "x180", "320x", "320x180x1", "319x180", "320x179",
+                     "7681x4320", "7680x4321", "7680x-180", "0320x180", "320x0180", "320×180",
+                     "320X180", "３２０x180", "320x١٨٠", " 320x180", "320 x 180", "320x180\n",
+                     "+320x180", "320x+180", "320x180 --fps 60", "1" * 5000 + "x180", ["320x180"]):
+            with self.subTest(size=str(size)[:40]):
+                settings = launcher.Settings(fps=144, resolution=size)
+                self.config.write_text(json.dumps(settings._asdict()))
+                self.assertEqual(launcher.load_settings(self.config), launcher.Settings())
+                with self.assertRaises(ValueError):
+                    settings.command("stain")
+                with self.assertRaises(ValueError):
+                    launcher.save_settings(self.config, settings)
+
+    def test_shader_round_trip_keeps_launcher_options_out_of_player_arguments(self):
+        for effect in ("off", "vivid", "sharp", "crt", "Local effect.fx"):
+            settings = launcher.Settings(shader=effect)
+            launcher.save_settings(self.config, settings)
+            self.assertEqual(launcher.load_settings(self.config), settings)
+            self.assertEqual(settings.command("stain"), ["stain", "play", "--scale", "100"])
+
+    def test_only_private_complete_server_record_offers_rejoin(self):
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.home)):
+            server = self.home / "stain/player/last-server"
+            self.assertFalse(launcher.can_rejoin())
+            server.parent.mkdir(parents=True)
+            server.write_bytes(SERVER)
+            server.chmod(0o600)
+            self.assertTrue(launcher.can_rejoin())
+            server.chmod(0o644)
+            self.assertFalse(launcher.can_rejoin())
+            server.chmod(0o600)
+            for data in (b"", SERVER.rstrip(), SERVER * 2, SERVER + b"private", b"\xff",
+                         SERVER.replace(b"123&", b"9223372036854775808&"),
+                         SERVER.replace(b"123&", b"0123&"), SERVER.replace(b"123&", b"0&"),
+                         SERVER.split(b"=")[0], SERVER.replace(b"abc", b"ZZZ"),
+                         SERVER.split(b"&")[0] + b"&gameInstanceId="
+                         b"00000000-0000-0000-0000-000000000000\n"):
+                server.write_bytes(data)
+                self.assertFalse(launcher.can_rejoin())
+            server.write_bytes(SERVER)
+            other = server.with_suffix(".other")
+            os.link(server, other)
+            self.assertFalse(launcher.can_rejoin())
+            server.unlink()
+            server.symlink_to(other)
+            self.assertFalse(launcher.can_rejoin())
+            server.unlink()
+            os.mkfifo(server, 0o600)
+            self.assertFalse(launcher.can_rejoin())
+
     def test_round_trip(self):
         self.assertEqual(launcher.FPS_TARGETS[-1], 4000)
         program = "/path with spaces/stain"
@@ -118,9 +207,15 @@ class Launcher(unittest.TestCase):
         for field, value in (("fps", False), ("fps", 240.0), ("fps", -1), ("mode", "sync"),
                              ("mode", False), ("mode", ["profile"]), ("mode", "play --scale 75"),
                              ("arrows", True), ("arrows", ["game"]), ("arrows", "game --fps 100"),
+                             ("arrow_speed", 24), ("arrow_speed", 501), ("arrow_speed", False),
+                             ("arrow_speed", 100.0), ("arrow_speed", "100"),
                              ("theme", False), ("theme", None), ("theme", ["rift"]),
                              ("theme", "../rift"), ("theme", "split --fps 60"),
                              ("resolution", False), ("resolution", "logical --scale 65"),
+                             ("background_fps", False), ("background_fps", "15"),
+                             ("background_fps", 14), ("background_fps", 241),
+                             ("volume", True), ("volume", -1), ("volume", 101), ("volume", 15.0),
+                             ("shader", "../effect.fx"), ("shader", False), ("shader", "fake"),
                              ("scale", 101), ("scale", launcher.MIN_SCALE - 1),
                              ("scale", "75 --fps 60")):
             with self.subTest(field=field, value=value):
@@ -195,10 +290,12 @@ class Launcher(unittest.TestCase):
         if run.returncode == 77:
             self.skipTest("needs PyGObject and GTK 4")
         self.assertEqual(run.returncode, 42, run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
         self.assertEqual((self.home / "arguments").read_text().splitlines(),
-                         ["profile", "--scale", "75", "--fps", "2000", "--arrows", "game"])
+                         ["profile", "--scale", "75", "--fps", "2000", "--arrows", "game",
+                          "--resolution", "1222x902", "--background-fps", "30", "--volume", "0"])
         self.assertEqual(launcher.load_settings(self.config),
-                         launcher.Settings(75, 2000, "profile", "game", "weave"))
+                         launcher.Settings(75, 2000, "profile", "game", "weave", "1222x902", 30, 0))
 
 
 def exercise_window():
@@ -254,6 +351,7 @@ def exercise_window():
 
             assert summary() == ["In-game", "100%", "Off"]
             assert window.get_default_widget() == controls["Open"]
+            assert not controls["Rejoin"].get_visible()
 
             def activation_keys(widget):
                 return next(c for c in widget.observe_controllers()
@@ -271,6 +369,52 @@ def exercise_window():
             keyboard.emit("key-released", *key)
             for _ in range(2):
                 assert not keyboard.emit("key-pressed", Gdk.KEY_Left, 113, Gdk.ModifierType(0))
+            tabs = next(w.get_stack() for w in widgets(window) if isinstance(w, Gtk.StackSwitcher))
+            resolution = controls["Resolution"]
+            assert resolution.get_selected() == launcher.RESOLUTIONS.index(launcher.DEFAULT_RESOLUTION)
+            entries = {w.get_placeholder_text(): w for w in widgets(window) if isinstance(w, Gtk.Entry)}
+            width, height = entries["Width"], entries["Height"]
+            assert not width.get_mapped() and not height.get_mapped()
+            resolution.set_selected(len(launcher.RESOLUTIONS))
+            assert resolution.get_selected_item().get_string() == "Stretch"
+            assert width.get_mapped() and height.get_mapped()
+            presets = next(w for w in widgets(window) if isinstance(w, Gtk.MenuButton)
+                           and w.has_css_class("presets"))
+            presets.popup()
+            preset = next(w for w in widgets(presets.get_popover())
+                          if isinstance(w, Gtk.Label) and w.get_text() == "1440 × 1080")
+            preset.get_ancestor(Gtk.Button).emit("clicked")
+            assert (width.get_text(), height.get_text()) == ("1440", "1080")
+            controls["Background FPS"].set_selected(launcher.BACKGROUND_FPS.index(45))
+            width.set_text("0319")
+            assert width.has_css_class("invalid") and not height.has_css_class("invalid")
+            tabs.set_visible_child_name("_General")
+            controls["Volume"].set_value(40)
+            controls["Save"].emit("clicked")
+            assert not launcher.settings_path().exists()
+            assert width.get_mapped() and window.get_focus().is_ancestor(width)
+            width.set_text("1222")
+            height.set_text("902")
+            assert not width.has_css_class("invalid")
+            tabs.set_visible_child_name("S_haders")
+            shader = controls["Shader"]
+            assert any(isinstance(w, Gtk.Label) and w.get_mapped() and
+                       "Experimental" in w.get_text() for w in widgets(window))
+            shader.set_selected(1)
+            assert shader.get_selected_item().get_string() == "Vivid"
+            tabs.set_visible_child_name("_General")
+            # FastFlags has its own Save. Returning to Settings must keep
+            # all unsaved controls without writing launcher.json.
+            controls["FastFlags"].emit("clicked")
+            assert window.get_default_widget() is None
+            flags = next(w for w in widgets(window) if isinstance(w, Gtk.Stack)
+                         and w.has_css_class("flags"))
+            assert flags.get_mapped()
+            assert flags.search == window.get_focus() or window.get_focus().is_ancestor(flags.search)
+            flags.on_escape()
+            assert not flags.get_mapped() and window.get_default_widget() == controls["Save"]
+            assert controls["Volume"].get_mapped() and controls["Volume"].get_value() == 40
+            assert width.get_text() == "1222" and not launcher.settings_path().exists()
             # A key that dismisses a popup must not also close Settings
             # or reopen the same dropdown when the next repeat arrives.
             arrows = controls["Left/right arrows"]
@@ -302,14 +446,26 @@ def exercise_window():
             theme.set_selected(THEMES.index("draft"))
             controls["Render scale"].set_value(80)
             assert arrows.get_selected_item().get_string() == "Camera"
+            speed = controls["Arrow speed"]
+            assert speed.get_mapped() and speed.get_value() == 200
+            speed.set_value(100)
             arrows.set_selected(launcher.ARROWS.index("game"))
             assert arrows.get_selected_item().get_string() == "Game keys"
+            assert not speed.get_mapped()
+            arrows.set_selected(launcher.ARROWS.index("camera"))
+            assert speed.get_mapped() and speed.get_value() == 100
+            arrows.set_selected(launcher.ARROWS.index("game"))
             controls["Cancel"].emit("clicked")
             controls["Save"].emit("clicked")
             assert not launcher.settings_path().exists()
             assert summary() == ["In-game", "100%", "Off"]
             controls["Settings"].emit("clicked")
             assert controls["Render scale"].get_value() == 100
+            assert controls["Volume"].get_value() == 100
+            assert controls["Arrow speed"].get_value() == 200
+            assert controls["Background FPS"].get_selected() == 0
+            assert shader.get_selected() == 0 and not width.get_mapped()
+            assert resolution.get_selected() == launcher.RESOLUTIONS.index(launcher.DEFAULT_RESOLUTION)
             assert theme.get_selected() == THEMES.index("split")
             assert arrows.get_selected_item().get_string() == "Camera"
             # Deliver a keyboard activation after canceling and reopening.
@@ -324,6 +480,13 @@ def exercise_window():
             assert not launcher.settings_path().exists()
             assert window.get_default_widget() == save
             controls["Render scale"].set_value(75)
+            resolution.set_selected(len(launcher.RESOLUTIONS))
+            width.set_text("1222")
+            height.set_text("902")
+            assert any(isinstance(w, Gtk.Label) and w.get_mapped() and
+                       "917 × 677" in w.get_text() for w in widgets(window))
+            controls["Background FPS"].set_selected(launcher.BACKGROUND_FPS.index(30))
+            controls["Volume"].set_value(0)
             controls["FPS target"].set_selected(launcher.FPS_TARGETS.index(2000))
             controls["Performance data"].set_selected(launcher.MODES.index("profile"))
             arrows.set_selected(launcher.ARROWS.index("game"))
@@ -359,10 +522,12 @@ def exercise_window():
             for index, name in enumerate(cycle):
                 assert window.get_default_widget() == controls["Open"]
                 assert launcher.load_settings(launcher.settings_path()) == launcher.Settings(
-                    75, 2000, "profile", "game", name)
+                    75, 2000, "profile", "game", name, "1222x902", 30, 0)
                 current = artwork()
                 controls["Settings"].emit("clicked")
                 assert theme.get_selected() == THEMES.index(name)
+                assert (width.get_text(), height.get_text()) == ("1222", "902")
+                assert controls["Volume"].get_value() == 0
                 if index == len(cycle) - 1:
                     break
                 next_name = cycle[index + 1]
@@ -370,8 +535,36 @@ def exercise_window():
                 controls["Save"].emit("clicked")
                 assert artwork() != current, next_name
             assert arrows.get_selected_item().get_string() == "Game keys"
+            record = launcher.data_root() / "player/last-server"
+            record.parent.mkdir(parents=True)
+            record.write_bytes(SERVER)
+            record.chmod(0o600)
             controls["Cancel"].emit("clicked")
             assert window.get_default_widget() == controls["Open"]
+            assert controls["Rejoin"].get_mapped()
+            with patch.object(launcher, "needs_download", return_value=False), \
+                    patch.object(os, "execve") as attempt:
+                controls["Rejoin"].emit("clicked")
+                assert attempt.call_args.args[1] == [
+                    str(program), "rejoin", "--scale", "75", "--fps", "2000",
+                    "--arrows", "game", "--resolution", "1222x902",
+                    "--background-fps", "30", "--volume", "0"]
+                record.unlink()
+                controls["Rejoin"].emit("clicked")
+                assert feedback.get_visible() and not controls["Rejoin"].get_visible()
+                attempt.assert_called_once()
+                # The private X server has no Wayland session. A shader
+                # request must explain this instead of silently starting.
+                controls["Settings"].emit("clicked")
+                shader.set_selected(1)
+                controls["Save"].emit("clicked")
+                controls["Open"].emit("clicked")
+                assert feedback.get_visible() and "Wayland" in feedback.get_text()
+                attempt.assert_called_once()
+                controls["Settings"].emit("clicked")
+                assert shader.get_selected() == 1
+                shader.set_selected(0)
+                controls["Save"].emit("clicked")
             with patch.object(launcher, "needs_download", return_value=False), \
                     patch.object(os, "execve", side_effect=FileNotFoundError) as attempt:
                 controls["Open"].emit("clicked")

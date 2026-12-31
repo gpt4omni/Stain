@@ -85,9 +85,11 @@ static void check_handle_storage(JNIEnv* e) {
     auto obj = stain_local_object(type.c_str());
     type[0] = 'X';
     CHECK(string_view(stain_class(obj)) == "test/WindowMetrics");
+    CHECK(e->GetObjectClass(obj) == e->FindClass("test/WindowMetrics"));
     CHECK(e->MonitorEnter(obj) == JNI_OK);
     e->DeleteLocalRef(obj);
     CHECK(e->GetObjectRefType(obj) == JNIInvalidRefType);
+    CHECK(!e->GetObjectClass(obj));
     auto next = stain_local_object("test/WindowMetrics");
     CHECK(next != obj);
     CHECK(e->MonitorExit(obj) == JNI_OK);
@@ -111,6 +113,68 @@ static void check_handle_storage(JNIEnv* e) {
     e->ReleaseStringChars(s, chars);
     e->ReleaseStringUTFChars(s, utf);
     stain_release_string(s);
+}
+
+static void check_local_wrappers(JNIEnv* e, jclass c) {
+    CHECK(e->PushLocalFrame(3) == JNI_OK);
+    auto init = e->GetMethodID(c, "<init>", "(I)V");
+    auto field = e->GetFieldID(c, "initial", "I");
+    auto method = e->ToReflectedMethod(c, init, JNI_FALSE);
+    auto reflected = e->ToReflectedField(c, field, JNI_FALSE);
+    jint data[] = {1, 2};
+    auto buffer = e->NewDirectByteBuffer(data, sizeof(data));
+    auto global = e->NewGlobalRef(buffer);
+    CHECK(e->PopLocalFrame(method) == method);
+    CHECK(e->GetObjectRefType(reflected) == JNIInvalidRefType);
+    CHECK(e->FromReflectedMethod(method) == init);
+    e->DeleteLocalRef(method);
+    CHECK(e->GetObjectRefType(method) == JNIInvalidRefType);
+    CHECK(e->GetFieldID(c, "initial", "I") == field);
+    CHECK(e->GetDirectBufferAddress(global) == data);
+    CHECK(e->GetDirectBufferCapacity(global) == sizeof(data));
+    e->DeleteGlobalRef(global);
+    CHECK(e->GetObjectRefType(buffer) == JNIInvalidRefType);
+    CHECK(data[0] == 1 && data[1] == 2);
+}
+
+static void check_exception_lifetime(JNIEnv* e) {
+    auto error = e->FindClass("test/TemporaryError");
+    CHECK(e->PushLocalFrame(2) == JNI_OK);
+    CHECK(e->ThrowNew(error, "fixture") == JNI_OK);
+    auto thrown = e->ExceptionOccurred();
+    CHECK(thrown && e->GetObjectClass(thrown) == error);
+    e->PopLocalFrame(nullptr);
+    // The pending exception survives frame cleanup. Each inspection creates
+    // a local reference that survives clearing or rethrowing the exception.
+    auto first = e->ExceptionOccurred();
+    auto second = e->ExceptionOccurred();
+    CHECK(first == thrown && second == thrown);
+    e->ExceptionClear();
+    e->DeleteLocalRef(first);
+    CHECK(e->GetObjectClass(second) == error);
+    CHECK(e->Throw(second) == JNI_OK);
+    e->DeleteLocalRef(second);
+    CHECK(e->ExceptionCheck() && e->GetObjectClass(thrown) == error);
+    CHECK(e->ThrowNew(error, "replacement") == JNI_OK);
+    CHECK(e->GetObjectRefType(thrown) == JNIInvalidRefType);
+    auto replacement = e->ExceptionOccurred();
+    e->DeleteLocalRef(replacement);
+    e->ExceptionClear();
+    CHECK(e->GetObjectRefType(replacement) == JNIInvalidRefType);
+
+    for (bool detach : {false, true}) {
+        std::thread worker([&] {
+            auto env = stain_env();
+            CHECK(!env->NewByteArray(-1));
+            thrown = env->ExceptionOccurred();
+            CHECK(thrown);
+            env->DeleteLocalRef(thrown);
+            if (detach) CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+        });
+        worker.join();
+        CHECK(e->GetObjectRefType(thrown) == JNIInvalidRefType);
+        CHECK(!e->ExceptionCheck());
+    }
 }
 
 static void check_temporary_string(JNIEnv* e) {
@@ -189,6 +253,39 @@ static void check_temporary_bytes(JNIEnv* e) {
     e->DeleteLocalRef(local);
     CHECK(e->GetObjectRefType(local) == JNIInvalidRefType);
     CHECK(e->GetStringLength(persistent) == 7);
+    stain_release_string(persistent);
+}
+
+static void check_conversion_sources(JNIEnv* e) {
+    auto left = e->NewStringUTF("left");
+    auto right = e->NewStringUTF("right €");
+    auto a = stain_temporary_byte_array(4, left);
+    auto b = stain_temporary_byte_array(9, right);
+    auto c = stain_temporary_byte_array(4, left);
+    auto d = stain_temporary_byte_array(9, right);
+    e->DeleteLocalRef(b);
+    e->DeleteLocalRef(c);
+    CHECK(e->GetObjectRefType(b) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(c) == JNIInvalidRefType);
+    stain_release_string(left);
+    CHECK(e->GetObjectRefType(a) == JNIInvalidRefType);
+    CHECK(e->GetArrayLength(d) == 9);
+    auto utf = e->GetStringUTFChars(right, nullptr);
+    stain_release_string(right);
+    CHECK(string_view(utf) == "right €");
+    CHECK(e->GetArrayLength(d) == 9);
+    e->ReleaseStringUTFChars(right, utf);
+    CHECK(e->GetObjectRefType(right) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(d) == JNIInvalidRefType);
+
+    // A local adapter response is independent of the array it yields.
+    auto local = stain_local_string_utf("right €");
+    auto bytes = stain_temporary_byte_array(9, local);
+    e->DeleteLocalRef(local);
+    CHECK(e->GetObjectRefType(local) == JNIInvalidRefType);
+    CHECK(e->GetArrayLength(bytes) == 9);
+    e->DeleteLocalRef(bytes);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
 }
 
 static void check_local_copies(JNIEnv* e) {
@@ -336,9 +433,19 @@ static void check_data(JNIEnv* e) {
     auto buffer = e->NewDirectByteBuffer(values, sizeof(values));
     CHECK(e->GetDirectBufferAddress(buffer) == values && e->GetDirectBufferCapacity(buffer) == sizeof(values));
     CHECK(e->GetDirectBufferCapacity(s) == -1);
+    e->DeleteLocalRef(buffer);
+    CHECK(e->GetObjectRefType(buffer) == JNIInvalidRefType);
 }
 
 static void check_array_lifetime(JNIEnv* e) {
+    auto empty = e->NewByteArray(0);
+    CHECK(empty && !e->GetArrayLength(empty));
+    auto ptr = e->GetByteArrayElements(empty, nullptr);
+    CHECK(ptr);
+    e->DeleteLocalRef(empty);
+    e->ReleaseByteArrayElements(empty, ptr, 0);
+    CHECK(e->GetObjectRefType(empty) == JNIInvalidRefType);
+
     for (int i = 0; i < 32; ++i) {
         CHECK(e->PushLocalFrame(2) == JNI_OK);
         auto first = e->NewByteArray(64 * 1024);
@@ -474,6 +581,7 @@ static void check_interning(JNIEnv* e) {
     constexpr auto descriptor = "()Ljava/lang/Object;";
     std::string cls(owner), name(member), sig(descriptor);
     auto c = e->FindClass(cls.c_str());
+    auto activity = stain_object(owner);
     auto m = e->GetMethodID(c, name.c_str(), sig.c_str());
     auto f = e->GetFieldID(c, name.c_str(), "I");
     // Caller-owned strings may change as soon as a lookup returns.
@@ -491,6 +599,8 @@ static void check_interning(JNIEnv* e) {
         auto env = stain_env();
         for (int i = 0; i < 128; ++i) {
             auto other = env->FindClass(("test/Other" + std::to_string(i)).c_str());
+            CHECK(env->GetObjectClass(other) == env->FindClass("java/lang/Class"));
+            CHECK(env->GetObjectClass(activity) == c);
             CHECK(env->GetMethodID(other, member, descriptor) != m);
             CHECK(env->GetFieldID(other, member, "I") != f);
             CHECK(env->FindClass(owner) == c);
@@ -532,8 +642,11 @@ int main() {
     check_stored_arrays(e, c);
     check_shared_array(e);
     check_handle_storage(e);
+    check_local_wrappers(e, c);
+    check_exception_lifetime(e);
     check_temporary_string(e);
     check_temporary_bytes(e);
+    check_conversion_sources(e);
     check_interning(e);
     check_threads(e, c);
     check_local_copies(e);

@@ -2,8 +2,10 @@
 
 For the quick install, see the [README](../README.md#install).
 
-Replace `stain` in these examples with `flatpak run io.github.gpt4omni.Stain`
-or `./Stain-0.5.2-x86_64.AppImage` for the corresponding release package.
+For Flatpak, replace `stain` in these examples with
+`flatpak run io.github.gpt4omni.Stain`. For the AppImage, use
+`./Stain-0.6.0-x86_64.AppImage` or `./Stain-0.6.0-aarch64.AppImage`
+according to your architecture.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
 ```sh
@@ -20,14 +22,19 @@ stain import base.apk
 ```
 
 If the native engine comes in a separate APK, use
-`stain import base.apk split_config.x86_64.apk` instead. Both files must
-belong to the same release. Run `stain doctor` to check the local installation,
+`stain import base.apk split_config.x86_64.apk` on x86-64 or
+`stain import base.apk split_config.arm64_v8a.apk` on ARM64. Both files
+must belong to the same release. Run `stain doctor` to check the local installation,
 then open **Stain** or run `stain` in a terminal.
 
 | Command | Purpose |
 | --- | --- |
 | `stain` or `stain launcher` | Open the launch screen without starting the game or checking for updates. |
 | `stain play` | Start the player directly. |
+| `stain rejoin` | Try the [last selected public server](#rejoin-a-public-server). |
+| `stain flags list` | List the supported [FastFlag names](#fastflags) and your local overrides. |
+| `stain shaders list` | Show [shader presets](#optional-shaders) and local effects. |
+| `stain diagnostics [--json]` | Print an [offline summary](#offline-diagnostics) of your setup and saved measurements. |
 | `stain smoke` | Run a 15-second startup test in a separate profile. |
 | `stain meter` | Launch with [frame timing](../meter/README.md) enabled. |
 | `stain profile` | Record both frame timing and per-interval performance data. |
@@ -38,13 +45,28 @@ then open **Stain** or run `stain` in a terminal.
 | `stain assets zip` | Repeat with the ZIP reader as a baseline. |
 | `stain doctor` | Check for the runtime, installer and current package receipt. |
 
-The launcher opens in **Split**. Select the gear, pick **Theme**, then
-**Save** to switch to Rift, Afterimage, Draft or Weave. Select **Cancel**
-to discard edits. The launcher saves preferences in `$XDG_CONFIG_HOME/stain/launcher.json`
-(normally `~/.config/stain/launcher.json`). The **Open** button applies
-them on every launch. Direct commands and desktop shortcuts use their own
-arguments. You can pass `--fps N`, `--scale N`, `--resolution logical|native` and `--arrows camera|game`
-in any order to `play`, `meter`, `profile` or `smoke`. Use each option at most once.
+The launcher opens in **Split**. Select the gear, then **General → Theme**
+and **Save** to switch to Rift, Afterimage, Draft or Weave. **Cancel**
+discards unsaved edits on the settings tabs. The launcher saves preferences
+in `$XDG_CONFIG_HOME/stain/launcher.json` (normally
+`~/.config/stain/launcher.json`). **Open** applies them on every launch.
+
+Direct commands and desktop shortcuts use their own arguments. For one
+launch, pass any of these options once to `play`, `rejoin`, `meter`, `profile`
+or `smoke` in any order. Use whole numbers without leading zeros.
+
+| Option | Value |
+| --- | --- |
+| `--fps` | 30–4000. Omit for the in-game limit. |
+| `--background-fps` | `off` or 15–240 when the window loses focus. |
+| `--resolution` | `native`, `logical` or a size like `1280x960`. |
+| `--scale` | 25–100 percent of the selected base size. |
+| `--arrows` | `camera` or `game` for the left and right arrows. |
+| `--arrow-speed` | 25–500 percent in camera mode. The default is 200. |
+| `--volume` | 0–100 percent. The default is 100. |
+
+For example, `stain play --fps 240 --background-fps 30 --volume 60`
+sets two frame limits and lowers Stain's volume for one session.
 
 With no valid installation, starting the player triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
@@ -53,7 +75,8 @@ installation while its receipt still matches.
 
 The [updater](../tools/packages.py) uses Android apksig in release packages and SDK tools in native installs to check APK
 signatures against pinned signing certificates, the package name, version
-and split. It verifies the native library's x86-64 ELF header and rejects
+and split. It checks that the native library's ELF header matches the
+architecture of your Stain build and rejects
 downgrades. On launch, the [Blood launcher](../src/main.blood) checks the size,
 modification time and inode of the base APK and extracted library against
 the installation receipt. That fast check cannot authenticate local edits.
@@ -78,7 +101,7 @@ and package files in place.
 | TLS connection failed | Check the system clock and update your system’s trusted certificates. |
 | APKPure couldn’t supply Roblox | The mirror may be unavailable or lack a compatible build. Retry later or [import an official APK](#install-the-client-and-launch). |
 | APK verification failed or Roblox package error | Import an unmodified official Roblox APK. For split packages, pass the base APK first, then the split for your CPU from the same release. |
-| Missing APK tools | For native installs, install Android SDK Build Tools and Java 17+. Flatpak and AppImage include the verifier. |
+| Missing APK tools | For native installs, install Android SDK Build Tools and Java 17+. All release packages include the verifier. |
 | Couldn’t save Roblox | Check free space and write access to the Stain data directory above. |
 
 ### Stay signed in
@@ -120,7 +143,29 @@ Soup 3 and WebKitGTK 2.42 or later (WebKit 6.0 or WebKit2 4.1). Fedora
 provides the [webkitgtk6.0 package](https://packages.fedoraproject.org/pkgs/webkitgtk/webkitgtk6.0/). Stain can
 launch games without the viewer.
 
+### Rejoin a public server
+
+In the server list, go to **Other Servers** and click **Join** on a
+public server. Once Roblox reports that the place loaded, Stain remembers
+that selection. Press **Ctrl+Shift+J** on Home after leaving, or use
+**Rejoin** in the launcher after closing the player. From a terminal, run
+`stain rejoin`. The launcher uses your saved display and audio settings
+and leaves recording off for Rejoin.
+
+Roblox chooses whether the requested instance is still available. It can
+fill up, shut down or redirect you. Stain verifies the place loaded and
+cannot confirm which instance Roblox ultimately assigned. The regular
+**Play** button doesn't tell Stain the instance ID, so loading a game that
+way clears the previous selection. Private access codes are never saved
+for Rejoin. Signing out or switching accounts also clears the selection.
+
+The record contains only the place ID and public instance ID in
+`player/last-server` under Stain's data directory. Delete that file while
+the player is closed to forget the selection.
+
 ## Keyboard and sound
+
+<img src="split-general.png" width="560" alt="General settings with Stain volume, arrow speed, recording and theme">
 
 In a game, hold the interaction key until the prompt completes. Stain
 sends a single press for the duration of a hold and releases held keys
@@ -130,7 +175,12 @@ use desktop key repeat.
 Press **F11** by itself or **Left Alt+Enter** to toggle fullscreen. Allow the desktop to finish
 resizing the window. Avoid forcing fullscreen with desktop shortcuts.
 
-Game audio follows the default desktop output. If a game is quiet, check
+Game audio follows the default desktop output. Adjust **Volume** on the
+**General** tab or use `stain play --volume 70`. **Ctrl+Shift+M** toggles mute
+for the current session. The title shows **Stain · Muted** while the
+shortcut is active. The mute and rejoin shortcuts leave text fields alone.
+
+If a game is quiet, check
 the Roblox volume and the Stain stream in your desktop mixer while the
 game is running. For a one-time test on a system with PulseAudio support,
 run `SDL_AUDIO_DRIVER=pulseaudio stain play`. If the audio server itself
@@ -145,8 +195,11 @@ Switching away from the game releases the pointer.
 
 By default, holding **←** or **→** on its own turns the camera at a speed
 that follows your in-game **Camera Sensitivity**, including in Shift Lock.
-For steering or other game controls, choose
-**Settings → Left/right arrows → Game keys** in Stain and save.
+Open **Settings → General → Arrow speed** to adjust only the keyboard
+multiplier. The default is **200%**, twice the 0.5 camera speed. Choose
+**100%** or run `stain play --arrow-speed 100` for the old rate.
+For steering or other game controls, open **General**, set **Left/right arrows**
+to **Game keys** and save.
 For one launch, use `stain play --arrows game`.
 The up and down arrows keep their usual behavior.
 
@@ -156,7 +209,7 @@ you can select **Default** or a limit from 60 to 240 FPS. Stain asks the
 player to leave a loaded game on normal window close so it can save your
 camera sensitivity and frame limit. A crash or forced exit can lose changes.
 
-For a higher limit, choose **Settings → FPS target** in the launcher.
+For a higher limit, choose **Settings → Display → FPS target** in the launcher.
 The launcher remembers your selection, including the optional 3,000 and
 4,000 FPS targets. For one launch, run `stain play --fps 2000` with any
 whole number from 30 to 4000. Stain supplies the request through the player's
@@ -164,6 +217,12 @@ whole number from 30 to 4000. Stain supplies the request through the player's
 save unless you change it in the game. Select **In-game** to use your saved
 in-game limit on future launches. Higher targets can increase heat and
 power consumption. A target of 2,000 FPS allows 0.5 ms per frame.
+
+Use **Display → Background FPS** to reduce GPU work when the window loses
+focus. For example, `stain play --fps 240 --background-fps 30` returns to
+the 240 target as soon as the window regains focus. Background limiting is
+off by default. It can slow rendering in the background but doesn't pause
+a multiplayer game or raise an existing lower cap.
 
 At targets above 500 FPS, the avatar can stay visible in first person
 or turn transparent after zooming out. Stain briefly limits rendering
@@ -182,7 +241,7 @@ presentation settings.
 
 ## Try a lower render resolution
 
-On a high-density Wayland desktop, **Settings → Resolution → Logical**
+On a high-density Wayland desktop, **Settings → Display → Resolution → Logical**
 uses the desktop window's dimensions as the base resolution. At 2× density,
 a 1280×720 window uses a 1280×720 base instead of 2560×1440. **Native**
 uses full display density. ARM64 defaults to Logical and x86-64 defaults
@@ -203,13 +262,29 @@ a Wayland compositor with `wp_viewporter` support. If you request scaling on
 X11 or Stain cannot set up the scaled surface, it warns and uses the base
 resolution.
 
-To check scaling from a menu, run `stain meter --scale 75`, then
-`stain report` in another terminal. Look for `sample_current` set to `true`.
-The `render_width` and `render_height` should be roughly 75% of
-`output_width` and `output_height`. Equal dimensions indicate 100% render scale.
-After resizing, wait for the new output dimensions and `sample_current` set
-to `true`. The previous dimensions and FPS can remain visible until the
-meter records two frames at the new size.
+### True stretch
+
+Open **Settings → Display → Resolution → Stretch**. Choose a preset or
+enter a width from 320 to 7680 and a height from 180 to 4320. Set
+**Render scale** to 100% for the exact dimensions. Select **Save** and
+**Open**, then press **F11** for fullscreen.
+
+```sh
+stain meter --resolution 1280x960 --scale 75
+```
+
+The example requests a 960×720 game buffer. Stain keeps that size as you
+resize and stretches the image across the entire Wayland window. A square
+looks wider on a 16∶9 screen with this 4∶3 buffer. Horizontal and vertical
+pointer coordinates follow their respective axes. Choose **Native** or
+**Logical** to follow the window's aspect ratio again. Direct X11 and
+Wayland compositors without `wp_viewporter` fall back to native output.
+
+To check the result, run `stain report` in a second terminal and wait for
+`sample_current` to be `true`. Compare `render_width` and `render_height`
+with the submitted `buffer_width` and `buffer_height`. The window's
+`output_width` and `output_height` can differ. After a resize the previous
+sample can remain visible until another two frames arrive.
 
 ### Compare frame timing
 
@@ -251,7 +326,7 @@ detailed profile to measure sustained throughput and locate stalls.
 
 ## Profile a game
 
-Choose **Settings → Performance data → Detailed profile** or run
+Choose **Settings → General → Performance data → Detailed profile** or run
 `stain profile --fps 2000`. Play for at least a minute. Leave the game,
 then run `stain analyze`. Each run writes a private, timestamped JSONL
 file under `$XDG_DATA_HOME/stain/profiles` (normally
@@ -276,6 +351,11 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   Each raw row records when its longest interval ended (`max_frame_end_ms`)
   and how long ago the last frame arrived (`present_age_ms`). A pause can
   span several rows before the next frame completes the interval.
+- **1% low** uses the mean duration of the slowest 1% of frames in
+  each checkpoint, rounded up to a whole frame count. Stain converts that
+  duration to FPS and reports the median and worst checkpoint. **Gaps over
+  100 ms** count long intervals between successful presentations. Older
+  profiles may lack these measurements.
 - **Gameplay RSS** is the median resident memory reported at the end of
   complete gameplay intervals. **Peak RSS** includes the menu and loading
   screens. Both figures include shared memory and file-backed pages.
@@ -316,10 +396,18 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   A device-wide reading includes other applications. If GPU activity is high,
   try reducing the scale and check both frame times and readability.
 - Stage timings include waits and may overlap. For example, the activity tick
-  includes the message callback. Driver calls measure host time. The
-  `fence_wait` row excludes Vulkan calls with a zero timeout. The worker
+  includes the message callback. Driver calls measure host time. A long
+  call appears in the reporting interval when it returns. The worker
   wait deliberately sleeps until a command arrives or its deadline expires.
   A sampled row counts every call but reports durations only for timed calls.
+- In Vulkan profiles, `queue_idle` and `device_idle` measure waits for a
+  queue or the whole device to finish work. `fence_wait` and `semaphore_wait`
+  exclude zero-timeout polls. Only the core `vkWaitSemaphores` entry point
+  contributes to `semaphore_wait`. `graphics_pipelines` counts calls to
+  `vkCreateGraphicsPipelines`, even when one call creates several pipelines.
+- The `resolve` row measures time in the system address resolver. It includes
+  numeric lookups and failures. Stain records only counts and timings,
+  keeping host names, addresses and service names out of the profile.
 - With an FPS target, compare the mean time spent in a `present` call to
   the requested frame budget. At 2,000 FPS the budget is 0.5 ms. A mean
   of 0.75 ms takes 150% of that budget for the driver call alone. This
@@ -335,6 +423,120 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   `stain meter`. Ordinary play disables both recorders. The profile format
   records aggregate counts and timings without account IDs, game names,
   typed text, session contents or GPU identifiers.
+
+## Offline diagnostics
+
+`stain diagnostics` summarizes your platform, available desktop components,
+local installation and recent measurements without starting Roblox or
+making a network request. Use `stain diagnostics --json` for a machine-readable
+version. Review the output before sharing it. The command does not post
+anything. Run `stain meter` or `stain profile` for fresh measurements.
+
+## Optional shaders
+
+Shaders are experimental and off by default. On Wayland, use the AppImage
+or native Stain with a Vulkan-capable GPU,
+Xwayland and [Gamescope with ReShade FX support](https://github.com/ValveSoftware/gamescope#reshade-support).
+In **Settings → Shaders**, choose **Vivid** for stronger colors,
+**Sharpen** for crisper edges or **CRT** for scanlines. Select **Save**,
+then **Open** or **Rejoin**. Gamescope applies the effect to the whole
+player window, including menus. This adds GPU work and latency.
+
+**Off** is the default and the only option in the Flatpak. It skips
+Gamescope. If a shader fails to load, choose **Off** or run `stain play`.
+
+In a private Wayland test on a GTX 1080 Ti, Gamescope 3.16.31 and 3.17.4
+rendered Vivid correctly, then crashed during shutdown after the test client
+exited. This also happened with all effects disabled inside Gamescope.
+Choosing **Off** in Stain avoids starting that compositor entirely.
+
+For a custom effect, put a trusted, user-owned `.fx` file in
+`~/.local/share/gamescope/reshade/Shaders/` and reopen Stain. Use a regular
+file only you can edit. Start the name with an ASCII letter or digit and
+use letters, digits, spaces, dots, hyphens or underscores. Keep it within
+96 characters including `.fx`. Gamescope uses the first technique and
+supports a subset of ReShade FX. Choose screen-color effects without depth
+or add-on dependencies. Stain writes a built-in preset under `Shaders/Stain/`
+only when you launch with it.
+
+```sh
+stain shaders list
+stain shaders play sharp --fps 144
+stain shaders rejoin "Sunset 2.fx"
+stain shaders profile vivid --resolution 1280x960 --scale 75
+```
+
+With **Stretch**, Gamescope uses its nested Xwayland display at the scaled
+size. The last example renders at 960×720 and stretches it to the outer
+Wayland window. For **Native** or **Logical**, render scaling depends on
+the nested compositor's viewport support. Use **Super+F** to toggle the
+Gamescope window's fullscreen mode.
+
+## FastFlags
+
+<img src="split-fastflags.png" width="560" alt="The FastFlags editor with search, JSON import and per-flag switches">
+
+Use **Settings → FastFlags** to search 18 names from
+[Roblox’s published allowlist](https://devforum.roblox.com/t/allowlist-for-local-client-configuration-via-fast-flags/3966569).
+Roblox can change the list. The Android player decides which settings take
+effect. For frame rate or screen size, use the launcher’s regular settings.
+
+Turn on a row’s switch to override that setting. Choose **True** or **False**,
+or enter a whole number, then select **Save flags**. Turn the switch off and
+save to return that row to its default. **False** and **0** are explicit
+values. **Reset all** asks for confirmation and clears every saved FastFlag
+without changing your other preferences.
+
+Choose **Import JSON** and paste a JSON object, then select **Review**.
+You can also select **Open file…** to preview a local file. Check the list of
+skipped entries. **Merge flags** updates matching entries and leaves the
+others alone. Select **Save flags** to keep the changes for the next launch.
+
+### Terminal
+
+Run `stain flags list` to see exact names, types and saved values. These
+commands work before installing Roblox.
+Use a UTF-8 JSON object up to 64 KiB. Names are case-sensitive. Stain
+accepts booleans, signed 32-bit integers and their string equivalents.
+To check an example without changing your settings, run
+
+```sh
+printf '%s\n' '{"FFlagDebugSkyGray":false,"FIntDebugForceMSAASamples":2}' | stain flags check -
+```
+
+**Terminal imports replace every saved override.** Back up your previous
+values first. If Stain declines any entry, the import leaves them unchanged.
+Importing an empty object (`{}`) clears all saved overrides.
+
+```sh
+stain flags export backup.json &&
+  stain flags check settings.json &&
+  stain flags import settings.json &&
+  stain flags check
+```
+
+Run `stain flags import backup.json` to restore that backup or
+`stain flags reset` to clear all overrides. Use a new backup name each time.
+Omit the filename from `export` to print JSON. In Flatpak, pass local files
+through standard input. This example checks a file without saving it.
+
+```sh
+flatpak run io.github.gpt4omni.Stain flags check - < settings.json
+```
+
+To import the same file, replace `check` with `import`.
+
+Stain saves `player/files/exe/ClientSettings/ClientAppSettings.json`
+under its data directory. Smoke tests use a separate profile. The editor
+and `flags import` store values as strings such as `"True"`, `"False"` and
+`"2"`. Use `stain flags check` without a filename to verify the saved format.
+
+Restart Roblox to let it read changes. On Android build 27600 Stain observed
+two reads from this location during a Home-to-Baseplate run. We saw no sky
+color change with `FFlagDebugSkyGray` and no switch from Vulkan when we
+requested OpenGL. A successful save or read only verifies the file.
+Stain's editor uses the [local settings file](https://devforum.roblox.com/t/allowlist-for-local-client-configuration-via-fast-flags/3966569/310)
+and does not edit flags in a running game.
 
 ## Early release notes
 

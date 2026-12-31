@@ -16,6 +16,17 @@
   <url type="homepage">https://github.com/gpt4omni/Stain</url>
   <url type="bugtracker">https://github.com/gpt4omni/Stain/issues</url>
   <releases>
+    <release version="0.6.0" date="2026-12-31">
+      <description>
+        <p>Choose a custom resolution on Wayland, stretch it to fill your screen and set a separate frame limit for background windows.</p>
+        <ul>
+          <li>Rejoin a public server selected in the server list.</li>
+          <li>Adjust keyboard camera speed and game volume.</li>
+          <li>Review allowlisted FastFlags for the next launch.</li>
+          <li>Measure 1% lows and long frame gaps with the profiler.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-12-31"/>
     <release version="0.5.1" date="2026-12-31"/>
     <release version="0.5.0" date="2026-12-29"/>

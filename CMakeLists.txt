@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Stain VERSION 0.5.2 LANGUAGES C CXX)
+project(Stain VERSION 0.6.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -22,7 +22,7 @@ target_compile_options(linker PRIVATE
 # paths at the normal Release optimization level.
 set_source_files_properties(
     host/activity.cc host/loader.cc host/main.cc host/preferences.cc
-    host/connectivity.cc host/session.cc host/session_data.cc
+    host/connectivity.cc host/session.cc host/session_data.cc host/rejoin.cc
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 include(host/audio.cmake)
 add_library(stain_blood STATIC IMPORTED)
@@ -40,7 +40,7 @@ target_compile_options(platform INTERFACE -Wall -Wextra -ffunction-sections -fda
 target_link_options(platform INTERFACE -Wl,--gc-sections)
 add_library(stain_display STATIC host/display.cc)
 target_link_libraries(stain_display PRIVATE platform PkgConfig::WAYLAND_EGL stain_blood)
-add_library(stain_session STATIC host/session.cc host/session_data.cc host/keyring.cc
+add_library(stain_session STATIC host/session.cc host/session_data.cc host/keyring.cc host/rejoin.cc
     host/web_bus.cc host/webview.cc)
 target_link_libraries(stain_session PRIVATE platform PkgConfig::SESSION)
 add_executable(stain-runtime host/main.cc host/platform.cc host/preferences.cc host/assets.cc host/texture.cc
@@ -63,9 +63,11 @@ if(STAIN_HAVE_RELR)
     target_link_options(stain-runtime PRIVATE -Wl,-z,pack-relative-relocs)
 endif()
 if(BUILD_TESTING)
-    # Run explicitly on an idle machine. Timing is never a CTest gate.
-    add_executable(stain-latency EXCLUDE_FROM_ALL tests/latency.cc host/looper.cc)
+    # Run measurements explicitly on an idle machine. Only check the policy in CTest.
+    add_executable(stain-latency tests/latency.cc host/looper.cc)
     target_link_libraries(stain-latency PRIVATE platform stain_display)
+    add_test(NAME pacing COMMAND stain-latency --check)
+    set_tests_properties(pacing PROPERTIES TIMEOUT 20 ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
     add_executable(stain-gpu EXCLUDE_FROM_ALL tests/gpu.cc)
     target_link_libraries(stain-gpu PRIVATE platform stain_display)
     function(stain_test name)
@@ -112,7 +114,10 @@ if(BUILD_TESTING)
     target_link_options(java_adapter PRIVATE -Wl,--wrap=SDL_PutAudioStreamData
         -Wl,--wrap=SDL_OpenAudioDeviceStream -Wl,--wrap=SDL_DestroyAudioStream)
     target_link_libraries(java_adapter PRIVATE stain_session stain_blood)
-    stain_test(web_bus tests/web_bus.cc host/web_bus.cc host/jni_vm.cc)
+    stain_test(rejoin tests/rejoin.cc host/rejoin.cc)
+    stain_test(webview tests/webview.cc host/webview.cc)
+    target_link_libraries(webview PRIVATE PkgConfig::SESSION)
+    stain_test(web_bus tests/web_bus.cc host/web_bus.cc host/rejoin.cc host/jni_vm.cc)
     target_link_libraries(web_bus PRIVATE PkgConfig::SESSION)
     stain_test(session tests/session.cc host/jni_vm.cc)
     target_link_libraries(session PRIVATE stain_session)

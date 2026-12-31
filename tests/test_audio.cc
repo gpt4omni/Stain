@@ -69,6 +69,31 @@ void check_mix(void* context, const SDL_AudioSpec* spec, float* buffer, int byte
     mix.frames += frames;
 }
 
+void test_volume_config() {
+    auto check = [](const char* text, int expected) {
+        CHECK((text ? setenv("STAIN_VOLUME", text, 1) : unsetenv("STAIN_VOLUME")) == 0);
+        CHECK(stain::audio::init());
+        CHECK(stain::audio::volume() == expected);
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    };
+    check(nullptr, 100);
+    for (const char* invalid : {"", "00", "01", "1.5", "50%", "-1", "+25", "101", "999999999999999"})
+        check(invalid, 100);
+    check("100", 100);
+    check("1", 1);
+    CHECK(setenv("STAIN_VOLUME", "0", 1) == 0 && stain::audio::init());
+    {
+        stain::audio::Device device;
+        CHECK(stain::audio::volume() == 0 && device.open(48000, 2, 128, 2));
+        auto playback = SDL_GetAudioStreamDevice(stream);
+        CHECK(SDL_GetAudioDeviceGain(playback) == 0.f);
+        CHECK(stain::audio::toggle_mute());
+        CHECK(!stain::audio::toggle_mute());
+        CHECK(SDL_GetAudioDeviceGain(playback) == 0.f);
+    }
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+}
+
 void test_play_state(SLObjectItf object) {
     auto play = interface<SLPlayItf>(object, "SL_IID_PLAY");
     auto set = [&](U state) { CHECK(!(*play)->SetPlayState(play, state)); };
@@ -142,20 +167,26 @@ void test_queue(SLObjectItf object, const char* name, Sample left) {
     CHECK((*queue)->Enqueue(queue, pcm, 1) == SL_RESULT_PARAMETER_INVALID);
     State state{};
     const auto playback = SDL_GetAudioStreamDevice(stream);
-    for (bool mute : {true, false}) {
-        Mix mixed{0.025f}; // 0.25 at -20 dB
-        callbacks = 0;
-        CHECK(!(*volume)->SetMute(volume, mute));
-        CHECK(!(*queue)->Enqueue(queue, pcm, sizeof(pcm)));
-        CHECK((*queue)->Enqueue(queue, pcm, sizeof(pcm)) == SL_RESULT_BUFFER_INSUFFICIENT);
-        CHECK(!(*queue)->GetState(queue, &state) && state.count == 1);
-        CHECK(SDL_SetAudioPostmixCallback(playback, check_mix, &mixed));
-        CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING));
-        for (int i = 0; i < 200 && callbacks < 2; ++i) SDL_Delay(10);
-        CHECK(callbacks == 2);
-        CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PAUSED));
-        CHECK(SDL_SetAudioPostmixCallback(playback, nullptr, nullptr));
-        CHECK(mixed.frames == (mute ? 0 : 2 * frames));
+    for (bool guest_mute : {true, false}) {
+        CHECK(!(*volume)->SetMute(volume, guest_mute));
+        for (bool master_mute : {true, false}) {
+            Mix mixed{0.025f * stain::audio::volume() / 100.f}; // 0.25 at -20 dB
+            callbacks = 0;
+            CHECK(stain::audio::toggle_mute() == master_mute);
+            SLboolean mute{};
+            CHECK(!(*volume)->GetMute(volume, &mute) && mute == guest_mute);
+            CHECK(!(*volume)->GetVolumeLevel(volume, &level) && level == -2000);
+            CHECK(!(*queue)->Enqueue(queue, pcm, sizeof(pcm)));
+            CHECK((*queue)->Enqueue(queue, pcm, sizeof(pcm)) == SL_RESULT_BUFFER_INSUFFICIENT);
+            CHECK(!(*queue)->GetState(queue, &state) && state.count == 1);
+            CHECK(SDL_SetAudioPostmixCallback(playback, check_mix, &mixed));
+            CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING));
+            for (int i = 0; i < 200 && callbacks < 2; ++i) SDL_Delay(10);
+            CHECK(callbacks == 2);
+            CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PAUSED));
+            CHECK(SDL_SetAudioPostmixCallback(playback, nullptr, nullptr));
+            CHECK(mixed.frames == (guest_mute || master_mute ? 0 : 2 * frames));
+        }
     }
     U position = 0;
     CHECK(!(*play)->GetPosition(play, &position) && position > 0);
@@ -187,6 +218,40 @@ void test_queue_tail(SLObjectItf object) {
     CHECK(heard && SDL_GetAudioStreamQueued(stream) == 0);
 }
 
+void test_queue_start(SLObjectItf object) {
+    // Keep the OpenSL player active but pull manually so we can detect
+    // even a few missing frames at the start of a resampled clip.
+    auto queue = interface<SLBufferQueueItf>(object, "SL_IID_BUFFERQUEUE");
+    auto play = interface<SLPlayItf>(object, "SL_IID_PLAY");
+    CHECK(!(*queue)->Clear(queue));
+    CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING));
+    CHECK(SDL_PauseAudioStreamDevice(stream));
+    SDL_AudioSpec output{};
+    CHECK(SDL_GetAudioStreamFormat(stream, nullptr, &output));
+    CHECK(output.freq >= 44100 && output.channels == 2);
+    constexpr int16_t pcm[80 * 2]{}; // 10 ms at 8 kHz
+    uint8_t converted[256 * 2 * sizeof(float)];
+    const int bytes = 256 * SDL_AUDIO_FRAMESIZE(output);
+    for (int clip = 0; clip < 3; ++clip) {
+        CHECK(!(*queue)->Enqueue(queue, pcm, sizeof(pcm)));
+        CHECK(SDL_GetAudioStreamData(stream, converted, bytes) == bytes);
+        // Restart once after a seek and once after a natural end.
+        if (!clip) {
+            CHECK(!(*queue)->Clear(queue));
+            continue;
+        }
+        // The following pulls must play the entire tail exactly once.
+        int left = output.freq / 100 * SDL_AUDIO_FRAMESIZE(output) - bytes;
+        while (left > 0) {
+            int got = SDL_GetAudioStreamData(stream, converted, bytes);
+            CHECK(got > 0 && got <= left);
+            left -= got;
+        }
+        CHECK(SDL_GetAudioStreamQueued(stream) == 0);
+    }
+    CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED));
+}
+
 void test_device(int block, int depth, int capacity_frames) {
     stain::audio::Device device;
     CHECK(!device.open(0, 2, 128, 2));
@@ -194,6 +259,7 @@ void test_device(int block, int depth, int capacity_frames) {
     CHECK(!device.open(48000, 2, -1, 2));
     CHECK(!device.open(48000, 2, 128, std::numeric_limits<int>::max()));
     CHECK(!device.open(48000, 2, 48000, 48000));
+    CHECK(stain::audio::toggle_mute());
     std::thread opener([&] { CHECK(device.open(48000, 2, block, depth)); });
     opener.join();
     CHECK(!device.open(48000, 2, block, depth));
@@ -207,10 +273,20 @@ void test_device(int block, int depth, int capacity_frames) {
     CHECK(!device.write(nullptr, sizeof(pcm)));
     CHECK(!device.write(pcm, -1));
     CHECK(!device.write(pcm, 2));
-    Mix mixed{0.25f};
+    Mix mixed{0.25f * stain::audio::volume() / 100.f};
     auto playback = SDL_GetAudioStreamDevice(stream);
+    CHECK(SDL_GetAudioDeviceGain(playback) == 0.f);
     CHECK(SDL_SetAudioPostmixCallback(playback, check_mix, &mixed));
+    // Muting must still drain a full mixer queue. Unmute must affect even
+    // the samples that were queued before the shortcut.
     CHECK(device.write(pcm, sizeof(pcm)));
+    for (int i = 0; i < 200 && SDL_GetAudioStreamQueued(stream); ++i) SDL_Delay(10);
+    CHECK(SDL_PauseAudioDevice(playback));
+    CHECK(!SDL_GetAudioStreamQueued(stream) && !mixed.frames);
+    CHECK(device.write(pcm, 128 * 4));
+    CHECK(!stain::audio::toggle_mute());
+    CHECK(SDL_ResumeAudioDevice(playback));
+    CHECK(device.write(pcm + 128 * 2, sizeof(pcm) - 128 * 4));
     std::memset(pcm, 0, sizeof(pcm)); // The caller can reuse its buffer now.
     for (int i = 0; i < 200 && mixed.frames < frames; ++i) SDL_Delay(10);
     CHECK(SDL_SetAudioPostmixCallback(playback, nullptr, nullptr));
@@ -348,7 +424,9 @@ void test_resampling() {
 int main() {
     CHECK(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE));
     CHECK(SDL_SetHintWithPriority(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512", SDL_HINT_OVERRIDE));
-    CHECK(stain::audio::init());
+    test_volume_config();
+    CHECK(setenv("STAIN_VOLUME", "50", 1) == 0);
+    CHECK(stain::audio::init() && stain::audio::volume() == 50);
     stain_audio_exports(check_export);
     CHECK(exports && !stain_audio("unknown"));
     auto create = reinterpret_cast<decltype(&slCreateEngine)>(stain_audio("slCreateEngine"));
@@ -380,13 +458,16 @@ int main() {
     test_play_state(player);
     // The game's 512-frame, four-block Java stream can open and close
     // while OpenSL still owns a player on the same output device.
+    const auto open_sl = SDL_GetAudioStreamDevice(stream);
     test_device(512, 4, 2048);
+    CHECK(SDL_GetAudioDeviceGain(open_sl) == 0.5f);
     destroy_during_refill(player);
 
     pcm.samplesPerSec = SL_SAMPLINGRATE_8;
     CHECK(!new_player());
     CHECK(!(*player)->Realize(player, false));
     test_queue_tail(player);
+    test_queue_start(player);
     (*player)->Destroy(player);
 
     SLDataLocator_AndroidSimpleBufferQueue simple{SL_DATALOCATOR_ANDROIDSIMPLEBUFFERQUEUE, 1};
@@ -401,6 +482,9 @@ int main() {
     (*player)->Destroy(player);
     (*mix)->Destroy(mix);
     (*obj)->Destroy(obj);
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    CHECK(unsetenv("STAIN_VOLUME") == 0);
+    CHECK(stain::audio::init() && stain::audio::volume() == 100);
     test_device(128, 2, 1024); // Smaller mixer blocks still need two SDL periods.
     test_stalled_pulls();
     test_pull_period();

@@ -331,7 +331,9 @@ void stain_present() {
 
 // Avoid reserving two timing windows on every event-loop tick.
 [[gnu::noinline]] static void publish_checkpoint(Clock::time_point now, bool finish) {
-    next = now + std::chrono::seconds(1);
+    // Retry on the next UI tick if a renderer or join callback is busy.
+    // Do not delay the frame loop to publish a periodic diagnostic.
+    next = now;
     Window outside, inside;
     Buffers sizes;
     stain::join::Snapshot snapshot;
@@ -341,10 +343,9 @@ void stain_present() {
     {
         // Snapshot the windows and join state together. Summaries and file
         // replacement run on the UI thread after releasing the renderer's lock.
-        std::lock_guard guard(sampling);
-        outside = other;
-        inside = game;
-        last_present = previous;
+        std::unique_lock guard(sampling, std::defer_lock);
+        if (finish) guard.lock();
+        else if (!guard.try_lock()) return;
         // A window can move to another monitor and back while presentation
         // is paused. Discard the old baseline if we observed the change.
         const auto display = display_snapshot();
@@ -357,7 +358,15 @@ void stain_present() {
             intervals = 0;
         }
         auto checkpoint = stain::join::checkpoint(finish);
-        snapshot = checkpoint.snapshot;
+        if (!checkpoint) return;
+        // An overdue profile batch can still be waiting for a stage counter.
+        // Retry together next tick instead of rewriting both files every tick.
+        if (!finish && !checkpoint->profile_ready && stain::profile::enabled() &&
+            now >= stain::profile::deadline()) return;
+        outside = other;
+        inside = game;
+        last_present = previous;
+        snapshot = checkpoint->snapshot;
         checked_state = snapshot.status;
         // An attempt can start and load between presents. After the first
         // present in a new window, intervals stays zero until the second.
@@ -366,7 +375,7 @@ void stain_present() {
         current = intervals && previous_state.phase == snapshot.status.phase &&
                   previous_state.attempt == snapshot.status.attempt &&
                   (!stain_meter_present || now - last_present < std::chrono::seconds(1));
-        if (checkpoint.profile_ready) {
+        if (checkpoint->profile_ready) {
             auto phase = snapshot.status.phase;
             trace = {stain_frames(), first_present_ms, sizes.target.render_width, sizes.target.render_height,
                      label(phase), phase == Phase::Game, join_status(phase), snapshot.duration_ms,
@@ -374,6 +383,7 @@ void stain_present() {
             vulkan_presents = egl_presents = 0;
         }
     }
+    next = now + std::chrono::seconds(1);
     if (trace) {
         // The UI thread owns window changes. Read the extra geometry only
         // for a settled display checkpoint, outside the presentation lock.
