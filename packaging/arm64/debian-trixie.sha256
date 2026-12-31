@@ -118,3 +118,5 @@ ae9d34e7847144e395047478a7397ab7725172c8fd271a125cb08d59b61ee7c6  pool/main/libx
 73f30f2a5ff7b378f8d47f1a3e1fcfac74043a4612bf0661c3ea4b96e6e27f98  pool/main/s/sysprof/libsysprof-capture-4-dev_48.0-2_arm64.deb
 83c6a0333dd9eb04db23a98817a8df09e4c5d2a88c012f900dc809f63c8ad6b8  pool/main/libs/libsepol/libsepol-dev_3.8.1-1_arm64.deb
 34ee90679b018c0e64234747a4c4c0ae6b7f63541115037465a8627c2dfbc594  pool/main/g/gcc-14/gcc-14-base_14.2.0-19_arm64.deb
+06239173236c0cfee4ee4310ddeb428b094d3b4e34a80b173587da277d9a1199  pool/main/s/systemd/libsystemd-dev_257.13-1~deb13u1_arm64.deb
+d2f63c408549c29eaefb6f4c948393edce99f45ee8e43c991391bef63fb7d54b  pool/main/s/systemd/libsystemd0_257.13-1~deb13u1_arm64.deb

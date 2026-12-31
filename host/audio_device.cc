@@ -9,6 +9,8 @@
 
 namespace stain::audio {
 namespace {
+constexpr int minimum_pull_frames = 16;
+
 // SDL caches hints and errors in thread-local storage. The game can open,
 // write and close a stream on different workers, each with its own cache.
 void cleanup_on_exit() {
@@ -54,6 +56,14 @@ int PullPeriod::observe(int bytes, int bytes_per_second, Uint64 now_ns) {
     return std::max(current, previous);
 }
 
+int PullPeriod::queue_target(int bytes, int bytes_per_second, int frame_bytes, Uint64 now_ns) {
+    // Keep one pull in reserve. A split request can end in just a few
+    // frames, too few for SDL's resampler to look ahead on the next burst.
+    const int chunk = std::min(bytes, bytes_per_second);
+    const int burst = observe(chunk, bytes_per_second, now_ns);
+    return burst + std::max(chunk, minimum_pull_frames * frame_bytes);
+}
+
 // SDL calls back under its own stream lock. Never take the writer mutex
 // here. Coalesce pulls so an idle device accumulates at most one wakeup.
 void Device::wake() {
@@ -92,7 +102,7 @@ bool Device::open(int rate, int channels, int frames, int count) {
     // to look ahead. A large opening period must not become a permanent
     // queue minimum if the user switches to a lower-latency output.
     frame_bytes = channels * sizeof(int16_t);
-    minimum = std::clamp(frames * (count ? count : 2), 32, rate) * frame_bytes;
+    minimum = std::clamp(frames * (count ? count : 2), 2 * minimum_pull_frames, rate) * frame_bytes;
     maximum = rate * frame_bytes;
 
     const char* driver = SDL_GetCurrentAudioDriver();
@@ -107,10 +117,10 @@ bool Device::open(int rate, int channels, int frames, int count) {
         if (total > 0) {
             // Queue one complete burst plus one SDL pull in reserve.
             // For regular, evenly spaced pulls this is two periods.
-            const int chunk = std::min(total, device.maximum);
-            const int burst = device.batch_pulls
-                ? device.pulls.observe(chunk, device.maximum, SDL_GetTicksNS()) : chunk;
-            device.target_bytes.store(burst + chunk, std::memory_order_relaxed);
+            const int target = device.batch_pulls
+                ? device.pulls.queue_target(total, device.maximum, device.frame_bytes, SDL_GetTicksNS())
+                : 2 * std::min(total, device.maximum);
+            device.target_bytes.store(target, std::memory_order_relaxed);
         }
         device.wake();
     };

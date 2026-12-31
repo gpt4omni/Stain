@@ -18,6 +18,9 @@ set(CMAKE_RANLIB /usr/bin/llvm-ranlib)
 set(CMAKE_STRIP /usr/bin/llvm-strip)
 set(CMAKE_EXE_LINKER_FLAGS_INIT "--ld-path=$ENV{STAIN_ARM_LLD} -Wl,-rpath-link,${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu")
 set(CMAKE_SHARED_LINKER_FLAGS_INIT "${CMAKE_EXE_LINKER_FLAGS_INIT}")
+# Keep AArch64's 64 KiB load alignment and end RELRO on a 16 KiB boundary.
+# Apply this to both SDL and the runtime, including cached CMake builds.
+add_link_options("-Wl,-z,max-page-size=65536,-z,common-page-size=16384")
 set(ENV{PKG_CONFIG_SYSROOT_DIR} "${CMAKE_SYSROOT}")
 set(ENV{PKG_CONFIG_PATH} "")
 set(ENV{PKG_CONFIG_LIBDIR} "${CMAKE_SYSROOT}/usr/lib/aarch64-linux-gnu/pkgconfig:${CMAKE_SYSROOT}/usr/lib/pkgconfig:${CMAKE_SYSROOT}/usr/share/pkgconfig")

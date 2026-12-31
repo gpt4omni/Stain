@@ -30,6 +30,7 @@ done
 sed -i -e 's/Roblox for Linux x86-64/Roblox for Linux ARM64/' \
        -e 's/signed x86-64 update/signed ARM64 update/' \
        -e 's|"\$root/packages"|"$root/packages-arm64"|' src/main.blood
+grep -Fq '"$root/packages-arm64"' src/main.blood || { echo "Missing ARM64 package isolation" >&2; exit 1; }
 
 # Blood passes the target triple. Only the executable link needs the target
 # startup objects, glibc and GCC support libraries from the sysroot.
@@ -40,7 +41,8 @@ for arg; do
     if [[ $arg == -c ]]; then exec clang "$@"; fi
 done
 exec clang --ld-path="$STAIN_ARM_LLD" --sysroot="$BLOOD_SYSROOT" \
-    --gcc-toolchain="$BLOOD_SYSROOT/usr" "$@"
+    --gcc-toolchain="$BLOOD_SYSROOT/usr" \
+    -Wl,-z,max-page-size=65536,-z,common-page-size=16384 "$@"
 SH
 chmod +x cc
 export STAIN_ARM_LLD="$lld" BLOOD_SYSROOT="$sysroot" BLOOD_CPU=generic

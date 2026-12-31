@@ -239,7 +239,11 @@ void address_test() {
 }
 
 void long_double_test() {
+#if defined(__aarch64__)
+    using Quad = long double;
+#else
     using Quad = __float128;
+#endif
     assert(lookup<Quad(Quad, Quad, Quad)>("fmal")(0.5, 3, 0.5) == 2);
     assert(lookup<Quad(Quad, Quad)>("powl")(2, 5) == 32);
     assert(lookup<Quad(Quad)>("roundl")(-0.5) == -1);
@@ -261,6 +265,7 @@ int main() {
     assert(lookup<int*()>("__errno")() == &errno);
     auto conf = lookup<long(int)>("sysconf");
     assert(conf(0x27) == getpagesize());
+    assert(conf(0x28) == getpagesize());
     assert(conf(0x61) == sysconf(_SC_NPROCESSORS_ONLN));
     assert(conf(-1) == -1 && errno == EINVAL);
     char value[92];

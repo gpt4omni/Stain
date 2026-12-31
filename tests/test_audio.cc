@@ -268,6 +268,20 @@ void test_pull_period() {
     CHECK(period.observe(256 * 4, rate, 95'010'000) == 1024 * 4);
     CHECK(period.observe(768 * 4, rate, 116'000'000) == 1024 * 4);
     CHECK(period.observe(std::numeric_limits<int>::max(), rate, 116'010'000) == rate);
+
+    // At 96 kHz a split 4096 + 4 frame request consumes 2048 + 2
+    // input frames. Two more input frames cannot cover SDL's lookahead.
+    stain::audio::PullPeriod split;
+    CHECK(split.queue_target(2048 * 4, rate, 4, 0) == 4096 * 4);
+    const int target = split.queue_target(2 * 4, rate, 4, 1000);
+    const SDL_AudioSpec input{SDL_AUDIO_S16LE, 2, 48000};
+    const SDL_AudioSpec output{SDL_AUDIO_S16LE, 2, 96000};
+    auto* resampler = SDL_CreateAudioStream(&input, &output);
+    constexpr int16_t pcm[4096 * 2]{};
+    CHECK(resampler && target > 0 && target <= int(sizeof(pcm)));
+    CHECK(SDL_PutAudioStreamData(resampler, pcm, target));
+    CHECK(SDL_GetAudioStreamAvailable(resampler) >= 4100 * 4);
+    SDL_DestroyAudioStream(resampler);
 }
 
 void test_period_change() {

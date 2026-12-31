@@ -40,6 +40,23 @@ cmake -S . -B "$work/host" -G Ninja \
 cmake --build "$work/host" --target stain-runtime --parallel "${STAIN_JOBS:-4}"
 llvm-strip "$work/host/stain-runtime" -o "$work/stain-runtime"
 bin/build-verifier-arm64
-bin/stage-arm64-appdir "$tmp/Stain.AppDir"
+app=$tmp/Stain.AppDir
+bin/stage-arm64-appdir "$app"
+
+# Check the stripped payload without running it. A partial RELRO page can
+# remain writable on 16 KiB hosts even when LOAD alignment is sufficient.
+for elf in "$app/usr/bin/stain" "$app"/usr/lib/stain/* \
+           "$app"/usr/bin/verify-android/{bin/*,lib/{jexec,jspawnhelper,*.so,server/*.so}}; do
+    LC_ALL=C readelf -lW "$elf" > "$tmp/headers"
+    while read -r -a ph; do
+        case ${ph[0]:-} in
+            LOAD) (( ph[-1] >= 16384 && (ph[2] - ph[1]) % 16384 == 0 )) && continue ;;
+            GNU_RELRO) (( (ph[2] + ph[5]) % 16384 == 0 )) && continue ;;
+            *) continue ;;
+        esac
+        echo "Invalid 16 KiB ${ph[0]} alignment in $elf" >&2
+        exit 1
+    done < "$tmp/headers"
+done
 version=$(sed -n 's/^project(Stain VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
-bin/build-appimage-arm64 "$tmp/Stain.AppDir" "$PWD/dist/arm64-experimental/Stain-$version-aarch64.AppImage"
+bin/build-appimage-arm64 "$app" "$PWD/dist/arm64-experimental/Stain-$version-aarch64.AppImage"

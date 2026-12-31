@@ -84,6 +84,7 @@ struct AChoreographer {
         AChoreographer_refreshRateCallback callback;
         void* data;
         uint64_t pending;
+        int64_t posted = 0;
     };
 
     int timer = -1;
@@ -109,18 +110,20 @@ struct AChoreographer {
         timerfd_settime(timer, TFD_TIMER_ABSTIME, &spec, nullptr);
     }
 
-    void post(AChoreographer_frameCallback64 frame, AChoreographer_vsyncCallback vsync,
-              Frame::Payload payload, int64_t delay_ms = 0) {
+    int64_t post(AChoreographer_frameCallback64 frame, AChoreographer_vsyncCallback vsync,
+                 Frame::Payload payload, int64_t delay_ms = 0) {
         const auto earliest = now_ns() + std::clamp<int64_t>(delay_ms, 0, UINT32_MAX) * 1'000'000;
         std::lock_guard lock(mutex);
-        auto it = std::upper_bound(frames.begin(), frames.end(), earliest,
-                                   [](int64_t t, const Frame& f) { return t < f.earliest; });
+        auto it = frames.empty() || earliest >= frames.back().earliest
+                      ? frames.end()
+                      : std::ranges::upper_bound(frames, earliest, {}, &Frame::earliest);
         // The pending timer already covers an earlier request in the same
         // display interval. An empty queue always needs a fresh one-shot.
         const bool rearm = it == frames.begin() &&
                            (frames.empty() || earliest < next_tick - period);
         frames.insert(it, Frame{earliest, payload, frame, vsync});
         if (rearm) arm();
+        return earliest;
     }
 
     // A canceled notification can already be in a dispatch snapshot. Give
@@ -129,15 +132,18 @@ struct AChoreographer {
         if (listener.pending) return;
         if (++next_notification == 0) ++next_notification;
         listener.pending = next_notification;
-        post(nullptr, nullptr, {.notification = listener.pending});
+        listener.posted = post(nullptr, nullptr, {.notification = listener.pending});
     }
 
-    void cancel(uint64_t token) {
+    void cancel(const Listener& listener) {
         std::lock_guard lock(mutex);
-        auto it = std::find_if(frames.begin(), frames.end(), [token](const Frame& f) {
-            return !f.frame && !f.vsync && f.payload.notification == token;
+        // Search only requests sharing the notification's timestamp. A token
+        // already in a dispatch snapshot need not scan unrelated future frames.
+        auto candidates = std::ranges::equal_range(frames, listener.posted, {}, &Frame::earliest);
+        auto it = std::ranges::find_if(candidates, [&](const Frame& f) {
+            return !f.frame && !f.vsync && f.payload.notification == listener.pending;
         });
-        if (it == frames.end()) return;
+        if (it == candidates.end()) return;
         const bool first = it == frames.begin();
         frames.erase(it);
         if (first && (frames.empty() || frames.front().earliest >= next_tick)) arm();
@@ -565,7 +571,7 @@ void AChoreographer_unregisterRefreshRateCallback(AChoreographer* c, AChoreograp
     auto it = std::find_if(c->listeners.begin(), c->listeners.end(),
                            [&](const auto& l) { return l.callback == cb && l.data == data; });
     if (it == c->listeners.end()) return;
-    if (it->pending) c->cancel(it->pending);
+    if (it->pending) c->cancel(*it);
     c->listeners.erase(it);
 }
 

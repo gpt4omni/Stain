@@ -372,19 +372,36 @@ struct Text {
     }
 };
 
-// A shared snapshot keeps region and length reads safe. Raw buffers returned
-// to callers additionally pin the registry entry until JNI Release*.
-std::shared_ptr<Text> text(jstring str, size_t Object::*borrow = nullptr) {
+// Length reads finish under the lock and need no shared ownership.
+size_t string_length(jstring str, bool utf) {
+    auto& r = registry();
+    std::lock_guard guard(r.lock);
+    auto* o = r.find(str);
+    if (!o || !o->is_string()) return 0;
+    return utf ? static_cast<Text*>(o->payload.get())->utf.size() : o->length;
+}
+
+// Region copies continue after unlocking and need a shared snapshot.
+std::shared_ptr<Text> text(jstring str) {
     auto& r = registry();
     std::lock_guard guard(r.lock);
     auto* o = r.find(str);
     if (!o || !o->is_string()) return {};
-    auto s = std::static_pointer_cast<Text>(o->payload);
+    return std::static_pointer_cast<Text>(o->payload);
+}
+
+// A borrow pins the registry entry until the matching JNI Release*.
+Text* borrow_text(jstring str, size_t Object::*borrow) {
+    auto& r = registry();
+    std::lock_guard guard(r.lock);
+    auto* o = r.find(str);
+    if (!o || !o->is_string()) return nullptr;
+    auto* s = static_cast<Text*>(o->payload.get());
     // NewStringUTF can keep ASCII in one buffer until the first wide
     // borrow. Publish the null-terminated view only once under the lock.
     if (borrow == &Object::borrows && s->chars.empty())
         s->chars = std::vector<jchar>(s->utf.c_str(), s->utf.c_str() + s->length + 1);
-    if (borrow) ++(o->*borrow);
+    ++(o->*borrow);
     return s;
 }
 
@@ -612,8 +629,7 @@ JNINativeInterface_ build_table() {
 #endif
 #ifdef JNI_VERSION_24
     t.GetStringUTFLengthAsLong = [](JNIEnv*, jstring s) -> jlong {
-        auto p = text(s);
-        return p ? p->utf.size() : 0;
+        return string_length(s, true);
     };
 #endif
     t.FindClass = find_class;
@@ -775,7 +791,9 @@ JNINativeInterface_ build_table() {
 #undef ACCESS
 #undef CALLS
     t.GetArrayLength = [](JNIEnv*, jarray a) {
-        auto o = lookup(a);
+        auto& r = registry();
+        std::lock_guard guard(r.lock);
+        auto* o = r.find(a);
         return o && o->length >= 0 ? o->length : 0;
     };
     t.NewObjectArray = [](JNIEnv*, jsize n, jclass cls, jobject initial) {
@@ -798,21 +816,19 @@ JNINativeInterface_ build_table() {
     t.NewString = new_string;
     t.NewStringUTF = new_utf;
     t.GetStringLength = [](JNIEnv*, jstring s) -> jsize {
-        auto p = text(s);
-        return p ? p->length : 0;
+        return string_length(s, false);
     };
     t.GetStringUTFLength = [](JNIEnv*, jstring s) -> jsize {
-        auto p = text(s);
-        return p ? p->utf.size() : 0;
+        return string_length(s, true);
     };
     t.GetStringChars = t.GetStringCritical = [](JNIEnv*, jstring s, jboolean* copy) -> const jchar* {
         if (copy) *copy = JNI_FALSE;
-        auto p = text(s, &Object::borrows);
+        auto* p = borrow_text(s, &Object::borrows);
         return p ? p->chars.data() : nullptr;
     };
     t.GetStringUTFChars = [](JNIEnv*, jstring s, jboolean* copy) {
         if (copy) *copy = JNI_FALSE;
-        auto p = text(s, &Object::utf_borrows);
+        auto* p = borrow_text(s, &Object::utf_borrows);
         return p ? p->utf.c_str() : nullptr;
     };
     t.ReleaseStringChars = t.ReleaseStringCritical = [](JNIEnv*, jstring s, const jchar* p) {

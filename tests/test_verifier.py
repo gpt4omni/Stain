@@ -1,10 +1,12 @@
 """Exercise the Flatpak verifier layout with a tiny stand-in runtime."""
 
+import errno
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -46,6 +48,47 @@ class FlatpakVerifier(unittest.TestCase):
             self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
             self.assertTrue(os.access(runtime / "bin/java", os.X_OK))
             self.assertEqual((runtime / "lib/modules").read_text(), "modules")
+        self.assertFalse(runtime.exists())
+
+    def mock_scratch(self):
+        temporary = tempfile.TemporaryDirectory
+
+        def scratch(*, prefix, dir):
+            return temporary(prefix=prefix, dir=self.dest.parent)
+
+        self.enterContext(patch.object(os, "statvfs", return_value=SimpleNamespace(f_flag=0)))
+        return self.enterContext(patch.object(tempfile, "TemporaryDirectory", side_effect=scratch))
+
+    def test_full_scratch_retries_extraction(self):
+        tmp = self.mock_scratch()
+        extract = tarfile.TarFile.extractall
+        for code in (errno.ENOSPC, errno.EDQUOT):
+            tmp.reset_mock()
+            attempts = []
+
+            def unpack(image, path, **kwargs):
+                attempts.append(Path(path))
+                if len(attempts) == 1:
+                    (Path(path) / "partial").touch()
+                    raise OSError(code, os.strerror(code))
+                self.assertFalse(attempts[0].exists())
+                extract(image, path, **kwargs)
+
+            with self.subTest(code=code), patch.object(tarfile.TarFile, "extractall", unpack):
+                with pkg.verification_runtime() as runtime:
+                    self.assertEqual((runtime / "lib/modules").read_text(), "modules")
+                self.assertFalse(runtime.exists())
+                self.assertEqual([c.kwargs["dir"] for c in tmp.call_args_list],
+                                 ["/tmp", f"/run/user/{os.getuid()}"])
+
+    def test_full_disk_during_check_does_not_retry(self):
+        tmp = self.mock_scratch()
+        failure = OSError(errno.ENOSPC, "disk full")
+        with self.assertRaises(OSError) as caught:
+            with pkg.verification_runtime() as runtime:
+                raise failure
+        self.assertIs(caught.exception, failure)
+        tmp.assert_called_once()
         self.assertFalse(runtime.exists())
 
     def test_cancelled_check_cleans_runtime(self):

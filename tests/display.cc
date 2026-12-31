@@ -346,6 +346,10 @@ static void test_swapchain(uint64_t handle, bool expect_resize) {
     swap = handle;
     queue_result = -1000001004;
     CHECK(present(nullptr, &info) == queue_result); // preserve driver failures
+    result = out_of_date;
+    queue_result = suboptimal;
+    CHECK(present(nullptr, &info) == suboptimal && result == out_of_date);
+    result = 0; // A failed image must not consume the pending resize.
     queue_result = 0;
     int expected = expect_resize ? 1000001003 : 0;
     CHECK(present(nullptr, &info) == expected && result == expected);
@@ -403,6 +407,20 @@ static void test_stale_replacements(SDL_Window* main) {
     resize(w, h);
     CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
     CHECK(present(nullptr, &info) == suboptimal); // A real size change re-arms it.
+    // A resize can occur between acquiring two images. The first present
+    // already requests a rebuild before the degraded image is presented.
+    next_image = 0;
+    acquire_result = 0;
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &image));
+    resize(744, 417);
+    next_image = 1;
+    acquire_result = suboptimal;
+    uint32_t delayed;
+    CHECK(!acquire(&frames, active, UINT64_MAX, 19, 5, &delayed));
+    CHECK(present(nullptr, &info) == suboptimal);
+    image = delayed;
+    CHECK(!present(nullptr, &info));
+    resize(w, h);
     for (int move = 0; move < 20; ++move) {
         int old_w = w, old_h = h;
         w = move % 2 ? 637 : 1100;

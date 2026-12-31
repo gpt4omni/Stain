@@ -59,7 +59,7 @@ if ! grep -q 'Render drivers:.*ogl_es2' "$cache/configure.log"; then
     echo "Missing arm64 GLES2 renderer dependencies. See $cache/configure.log" >&2
     exit 1
 fi
-for option in VULKAN OPENGLES WAYLAND_SHARED X11_SHARED ALSA_SHARED PIPEWIRE_SHARED PULSEAUDIO_SHARED; do
+for option in VULKAN OPENGLES DBUS IBUS WAYLAND_SHARED X11_SHARED ALSA_SHARED PIPEWIRE_SHARED PULSEAUDIO_SHARED; do
     if ! grep -Eq "SDL_$option +.*: ON$" "$cache/configure.log"; then
         echo "Missing arm64 SDL_$option dependencies. See $cache/configure.log" >&2
         exit 1

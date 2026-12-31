@@ -22,6 +22,7 @@ constexpr jlong handle = 0x123456789L;
 StainWindowSize window{1280, 720, 2.f, 2.f};
 SDL_Window* const main_window = reinterpret_cast<SDL_Window*>(&window);
 bool focused, relative, reject_capture;
+SDL_MouseButtonFlags mouse_state;
 SDL_FPoint restored;
 int warps;
 
@@ -180,6 +181,25 @@ void mouse() {
     e.wheel.y = -2;
     send(e, SDL_EVENT_MOUSE_WHEEL);
     CHECK(sample.action == 8 && sample.sx == -0.25f && sample.sy == 2);
+
+    // Only losing the last button cancels the whole GameActivity gesture.
+    e = {};
+    e.button.button = SDL_BUTTON_X1;
+    send(e, SDL_EVENT_MOUSE_BUTTON_DOWN);
+    e.button.button = SDL_BUTTON_MIDDLE;
+    send(e, SDL_EVENT_MOUSE_BUTTON_DOWN);
+    SDL_Event unplug{};
+    unplug.mdevice.which = 7;
+    mouse_state = SDL_BUTTON_X1MASK;
+    send(unplug, SDL_EVENT_MOUSE_REMOVED);
+    CHECK(sample.action == 12 && sample.button == 4 && sample.buttons == 8);
+    unplug.mdevice.which = 8;
+    mouse_state = 0;
+    send(unplug, SDL_EVENT_MOUSE_REMOVED);
+    CHECK(sample.action == 3);
+    e.button.button = SDL_BUTTON_X1;
+    send(e, SDL_EVENT_MOUSE_BUTTON_UP);
+    CHECK(sample.action == 3);
 }
 
 void fingers() {
@@ -558,6 +578,22 @@ void camera() {
     button.button.which = 0;
     send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
     CHECK(sample.x == 1278 && sample.y == 718);
+
+    // Absolute presses can have an aggregate ID. Unplugging the dragging
+    // mouse releases capture but leaves a second mouse's middle hold intact.
+    button.button.button = SDL_BUTTON_RIGHT;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    button.button.button = SDL_BUTTON_MIDDLE;
+    button.button.which = 8;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    SDL_Event unplug{};
+    unplug.mdevice.which = 7;
+    mouse_state = SDL_BUTTON_MMASK;
+    send(unplug, SDL_EVENT_MOUSE_REMOVED, &api);
+    CHECK(!relative && !sample.buttons && sample.button == 1);
+    mouse_state = 0;
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    CHECK(!sample.buttons && sample.button == 2);
 
     focused = false;
     stain_input_camera(true);
@@ -1088,6 +1124,7 @@ StainWindowSize stain_window_size() { return window; }
 SDL_Window* SDL_GetWindowFromID(SDL_WindowID id) { return id == 1 ? main_window : nullptr; }
 SDL_WindowID SDL_GetWindowID(SDL_Window* w) { CHECK(w == main_window); return 1; }
 SDL_Window* SDL_GetKeyboardFocus() { return focused ? main_window : nullptr; }
+SDL_MouseButtonFlags SDL_GetMouseState(float*, float*) { return mouse_state; }
 bool SDL_SetWindowRelativeMouseMode(SDL_Window* w, bool enabled) {
     CHECK(w == main_window && enabled != relative);
     if (enabled && reject_capture) return false;

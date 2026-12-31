@@ -28,6 +28,7 @@ done
 llvm-strip "$lib/libSDL3.so.0"
 ln -s libbz2.so.1.0 "$lib/libbz2.so.1"
 install -m644 LICENSE host/{NOTICE,THIRD-PARTY-NOTICES.md} "$docs/"
+install -m644 packaging/arm64/SOURCES.md packaging/arm64/debian-trixie.sha256 "$docs/"
 install -m644 "$sys/share/licenses/SDL3/LICENSE.txt" "$docs/SDL3.txt"
 for p in libelf1t64 libdeflate0 libzip5 libbz2-1.0 libjson-c5 gcc-14-base libsecret-1-0; do
     bsdtar -xOf "$work"/deb/pool/"$p"_*.deb 'data.tar.*' |

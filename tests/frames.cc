@@ -2,6 +2,7 @@
 #include "display.h"
 #include "platform.h"
 
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -18,7 +19,7 @@ using Phase = StainFrameState::Phase;
 auto& state = stain::join::state;
 float refresh_hz;
 int render_width = 1280, output_width = 1920;
-unsigned display_reads;
+std::atomic<unsigned> display_reads{};
 unsigned revision;
 bool change_during_read;
 bool load_during_read;
@@ -88,6 +89,17 @@ void present() {
     while (steady_clock::now() - start < microseconds(2)) {}
     if (stain_meter_present) stain_meter_present(revision, render_width, 720, StainPresenter::Vulkan);
     else stain_present();
+}
+
+void check_concurrent_presents() {
+    const auto before = stain_frames();
+    auto submit = [] {
+        for (int i = 0; i < 1024; ++i) stain_present();
+    };
+    std::thread worker(submit);
+    submit();
+    worker.join();
+    assert(stain_frames() == before + 2048);
 }
 
 void check_buffers(const fs::path& frames) {
@@ -265,6 +277,7 @@ int main(int argc, char** argv) {
         stain_present();
         stain_checkpoint(true);
         assert(stain_frames() == 2);
+        check_concurrent_presents();
         assert(!display_reads);
         return 0;
     }
@@ -289,6 +302,8 @@ int main(int argc, char** argv) {
     const auto before_present = Clock::now();
     present();
     const auto after_present = Clock::now();
+    // Smoke only needs one snapshot (two revision checks, rate and two sizes).
+    if (mode == "smoke") assert(display_reads <= 5);
     stain_checkpoint(true);
     assert(stain_frames() == 1 && !fs::exists(frames));
     present();
@@ -565,6 +580,7 @@ int main(int argc, char** argv) {
             auto expected = std::string(code) == "1" ? "\"build_code\":1," : "\"build_code\":null,";
             assert(read_report(frames).find(expected) != std::string::npos);
         }
+        check_concurrent_presents();
     }
     fs::remove(frames);
     assert(fs::remove(tmp)); // No temporary files left behind.

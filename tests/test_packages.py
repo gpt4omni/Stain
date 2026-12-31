@@ -13,9 +13,22 @@ import zipfile
 from tools import packages as pkg
 
 
-def listing(code=42, name="2.3.4"):
-    return (b"\x0cversion_list\x11com.roblox.client*\x02" + str(code).encode() +
-            b"2\x05" + name.encode() + b":\0https://download.pureapk.com/b/APK/example\0")
+def varint(n):
+    if n < 128:
+        return bytes([n])
+    return bytes([128 | (n & 127)]) + varint(n >> 7)
+
+
+def field(number, value):
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
+def listing(code=42, name="2.3.4", *, url=b"https://download.pureapk.com/b/APK/example", extra=b""):
+    # Include a following field whose tag is also printable ASCII.
+    asset = field(9, url) + field(10, b"metadata") + extra
+    app = field(4, pkg.PACKAGE.encode()) + field(5, str(code).encode()) + field(6, name.encode())
+    row = field(1, b"version_list") + field(3, field(2, app + field(24, asset)))
+    return field(1, field(7, field(2, row)))
 
 
 def http_body(data, expected=None):
@@ -35,6 +48,7 @@ class Packages(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        self.require_verifier = self.enterContext(patch.object(pkg, "require_verifier"))
         self.folder = Path(temp.name)
         self.root = self.folder / "store"
         self.current = self.root / "current"
@@ -63,6 +77,14 @@ class Packages(unittest.TestCase):
             self.install()
             fetch.assert_called_once()
 
+    def test_missing_native_tool_stops_before_large_transfer(self):
+        self.require_verifier.side_effect = pkg.MissingTools("Java not installed")
+        with patch.object(pkg, "fetch", return_value=io.BytesIO(listing())) as fetch:
+            with self.assertRaises(pkg.MissingTools):
+                self.install()
+        fetch.assert_called_once()
+        self.assertFalse(self.current.exists())
+
     def test_asset_layout_shared_parents_and_archive_order(self):
         with zipfile.ZipFile(io.BytesIO(), "w") as archive:
             archive.writestr("assets/z/fonts/a", b"first", zipfile.ZIP_DEFLATED)
@@ -87,7 +109,7 @@ class Packages(unittest.TestCase):
 
     def test_listing_and_redirects(self):
         self.assertEqual(pkg.latest(listing() + listing(11))[:2], (42, "2.3.4"))
-        for bad in (b"<html>challenge</html>", listing().replace(b"/APK/", b"/XAPK/")):
+        for bad in (b"<html>challenge</html>", listing(url=b"https://download.pureapk.com/b/XAPK/example")):
             with self.assertRaises(pkg.Error):
                 pkg.latest(bad)
         for url in ("http://data.winudf.com/a", "https://data.winudf.com.example/a",
@@ -97,24 +119,25 @@ class Packages(unittest.TestCase):
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     @patch.object(pkg.urllib.request, "build_opener")
-    def test_short_http_bodies_preserve_current_build(self, opener, check):
+    @patch("time.sleep")
+    def test_short_http_bodies_preserve_current_build(self, sleep, opener, check):
         self.install(self.base, self.split)
         fetch = opener.return_value.open
         # A complete first record can look like a successful update check.
         prefix = listing()
-        short = http_body(prefix, len(prefix) + len(listing(43)))
-        fetch.return_value = short
+        shorts = [http_body(prefix, len(prefix) + len(listing(43))) for _ in range(3)]
+        fetch.side_effect = shorts
         with self.assertRaisesRegex(pkg.Error, "Incomplete"):
             self.install()
-        self.assertTrue(short.closed)
-        self.assertEqual(fetch.call_count, 1)
+        self.assertTrue(all(short.closed for short in shorts))
+        self.assertEqual(fetch.call_count, 3)
         check.reset_mock()
         newer = listing(43)
-        short = http_body(b"unfinished", 512)
-        fetch.side_effect = [http_body(newer, len(newer)), short]
+        shorts = [http_body(body, 512) for body in (b"", b"unfinished", b"partial")]
+        fetch.side_effect = [http_body(newer, len(newer)), *shorts]
         with self.assertRaisesRegex(pkg.Error, "Incomplete"):
             self.install()
-        self.assertTrue(short.closed)
+        self.assertTrue(all(short.closed for short in shorts))
         check.assert_not_called()
         self.assertEqual(self.current.readlink(), Path("builds/42"))
         self.assertEqual(list((self.root / "builds").iterdir()), [self.root / "builds/42"])
@@ -326,6 +349,23 @@ class Packages(unittest.TestCase):
         self.assertTrue((content / "fonts").is_dir())
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_repair_missing_engine_on_sync_or_import(self, check):
+        self.install(self.base, self.split)
+        engine = self.current / pkg.ENGINE
+        for repair in (self.sync_installed, lambda: self.install(self.base, self.split)):
+            engine.unlink()
+            check.side_effect = pkg.Error("unexpected signer")
+            with self.assertRaisesRegex(pkg.Error, "unexpected signer"):
+                repair()
+            self.assertFalse(engine.exists())
+            check.side_effect = None
+            check.reset_mock()
+            repair()
+            self.assertEqual(check.call_count, 2)
+            self.assertEqual(engine.read_bytes(), HEADER)
+            self.assert_receipt()
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_reject_different_engine_on_sync_or_import(self, check):
         self.install(self.base, self.split)
         receipt = self.current / "verified.txt"
@@ -362,14 +402,16 @@ class Packages(unittest.TestCase):
             self.install(self.base)
         self.assertFalse(self.current.is_symlink())
 
-    def test_http_error_closes_response(self):
+    @patch("time.sleep")
+    def test_http_error_closes_response(self, sleep):
         body = io.BytesIO(b"busy")
         error = pkg.urllib.error.HTTPError(pkg.INDEX, 503, "Unavailable", {}, body)
         self.addCleanup(error.close)
         with patch.object(pkg.sys, "argv", ["packages.py", "sync", "--root", str(self.root)]), \
                 patch.object(pkg, "fetch", side_effect=error), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaisesRegex(SystemExit, "HTTP 503"):
+            with contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
                 pkg.main()
+        self.assertIn("HTTP 503", stderr.getvalue())
         self.assertTrue(body.closed)
 
 

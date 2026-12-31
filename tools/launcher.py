@@ -23,6 +23,17 @@ ARROW_MODES = {
     "game": ("Game keys", "Let the game handle both keys."),
 }
 ARROWS = tuple(ARROW_MODES)
+INSTALL_ERRORS = {
+    b"network": "Download failed. Check your network and press Open to retry.",
+    b"tls": "TLS connection failed. Check your clock and system certificates.",
+    b"mirror": "APKPure couldn’t supply Roblox. Retry later or import an official APK.",
+    b"missing-tools": "Missing APK tools. Install Android SDK Build Tools and Java 17+.",
+    b"verification": "APK verification failed. Import an unmodified official Roblox APK.",
+    b"disk": "Couldn’t save Roblox. Check free space and folder permissions.",
+    b"busy": "Another install is running. Wait for it to finish, then press Open.",
+    b"package": "Roblox package error. Try importing a compatible official APK.",
+    b"unknown": "Install failed. Press Open to retry or run “stain sync” for details.",
+}
 
 
 class Settings(NamedTuple):
@@ -77,6 +88,25 @@ def needs_download():
     except OSError:
         return True
     return False
+
+
+def install_error(log):
+    # Only display known messages. Diagnostics may contain private paths or URLs.
+    fallback = INSTALL_ERRORS[b"unknown"]
+    if log is None:
+        return fallback
+    try:
+        fd = log.fileno()
+        start = max(0, os.fstat(fd).st_size - 4096)
+        tail = os.pread(fd, 4096, start)
+    except OSError:
+        return fallback
+    if start:
+        tail = tail.partition(b"\n")[2]  # Discard a possibly truncated first line.
+    for line in reversed(tail.splitlines()):
+        if line.startswith(b"STAIN_INSTALL_ERROR="):
+            return INSTALL_ERRORS.get(line.partition(b"=")[2], fallback)
+    return fallback
 
 
 def load_settings(path):
@@ -392,9 +422,20 @@ def build_window(app, stain, player_env):
         # Let the launcher own the first sync so a long download has visible
         # progress and a failed install can be retried without reopening it.
         import subprocess
+        import tempfile
+
+        # Polling a child with an undrained stderr pipe can block the installer.
+        # Keep its diagnostics private and let sync proceed even without temp space.
         try:
-            process = subprocess.Popen([stain, "sync"], env=player_env, start_new_session=True)
+            log = tempfile.TemporaryFile()
         except OSError:
+            log = None
+        try:
+            process = subprocess.Popen([stain, "sync"], env=player_env, start_new_session=True,
+                                       stderr=log if log is not None else subprocess.DEVNULL)
+        except OSError:
+            if log is not None:
+                log.close()
             error("Could not start the installer. Check the Stain installation.")
             return
         feedback.set_visible(False)
@@ -407,6 +448,8 @@ def build_window(app, stain, player_env):
         def disconnect():
             app.disconnect(remove_handler)
             app.disconnect(shutdown_handler)
+            if log is not None:
+                log.close()
 
         def closing(_app, removed=window):
             nonlocal cancelled
@@ -429,6 +472,7 @@ def build_window(app, stain, player_env):
             # A new activation can keep the app alive after this window closes.
             if cancelled:
                 return GLib.SOURCE_REMOVE
+            message = install_error(log) if status != 0 else None
             disconnect()
             status_view.set_visible_child(summary)
             launch.set_sensitive(True)
@@ -437,7 +481,7 @@ def build_window(app, stain, player_env):
             if status == 0:
                 play()
             else:
-                error("Install failed. Check network and disk space. Press Open to retry.")
+                error(message)
             return GLib.SOURCE_REMOVE
 
         # A window can be destroyed without close-request. A request

@@ -3,11 +3,11 @@
 </h1>
 <p align="center"><strong>Stupidly fast. Lightweight. Written in Blood.</strong></p>
 <p align="center">
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.0/Stain-0.5.0-x86_64.flatpak"><strong>Download Flatpak</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.1/Stain-0.5.1-x86_64.flatpak"><strong>Download Flatpak</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.0/Stain-0.5.0-x86_64.AppImage"><strong>Download AppImage</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.5.1/Stain-0.5.1-x86_64.AppImage"><strong>Download AppImage</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.5.0">0.5.0 release notes</a>
+  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.5.1">0.5.1 release notes</a>
 </p>
 
 Stain runs the Android x86-64 edition of Roblox on Linux. Choose your
@@ -31,16 +31,17 @@ Choose a package for **Linux x86-64**. The Flatpak download is **10.2 MiB**
 and the AppImage is **16.0 MiB**. Both support Wayland and X11.
 The first time you press **Open**, Stain downloads Roblox from APKPure
 and checks its Android signature against the official signing certificates.
-The verification tools come with the download.
+The verification tools come with the download. Interrupted downloads retry
+automatically. See [first-install help](docs/guide.md#if-the-first-roblox-install-fails) if the problem persists.
 
 ### Flatpak · recommended
 
-Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.5.0/Stain-0.5.0-x86_64.flatpak)
+Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.5.1/Stain-0.5.1-x86_64.flatpak)
 in your software center and select **Install**. Or run these commands
 from your downloads folder with [Flatpak](https://flatpak.org/setup/) installed.
 
 ```sh
-flatpak install --user --bundle ./Stain-0.5.0-x86_64.flatpak
+flatpak install --user --bundle ./Stain-0.5.1-x86_64.flatpak
 flatpak run io.github.gpt4omni.Stain
 ```
 
@@ -49,16 +50,16 @@ and settings separate from the AppImage and native installs.
 
 ### AppImage · portable
 
-Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.0/Stain-0.5.0-x86_64.AppImage),
+Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.5.1/Stain-0.5.1-x86_64.AppImage),
 make it executable and run it.
 
 ```sh
-chmod +x Stain-0.5.0-x86_64.AppImage
-./Stain-0.5.0-x86_64.AppImage
+chmod +x Stain-0.5.1-x86_64.AppImage
+./Stain-0.5.1-x86_64.AppImage
 ```
 
 Use a desktop with glibc 2.38+, Python 3.11+, PyGObject and GTK 4.
-If FUSE is unavailable, run `./Stain-0.5.0-x86_64.AppImage --appimage-extract-and-run`.
+If FUSE is unavailable, run `./Stain-0.5.1-x86_64.AppImage --appimage-extract-and-run`.
 
 ## Play
 
@@ -95,7 +96,7 @@ and run one of the following commands.
 ```sh
 flatpak run io.github.gpt4omni.Stain analyze
 # Or, for the AppImage
-./Stain-0.5.0-x86_64.AppImage analyze
+./Stain-0.5.1-x86_64.AppImage analyze
 ```
 
 The report includes frame times, gameplay RAM, CPU use, GPU activity when available and

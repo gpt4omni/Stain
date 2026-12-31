@@ -262,15 +262,20 @@ void check_batch() {
     };
     int next = 0;
     Item batch[12];
+    int cancelled = 0;
+    auto refresh = [](int64_t, void* ptr) { ++*static_cast<int*>(ptr); };
     for (int i = 0; i < 12; ++i) {
+        if (i == 6) AChoreographer_registerRefreshRateCallback(c, refresh, &cancelled);
         batch[i] = {i, &next};
         AChoreographer_postFrameCallback64(c, [](int64_t, void* ptr) {
             const auto& item = *static_cast<Item*>(ptr);
             CHECK(item.index == (*item.next)++);
         }, &batch[i]);
     }
+    // Removing a notification from the middle must preserve frame order.
+    AChoreographer_unregisterRefreshRateCallback(c, refresh, &cancelled);
     while (next < 12) CHECK(poll_once(500) == ALOOPER_POLL_CALLBACK);
-    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT && !cancelled);
 }
 
 void check_frames(int64_t expected) {

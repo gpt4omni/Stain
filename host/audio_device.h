@@ -17,6 +17,7 @@ SDL_AudioStream* open_stream(const SDL_AudioSpec& spec, SDL_AudioStreamCallback 
 class PullPeriod {
 public:
     int observe(int bytes, int bytes_per_second, Uint64 now_ns);
+    int queue_target(int bytes, int bytes_per_second, int frame_bytes, Uint64 now_ns);
 
 private:
     Uint64 next_ns = 0;

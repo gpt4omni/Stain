@@ -1,0 +1,147 @@
+--- a/bionic/linker/linker_phdr.cpp
++++ b/bionic/linker/linker_phdr.cpp
+@@ -35,6 +35,7 @@
+ #include <sys/types.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <algorithm>
+ #include <cstdlib>
+
+ #include "linker.h"
+@@ -50,6 +51,11 @@
+
+ #include "private/CFIShadow.h" // For kLibraryAlignment
+
++// Keep the compile-time allocator and CFI constants. Only ELF mappings
++// (including reservations and page masks) use Linux's actual page size.
++#undef PAGE_SIZE
++#define PAGE_SIZE (static_cast<size_t>(getpagesize()))
++
+ static int GetTargetElfMachine() {
+ #if defined(__arm__)
+   return EM_ARM;
+@@ -560,15 +566,8 @@
+   return start;
+ #else
+   int prot = PROT_NONE;
+-#if defined(__linux__) && defined(_SC_PAGESIZE)
+-  long pagesize = sysconf(_SC_PAGESIZE);
+-  if(pagesize != 4096) {
+-    PRINT("Detected an Android Binary incompatible pagesize of %lld bytes, usually android has a fixed pagesize of 4096", (long long)pagesize);
+-    INFO("Allocating a big RWX segment and copying the elf manually into memory");
+-    prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+-  }
+-#endif
+-
++  // Allow space for both alignment rounding and the extra mapping margin.
++  if (size > SIZE_MAX - 2 * align) return nullptr;
+   int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+   if (align == PAGE_SIZE) {
+     void* mmap_ptr = mmap(nullptr, size, prot, mmap_flags, -1, 0);
+@@ -650,6 +649,8 @@
+ }
+
+ bool ElfReader::LoadSegments() {
++  ElfW(Addr) previous_end = 0;
++  int previous_prot = PROT_NONE;
+ #if defined(__APPLE__) && defined(__aarch64__)
+   INFO("[macOS/m1] pthread_jit_write_protect_np(0)");
+   pthread_jit_write_protect_np(0);
+@@ -766,36 +767,75 @@
+     }
+     INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
+ #else
+-#if defined(__linux__) && defined(_SC_PAGESIZE)
+-    if(sysconf(_SC_PAGESIZE) != 4096) {
+-      void* seg_addr = reinterpret_cast<void*>(seg_page_start);
+-
+-      if (file_length != 0) {
+-        auto seekoffset = lseek(fd_, file_offset_ + file_page_start, SEEK_SET);
+-        if(seekoffset != (file_offset_ + file_page_start)) {
+-          DL_ERR("couldn't lseek \"%s\" segment %zd: %s, (file_offset_ + file_page_start)=%lld, seekoffset=%lld", name_.c_str(), i, strerror(errno), (long long)(file_offset_ + file_page_start), (long long)seekoffset);
++    if (PAGE_SIZE != 4096) {
++      // Legacy 4 KiB ELF segments may share a host page or have different
++      // intra-page file and memory offsets. Never overwrite an earlier load.
++      off64_t first, last;
++      const auto base = reinterpret_cast<ElfW(Addr)>(load_start_);
++      if (phdr->p_filesz > phdr->p_memsz || seg_start < previous_end ||
++          seg_page_start < base || seg_end < seg_start || seg_page_end < seg_end ||
++          seg_page_end - base > load_size_ ||
++          !safe_add(&first, file_offset_, file_start) ||
++          !safe_add(&last, first, phdr->p_filesz) || last > file_size_) {
++        DL_ERR("invalid load segment %zu in \"%s\"", i, name_.c_str());
++        return false;
++      }
++      if (phdr->p_memsz == 0) continue;
++
++      const bool shared = seg_page_start < PAGE_END(previous_end);
++      const int head_prot = shared ? prot | previous_prot : prot;
++      if ((head_prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
++        DL_ERR("\"%s\" requires writable and executable segments on one %zu-byte page",
++               name_.c_str(), PAGE_SIZE);
++        return false;
++      }
++
++      auto* start = reinterpret_cast<char*>(seg_page_start);
++      const size_t length = seg_page_end - seg_page_start;
++      if (!shared && PAGE_OFFSET(first) == PAGE_OFFSET(seg_start) &&
++          phdr->p_filesz == phdr->p_memsz) {
++        // Map native text and read-only data directly, with their ELF permissions.
++        if (mmap64(start, length, prot, MAP_FIXED | MAP_PRIVATE, fd_, PAGE_START(first)) == MAP_FAILED) {
++          DL_ERR("cannot map \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
+           return false;
+         }
+-
+-        auto remainingBytes = file_length;
+-        auto dest = (unsigned char*)seg_addr;
+-        unsigned char buffer[4096];
+-        while(remainingBytes > 0) {
+-          auto expectedreadsize = remainingBytes < 4096 ? remainingBytes : 4096;
+-          auto readsize = read(fd_, buffer, expectedreadsize);
+-          if(readsize != expectedreadsize) {
+-            DL_ERR("couldn't read \"%s\" segment %zd: %s, expectedreadsize=%lld, readsize=%lld, remainingBytes=%lld, file_length=%lld", name_.c_str(), i, strerror(errno), (long long)expectedreadsize, (long long)readsize, (long long)remainingBytes, (long long)file_length);
++      } else {
++        // Preserve the preceding bytes on a shared page. Fresh anonymous pages
++        // supply zero-filled BSS without faulting in the whole allocation.
++        const size_t keep = shared ? PAGE_SIZE : 0;
++        const int rw = PROT_READ | PROT_WRITE;
++        if ((shared && mprotect(start, keep, rw) != 0) ||
++            (length > keep && mmap(start + keep, length - keep, rw,
++                 MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED)) {
++          DL_ERR("cannot prepare \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
++          return false;
++        }
++        auto* dest = reinterpret_cast<char*>(seg_start);
++        size_t done = 0;
++        while (done < phdr->p_filesz) {
++          ssize_t n = TEMP_FAILURE_RETRY(
++              pread64(fd_, dest + done, phdr->p_filesz - done, first + done));
++          if (n <= 0) {
++            DL_ERR("cannot read \"%s\" segment %zu: %s", name_.c_str(), i, n ? strerror(errno) : "EOF");
+             return false;
+           }
+-          memcpy(dest, buffer, readsize);
+-          dest += readsize;
+-          remainingBytes -= readsize;
++          done += n;
++        }
++        const auto bss_end = std::min(seg_end, seg_page_start + keep);
++        if (seg_file_end < bss_end) {
++          memset(dest + done, 0, bss_end - seg_file_end);
++        }
++        if (prot & PROT_EXEC) __builtin___clear_cache(dest, reinterpret_cast<char*>(seg_end));
++        if (mprotect(start, length, prot) != 0 ||
++            (head_prot != prot && mprotect(start, PAGE_SIZE, head_prot) != 0)) {
++          DL_ERR("cannot protect \"%s\" segment %zu: %s", name_.c_str(), i, strerror(errno));
++          return false;
+         }
+       }
+-      INFO("[LoadedSegement] %s %zd @ %p file_length=%lld seg_start=%p seg_end=%p load_bias_=%p", name_.c_str(), i, seg_addr, file_length, seg_start, seg_end, load_bias_);
++      previous_end = seg_end;
++      previous_prot = length == PAGE_SIZE ? head_prot : prot;
+       continue;
+     }
+-#endif
+     if (file_length != 0) {
+ #if 0
+       if ((prot & (PROT_EXEC | PROT_WRITE)) == (PROT_EXEC | PROT_WRITE)) {

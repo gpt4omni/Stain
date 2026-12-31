@@ -263,6 +263,8 @@ int main() {
     assert(!stain::join::note(stain::join::AssetNormalized, 1));
     expect_asset(content / "../android/b.bin");
     expect_asset(content / "../ExtraContent/c.bin");
+    expect_asset(content / "../android/../ExtraContent/c.bin");
+    expect_asset(content.string() + "/..//android/b.bin");
     expect_asset("assets/./content/nested/../../android/b.bin");
     expect_asset("/android_asset//content/../ExtraContent/c.bin");
     assert(state.load().flags == stain::join::AssetNormalized);
@@ -274,6 +276,8 @@ int main() {
         assert(!stream(p, "rb") && info(p, &st) == -1 && link_info(p, &st) == -1);
     };
     expect_missing(content / "../../resources/android/b.bin");
+    expect_missing(content / "../android/b.bin/.");
+    expect_missing(content / "../android/b.bin/");
     expect_missing("assets/../assets/android/b.bin");
     expect_missing("/android_asset//../android/b.bin");
     expect_missing(root / "resources-other/content/../android/b.bin");

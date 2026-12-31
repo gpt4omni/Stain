@@ -43,7 +43,7 @@ The commands in the player guide assume `~/.local/bin` is on `PATH`.
 
 ## Build the release packages
 
-These commands target an Arch Linux x86-64 build machine. For 0.5.0
+These commands target an Arch Linux x86-64 build machine. For 0.5.1
 we built the native host with Clang 23.1.3, GNU ld 2.47 and the JNI
 headers from Eclipse Temurin 21.0.12.1+1. JDK 17 headers also pass the
 test suite, but produce a different binary. CMake caches its choice of
@@ -69,7 +69,7 @@ bin/test
 bin/build-verifier
 bin/build-flatpak
 bin/build-appimage --no-build
-(cd dist && sha256sum Stain-0.5.0-x86_64.{AppImage,flatpak} > SHA256SUMS)
+(cd dist && sha256sum Stain-0.5.1-x86_64.{AppImage,flatpak} > SHA256SUMS)
 ```
 
 The builders write to `dist/`. Run `bin/build-appimage` without arguments

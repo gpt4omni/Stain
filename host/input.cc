@@ -534,11 +534,36 @@ void release_camera(bool restore_cursor) {
     camera = {};
 }
 
+constexpr jint button_bits[] = {0, 1, 4, 2, 8, 16}; // SDL middle and right are reversed
+
+void cancel_buttons(const Target& target, SDL_MouseButtonFlags held = 0) {
+    jint released = mouse.buttons;
+    for (unsigned i = 1; i < std::size(button_bits); ++i)
+        if (held & SDL_BUTTON_MASK(i)) released &= ~button_bits[i];
+    if (!released) return;
+    if ((released & 2) && !camera.centered) release_camera(true);
+    const auto* api = target.pointer();
+    mouse.scale = mouse_scale(stain_window_size(), api != nullptr);
+    if (!api && released == mouse.buttons) {
+        target.motion(mouse, Cancel);
+        mouse = {};
+        return;
+    }
+    const auto p = mouse.position(0);
+    for (int button = 0; button < 5; ++button) {
+        const jint bit = 1 << button;
+        if (!(released & bit)) continue;
+        mouse.buttons &= ~bit;
+        if (api) api->button(stain_env(), api->input, p.x, p.y, JNI_FALSE, button);
+        else target.motion(mouse, ButtonRelease, bit);
+    }
+    if (!mouse.buttons) mouse.down = 0;
+}
+
 void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     if (e.which == SDL_TOUCH_MOUSEID) return;
-    constexpr jint bits[] = {0, 1, 4, 2, 8, 16}; // SDL middle and right are reversed
-    if (!e.button || e.button >= std::size(bits)) return;
-    const jint button = bits[e.button];
+    if (!e.button || e.button >= std::size(button_bits)) return;
+    const jint button = button_bits[e.button];
     const auto* direct = target.pointer();
     if (direct && button > 4) return; // direct API has left, right and middle only
     bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
@@ -634,6 +659,11 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_KEYBOARD_REMOVED:
         if (event.kdevice.which) cancel_keys(target, event.kdevice.which);
         break;
+    case SDL_EVENT_MOUSE_REMOVED:
+        // SDL drops the device without sending button ups. Absolute presses
+        // use an aggregate mouse ID, so check what other devices still hold.
+        if (mouse.buttons) cancel_buttons(target, SDL_GetMouseState(nullptr, nullptr));
+        break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP:
         zoom = {};
@@ -696,16 +726,7 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         zoom = {};
         release_camera(false);
         cancel_keys(target);
-        if (mouse.buttons) {
-            const auto* api = target.pointer();
-            mouse.scale = mouse_scale(stain_window_size(), api != nullptr);
-            if (api) {
-                const auto p = mouse.position(0);
-                for (int button = 0; button < 3; ++button)
-                    if (mouse.buttons & (1 << button))
-                        api->button(stain_env(), api->input, p.x, p.y, JNI_FALSE, button);
-            } else target.motion(mouse, Cancel);
-        }
+        cancel_buttons(target);
         if (touch.count) {
             touch.scale = touch_scale();
             target.motion(touch, Cancel);

@@ -214,7 +214,7 @@ bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned he
     // their exponent and stay negative even at the maximum distance.
     int order[8];
     for (int i = 0; i < 8; ++i)
-        order[i] = masks[i] ? 8 * (31 - positions[i]) + i : INT32_MIN;
+        order[i] = (8 * (31 - positions[i]) + i) | (masks[i] ? 0 : INT32_MIN);
     auto farthest = [&](Color from) {
         // Rank by squared RGB distance, then by earliest row-major texel.
         // The low three bits recover the chosen palette index.

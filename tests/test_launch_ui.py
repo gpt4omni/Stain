@@ -117,6 +117,31 @@ class Launcher(unittest.TestCase):
             (current / "libroblox.so").symlink_to("base.apk")
             self.assertTrue(launcher.needs_download())
 
+    def test_install_failure_messages(self):
+        for category, detail in ((b"network", "network"), (b"tls", "certificates"),
+                                 (b"mirror", "APKPure"), (b"missing-tools", "Android SDK"),
+                                 (b"verification", "verification"), (b"disk", "free space"),
+                                 (b"busy", "Another install"), (b"package", "package"),
+                                 (b"unknown", "retry")):
+            with self.subTest(category=category), tempfile.TemporaryFile() as log:
+                os.write(log.fileno(), b"private URL\xff\nSTAIN_INSTALL_ERROR=" + category + b"\n")
+                message = launcher.install_error(log)
+                self.assertIn(detail, message)
+                self.assertNotIn("private", message)
+
+    def test_install_failure_ignores_untrusted_or_stale_output(self):
+        fallback = launcher.install_error(None)
+        self.assertIn("retry", fallback)
+        marker = b"STAIN_INSTALL_ERROR=tls\n"
+        for data in (b"", b"private path\xff", b"private " + marker,
+                     b"STAIN_INSTALL_ERROR=tls private\n", marker + b"x" * 8192,
+                     marker + b"STAIN_INSTALL_ERROR=private\n"):
+            with self.subTest(length=len(data)), tempfile.TemporaryFile() as log:
+                os.write(log.fileno(), data)
+                self.assertEqual(launcher.install_error(log), fallback)
+        with tempfile.TemporaryFile() as log, patch.object(os, "pread", side_effect=OSError):
+            self.assertEqual(launcher.install_error(log), fallback)
+
     @unittest.skipUnless(shutil.which("xvfb-run") and shutil.which("xauth"), "needs Xvfb and xauth")
     def test_open_from_private_display(self):
         env = dict(PATH="/usr/bin:/bin", HOME=str(self.home), LANG="C.UTF-8",
@@ -282,8 +307,9 @@ def exercise_window():
             assert not (Path.home() / "arguments").exists()
             # A native installation has no bundled verifier. Its first Open
             # still shows installation progress and offers a retry on failure.
-            with patch.object(subprocess, "Popen", side_effect=PermissionError):
+            with patch.object(subprocess, "Popen", side_effect=PermissionError) as spawn:
                 controls["Open"].emit("clicked")
+                assert spawn.call_args.kwargs["stderr"].closed
             assert feedback.get_visible() and "start the installer" in feedback.get_text()
             assert controls["Open"].get_sensitive() and controls["Settings"].get_sensitive()
             with patch.object(subprocess, "Popen") as spawn, patch.object(GLib, "timeout_add") as timer:
@@ -291,6 +317,10 @@ def exercise_window():
                 controls["Open"].emit("clicked")
                 check_sync = timer.call_args.args[1]
                 assert spawn.call_args.args[0] == [str(program), "sync"]
+                log = spawn.call_args.kwargs["stderr"]
+                assert os.fstat(log.fileno()).st_mode & 0o077 == 0
+                os.write(log.fileno(), b"x" * 131072 + b"\nprivate URL\nSTAIN_INSTALL_ERROR=network\n"
+                                       b"Parent launcher notice\n")
                 assert check_sync() and not controls["Open"].get_sensitive()
                 controls["Open"].emit("clicked")
                 controls["Settings"].emit("clicked")
@@ -301,7 +331,15 @@ def exercise_window():
                            for w in widgets(window.get_child()))
                 assert not check_sync() and controls["Open"].get_sensitive()
                 assert summary() == ["2,000 FPS", "75%", "Detailed profile"]
-                assert feedback.get_visible() and "retry" in feedback.get_text()
+                assert feedback.get_visible()
+                assert feedback.get_text() == launcher.INSTALL_ERRORS[b"network"]
+                assert log.closed
+                with patch.object(tempfile, "TemporaryFile", side_effect=OSError):
+                    spawn.return_value.poll.side_effect = [1]
+                    controls["Open"].emit("clicked")
+                    assert spawn.call_args.kwargs["stderr"] == subprocess.DEVNULL
+                    assert not timer.call_args.args[1]()
+                    assert feedback.get_text() == launcher.INSTALL_ERRORS[b"unknown"]
                 controls["Open"].emit("clicked")
                 assert not feedback.get_visible()
                 # A completed sync may still have a pending poll when the
@@ -311,6 +349,7 @@ def exercise_window():
                 check_sync = timer.call_args.args[1]
                 with patch.object(os, "execve") as launch:
                     window.close()
+                    assert spawn.call_args.kwargs["stderr"].closed
                     app.activate()
                     reopened = app.get_active_window()
                     assert reopened is not window
@@ -322,6 +361,7 @@ def exercise_window():
                     check_sync = timer.call_args.args[1]
                     with patch.object(os, "killpg") as stop:
                         reopened.destroy()
+                        assert spawn.call_args.kwargs["stderr"].closed
                         app.activate()
                         reopened = app.get_active_window()
                         stop.assert_called_once_with(spawn.return_value.pid, signal.SIGTERM)
