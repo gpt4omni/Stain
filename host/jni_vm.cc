@@ -1,7 +1,6 @@
 #include "jni_vm.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -23,6 +22,8 @@ struct Member {
     std::string name, signature;
     bool is_static;
 
+    bool reference_field() const { return signature.starts_with('[') || signature.starts_with('L'); }
+
     using Key = std::tuple<std::string_view, std::string_view, std::string_view, bool>;
     operator Key() const { return {owner, name, signature, is_static}; }
     struct Less {
@@ -35,8 +36,8 @@ struct _jmethodID { const Member* member; };
 struct _jfieldID { const Member* member; };
 
 namespace {
-// An owner pins an object independently of explicit references. Snapshots
-// and conversions in a nested frame start with just a local reference.
+// An owner pins an object independently of explicit references. Arrays,
+// snapshots and conversions in a nested frame start with a local reference.
 // The host owns temporary strings. At the root their conversions last
 // until the source retires or DeleteLocalRef drops the original result.
 enum class Owner { Permanent, Host, Source, None };
@@ -53,6 +54,7 @@ struct Object {
     Handle handle;
     bool is_string() const { return std::holds_alternative<_jstring>(handle); }
     bool is_class() const { return std::holds_alternative<_jclass>(handle); }
+    bool is_object_array() const { return std::holds_alternative<_jobjectArray>(handle); }
 
     // The type of a jstring is implicit. Reuse the literal instead of
     // allocating another class name with each string payload.
@@ -60,7 +62,10 @@ struct Object {
 
     // Only read or write these fields while holding the registry lock.
     Owner owner = Owner::Permanent;
-    size_t locals = 0, globals = 0, borrows = 0, utf_borrows = 0;
+    size_t locals = 0, globals = 0, stored = 0, borrows = 0, utf_borrows = 0;
+    bool unreferenced() const {
+        return owner == Owner::None && !locals && !globals && !stored && !borrows && !utf_borrows;
+    }
 
     std::shared_ptr<void> payload;
     jsize length = -1;
@@ -75,7 +80,8 @@ struct Registry {
     // Class objects are never retired, so the class table and member IDs
     // can reference each class name without keeping separate string copies.
     std::unordered_map<std::string_view, jclass> classes;
-    std::unordered_map<jobject, std::shared_ptr<Object>> objects;
+    using Objects = std::unordered_map<jobject, std::shared_ptr<Object>>;
+    Objects objects;
     std::unordered_map<jobject, jstring> conversions;
 
     // The two JNI APIs have distinct pointer types, but the same member
@@ -228,13 +234,19 @@ Id member_id(jclass cls, const char* name, const char* sig, bool is_static) {
     return id;
 }
 
+void copy_local_locked(Registry& r, jobject obj, bool parent);
+void replace_stored_locked(Registry& r, jobject& slot, jobject value);
+
 jvalue read_field(JNIEnv* env, jobject obj, jfieldID id) {
     if (!obj || !id) return {.j = 0};
     auto& r = registry();
     {
         std::lock_guard guard(r.lock);
         auto it = r.values.find({obj, id});
-        if (it != r.values.end()) return it->second;
+        if (it != r.values.end()) {
+            if (id->member->reference_field()) copy_local_locked(r, it->second.l, false);
+            return it->second;
+        }
     }
     const auto& m = *id->member;
     return stain_call(env, obj, m.owner.c_str(), m.name.c_str(), m.signature.c_str(), nullptr);
@@ -244,7 +256,9 @@ void write_field(jobject obj, jfieldID id, jvalue value) {
     if (!obj || !id) return;
     auto& r = registry();
     std::lock_guard guard(r.lock);
-    r.values[{obj, id}] = value;
+    auto& slot = r.values.try_emplace({obj, id}, jvalue{.l = nullptr}).first->second;
+    if (id->member->reference_field()) replace_stored_locked(r, slot.l, value.l);
+    else slot = value;
 }
 
 jvalue invoke(JNIEnv* env, jobject obj, jmethodID id, const jvalue* args) {
@@ -405,17 +419,58 @@ Text* borrow_text(jstring str, size_t Object::*borrow) {
     return s;
 }
 
-enum class Drop { Host, Source, Local, Global, Wide, Utf, Bytes };
+enum class Drop { Host, Source, Local, Global, Stored, Wide, Utf, Elements };
 
 // Handle identity is shared, but every explicit local copy belongs to one
-// thread and frame. A copy can outlive its original string or byte array.
+// thread and frame. A copy can outlive the field or array slot it came from.
 void copy_local_locked(Registry& r, jobject obj, bool parent) {
+    if (!obj) return;
     auto* o = r.find(obj);
     if (!o || o->owner == Owner::Permanent) return;
     auto& frames = thread_refs.frames;
     auto& frame = parent ? frames[frames.size() - 2] : frames.back();
     ++frame[obj];
     ++o->locals;
+}
+
+// Clearing the final reference to an object array can retire its children
+// in turn. Use a worklist so deep arrays don't consume the native stack.
+// Erasing a registry entry leaves iterators to the other entries valid.
+void retire_locked(Registry& r, Registry::Objects::iterator it) {
+    std::vector<Registry::Objects::iterator> ready;
+    auto release = [&](jobject child, Drop kind = Drop::Stored) {
+        if (!child) return;
+        auto entry = r.objects.find(child);
+        if (entry == r.objects.end() || entry->second->owner == Owner::Permanent) return;
+        auto& o = *entry->second;
+        if (kind == Drop::Source) o.owner = Owner::None;
+        else --o.stored;
+        if (o.unreferenced()) ready.push_back(entry);
+    };
+    for (;;) {
+        auto obj = it->first;
+        auto& o = *it->second;
+        if (o.is_string()) {
+            for (auto b = r.conversions.begin(); b != r.conversions.end();) {
+                if (b->second == obj) {
+                    release(b->first, Drop::Source);
+                    b = r.conversions.erase(b);
+                } else ++b;
+            }
+        } else if (o.is_object_array()) {
+            auto slots = static_cast<jobject*>(o.payload.get());
+            for (jsize i = 0; i < o.length; ++i) release(slots[i]);
+        }
+        auto field = r.values.lower_bound({obj, nullptr});
+        while (field != r.values.end() && field->first.first == obj) {
+            if (field->first.second->member->reference_field()) release(field->second.l);
+            field = r.values.erase(field);
+        }
+        r.objects.erase(it);
+        if (ready.empty()) return;
+        it = ready.back();
+        ready.pop_back();
+    }
 }
 
 void drop_locked(Registry& r, jobject obj, Drop kind, const void* data = nullptr, size_t count = 1) {
@@ -434,6 +489,7 @@ void drop_locked(Registry& r, jobject obj, Drop kind, const void* data = nullptr
             o.owner = Owner::None;
             break;
         case Drop::Local: o.locals -= count; break;
+        case Drop::Stored: --o.stored; break;
         case Drop::Global:
             if (o.globals) --o.globals;
             break;
@@ -443,20 +499,24 @@ void drop_locked(Registry& r, jobject obj, Drop kind, const void* data = nullptr
         case Drop::Utf:
             if (text && o.utf_borrows && data == text->utf.data()) --o.utf_borrows;
             break;
-        case Drop::Bytes:
+        case Drop::Elements:
             if (!text && o.borrows && data == o.payload.get()) --o.borrows;
             break;
     }
-    if (o.owner != Owner::None || o.locals || o.globals || o.borrows || o.utf_borrows) return;
-    if (text) {
-        for (auto b = r.conversions.begin(); b != r.conversions.end();) {
-            auto current = b++;
-            if (current->second == obj) drop_locked(r, current->first, Drop::Source);
-        }
-    }
-    auto field = r.values.lower_bound({obj, nullptr});
-    while (field != r.values.end() && field->first.first == obj) field = r.values.erase(field);
-    r.objects.erase(it);
+    if (o.unreferenced()) retire_locked(r, it);
+}
+
+void retain_stored_locked(Registry& r, jobject obj, size_t count) {
+    auto* o = r.find(obj);
+    if (o && o->owner != Owner::Permanent) o->stored += count;
+}
+
+void replace_stored_locked(Registry& r, jobject& slot, jobject value) {
+    if (slot == value) return;
+    if (value) retain_stored_locked(r, value, 1);
+    auto previous = slot;
+    slot = value;
+    if (previous) drop_locked(r, previous, Drop::Stored);
 }
 
 void drop_ref(jobject obj, Drop kind, const void* data = nullptr) {
@@ -554,7 +614,7 @@ bool in_bounds(jsize size, jsize offset, jsize count, const char* error) {
     return false;
 }
 
-template<class T, class Array, bool local = false>
+template<class T, class Array>
 Array new_array(jsize n, std::string_view name, T initial = {}) {
     if (n < 0) {
         raise("java/lang/NegativeArraySizeException");
@@ -562,7 +622,15 @@ Array new_array(jsize n, std::string_view name, T initial = {}) {
     }
     std::shared_ptr<T[]> data(new T[n]);
     std::fill_n(data.get(), n, initial);
-    return make<Array, local>(name, data, n);
+    auto array = make<Array, true>(name, data, n);
+    if constexpr (std::is_same_v<T, jobject>) {
+        if (initial && n) {
+            auto& r = registry();
+            std::lock_guard guard(r.lock);
+            retain_stored_locked(r, initial, n);
+        }
+    }
+    return array;
 }
 
 void* primitive_elements(jarray array, jboolean* copy, const char* expected = nullptr) {
@@ -572,7 +640,8 @@ void* primitive_elements(jarray array, jboolean* copy, const char* expected = nu
     auto it = r.objects.find(array);
     if (it == r.objects.end()) return nullptr;
     auto& o = *it->second;
-    if (o.name.size() != 2 || o.name[0] != '[' || (expected && o.name != expected)) return nullptr;
+    if (o.length < 0 || o.name.size() != 2 || o.name[0] != '[' || (expected && o.name != expected))
+        return nullptr;
     if (o.owner != Owner::Permanent) ++o.borrows;
     return o.payload.get();
 }
@@ -580,16 +649,35 @@ void* primitive_elements(jarray array, jboolean* copy, const char* expected = nu
 void release_elements(jarray array, void* data) {
     auto& r = registry();
     std::lock_guard guard(r.lock);
-    drop_locked(r, array, Drop::Bytes, data);
+    drop_locked(r, array, Drop::Elements, data);
 }
 
 template<class T>
-std::shared_ptr<T> region(jarray a, jsize offset, jsize count, const char* expected = nullptr) {
+std::shared_ptr<T> region(jarray a, jsize offset, jsize count, const char* expected) {
     auto o = lookup(a);
-    if (!o || !o->payload || !o->name.starts_with('[')) return nullptr;
-    if (expected ? o->name != expected : o->name.size() <= 2) return nullptr;
+    if (!o || !o->payload || o->name != expected) return nullptr;
     if (!in_bounds(o->length, offset, count, "java/lang/ArrayIndexOutOfBoundsException")) return nullptr;
     return {o->payload, static_cast<T*>(o->payload.get()) + offset};
+}
+
+// Read and pin a slot atomically with respect to other threads replacing it.
+// A null replacement pointer means read. A pointer to null clears the slot.
+jobject object_element(jobjectArray array, jsize index, const jobject* replacement) {
+    auto& r = registry();
+    {
+        std::lock_guard guard(r.lock);
+        auto* o = r.find(array);
+        if (!o || !o->is_object_array()) return nullptr;
+        if (index >= 0 && index < o->length) {
+            auto& slot = static_cast<jobject*>(o->payload.get())[index];
+            if (replacement) replace_stored_locked(r, slot, *replacement);
+            else copy_local_locked(r, slot, false);
+            return slot;
+        }
+    }
+    // Constructing the exception also needs the registry lock.
+    raise("java/lang/ArrayIndexOutOfBoundsException");
+    return nullptr;
 }
 
 jint register_natives(JNIEnv*, jclass cls, const JNINativeMethod* methods, jint count) {
@@ -652,7 +740,9 @@ JNINativeInterface_ build_table() {
         return obj;
     };
     t.DeleteGlobalRef = [](JNIEnv*, jobject obj) { drop_ref(obj, Drop::Global); };
-    t.NewWeakGlobalRef = [](JNIEnv*, jobject o) { return o; };
+    // The shim has no tracing collector or separate weak handles. Retain
+    // the referent until release so a recycled address can't alias a new array.
+    t.NewWeakGlobalRef = t.NewGlobalRef;
     t.NewLocalRef = [](JNIEnv*, jobject o) {
         if (o) {
             auto& r = registry();
@@ -661,7 +751,7 @@ JNINativeInterface_ build_table() {
         }
         return o;
     };
-    t.DeleteWeakGlobalRef = [](JNIEnv*, jobject) {};
+    t.DeleteWeakGlobalRef = t.DeleteGlobalRef;
     t.DeleteLocalRef = [](JNIEnv*, jobject obj) { drop_ref(obj, Drop::Local); };
     t.GetObjectRefType = [](JNIEnv*, jobject o) {
         auto& r = registry();
@@ -769,7 +859,7 @@ JNINativeInterface_ build_table() {
         return static_cast<T*>(primitive_elements(a, copy, code)); \
     }; \
     t.Release##Name##ArrayElements = [](JNIEnv*, T##Array a, T* p, jint) { \
-        if constexpr (std::is_same_v<T, jbyte> || std::is_same_v<T, jfloat>) release_elements(a, p); \
+        release_elements(a, p); \
     }; \
     t.Get##Name##ArrayRegion = [](JNIEnv*, T##Array a, jsize i, jsize n, T* buf) { \
         if (auto p = region<T>(a, i, n, code)) std::copy_n(p.get(), n, buf); \
@@ -800,14 +890,11 @@ JNINativeInterface_ build_table() {
         std::string name = stain_class(cls);
         return new_array<jobject, jobjectArray>(n, name.starts_with('[') ? "[" + name : "[L" + name + ";", initial);
     };
-    // The region pins storage after releasing the registry lock. Java
-    // reference reads and writes are atomic even for ordinary array slots.
     t.GetObjectArrayElement = [](JNIEnv*, jobjectArray a, jsize i) {
-        auto p = region<jobject>(a, i, 1);
-        return p ? std::atomic_ref(*p).load(std::memory_order_relaxed) : nullptr;
+        return object_element(a, i, nullptr);
     };
     t.SetObjectArrayElement = [](JNIEnv*, jobjectArray a, jsize i, jobject value) {
-        if (auto p = region<jobject>(a, i, 1)) std::atomic_ref(*p).store(value, std::memory_order_relaxed);
+        object_element(a, i, &value);
     };
     t.GetPrimitiveArrayCritical = [](JNIEnv*, jarray a, jboolean* copy) -> void* {
         return primitive_elements(a, copy);
@@ -948,7 +1035,7 @@ jobject stain_local_object(const char* name) {
 }
 
 jfloatArray stain_local_float_array(jsize n) {
-    return new_array<jfloat, jfloatArray, true>(n, "[F");
+    return new_array<jfloat, jfloatArray>(n, "[F");
 }
 
 const char* stain_class(jobject obj) {

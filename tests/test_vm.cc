@@ -338,6 +338,110 @@ static void check_data(JNIEnv* e) {
     CHECK(e->GetDirectBufferCapacity(s) == -1);
 }
 
+static void check_array_lifetime(JNIEnv* e) {
+    for (int i = 0; i < 32; ++i) {
+        CHECK(e->PushLocalFrame(2) == JNI_OK);
+        auto first = e->NewByteArray(64 * 1024);
+        auto second = e->NewByteArray(64 * 1024);
+        e->DeleteLocalRef(first);
+        CHECK(e->GetObjectRefType(first) == JNIInvalidRefType);
+        e->PopLocalFrame(nullptr);
+        CHECK(e->GetObjectRefType(second) == JNIInvalidRefType);
+    }
+
+    auto check = [e](auto array, auto borrow, auto release) {
+        auto data = (e->*borrow)(array, nullptr);
+        CHECK(data && data[1] == 0);
+        data[1] = 1;
+        auto critical = e->GetPrimitiveArrayCritical(array, nullptr);
+        CHECK(critical == data);
+        e->ReleasePrimitiveArrayCritical(array, critical, 0);
+        e->DeleteLocalRef(array);
+        CHECK(e->GetArrayLength(array) == 2 && data[1] == 1);
+        (e->*release)(array, data, JNI_ABORT);
+        CHECK(e->GetObjectRefType(array) == JNIInvalidRefType);
+    };
+#define CHECK_ELEMENTS(Name) check(e->New##Name##Array(2), &JNIEnv::Get##Name##ArrayElements, \
+                                   &JNIEnv::Release##Name##ArrayElements)
+    CHECK_ELEMENTS(Boolean);
+    CHECK_ELEMENTS(Byte);
+    CHECK_ELEMENTS(Char);
+    CHECK_ELEMENTS(Short);
+    CHECK_ELEMENTS(Int);
+    CHECK_ELEMENTS(Long);
+    CHECK_ELEMENTS(Float);
+    CHECK_ELEMENTS(Double);
+#undef CHECK_ELEMENTS
+
+    auto array = e->NewLongArray(1);
+    auto data = e->GetLongArrayElements(array, nullptr);
+    data[0] = 87;
+    auto global = static_cast<jlongArray>(e->NewGlobalRef(array));
+    e->DeleteLocalRef(array);
+    jbyteArray local{};
+    std::thread worker([&] {
+        auto env = stain_env();
+        local = env->NewByteArray(8);
+        jlong value{};
+        env->GetLongArrayRegion(global, 0, 1, &value);
+        CHECK(value == 87);
+        env->DeleteGlobalRef(global);
+        CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
+    });
+    worker.join();
+    CHECK(e->GetObjectRefType(local) == JNIInvalidRefType);
+    CHECK(e->GetArrayLength(array) == 1 && data[0] == 87);
+    e->ReleaseLongArrayElements(array, data, 0);
+    CHECK(e->GetObjectRefType(array) == JNIInvalidRefType);
+
+    auto bytes = e->NewByteArray(8);
+    auto weak = e->NewWeakGlobalRef(bytes);
+    e->DeleteLocalRef(bytes);
+    auto copy = static_cast<jbyteArray>(e->NewLocalRef(weak));
+    e->DeleteWeakGlobalRef(weak);
+    CHECK(e->GetArrayLength(copy) == 8);
+    e->DeleteLocalRef(copy);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
+}
+
+static void check_stored_arrays(JNIEnv* e, jclass cls) {
+    auto ints = e->NewIntArray(3);
+    auto matrix = e->NewObjectArray(2, e->FindClass("[I"), ints);
+    e->DeleteLocalRef(ints);
+    // Each occupied slot holds a reference. A read creates its own local.
+    e->SetObjectArrayElement(matrix, 0, nullptr);
+    auto read = static_cast<jintArray>(e->GetObjectArrayElement(matrix, 1));
+    CHECK(read == ints && e->GetArrayLength(read) == 3);
+    e->SetObjectArrayElement(matrix, 1, nullptr);
+    CHECK(e->GetArrayLength(read) == 3);
+    e->DeleteLocalRef(read);
+    CHECK(e->GetObjectRefType(ints) == JNIInvalidRefType);
+    CHECK(!e->GetObjectArrayElement(matrix, -1) && e->ExceptionCheck());
+    e->ExceptionClear();
+    e->SetObjectArrayElement(matrix, 2, nullptr);
+    CHECK(e->ExceptionCheck());
+    e->ExceptionClear();
+
+    auto other = e->NewIntArray(5);
+    e->SetObjectArrayElement(matrix, 0, other);
+    e->SetObjectArrayElement(matrix, 0, other);
+    e->DeleteLocalRef(other);
+    auto field = e->GetFieldID(cls, "matrix", "[[I");
+    auto holder = stain_local_object(fixture);
+    e->SetObjectField(holder, field, matrix);
+    e->DeleteLocalRef(matrix);
+    auto copy = static_cast<jobjectArray>(e->GetObjectField(holder, field));
+    CHECK(copy == matrix && e->GetArrayLength(copy) == 2);
+    e->DeleteLocalRef(holder);
+    auto global = e->GetStaticFieldID(cls, "shared", "Ljava/lang/Object;");
+    e->SetStaticObjectField(cls, global, copy);
+    e->DeleteLocalRef(copy);
+    CHECK(e->GetArrayLength(other) == 5);
+    e->SetStaticObjectField(cls, global, nullptr);
+    CHECK(e->GetObjectRefType(matrix) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(other) == JNIInvalidRefType);
+}
+
 static void check_shared_array(JNIEnv* e) {
     auto cls = e->FindClass("java/lang/Class");
     auto array = e->NewObjectArray(1, cls, e->FindClass(fixture));
@@ -424,6 +528,8 @@ int main() {
     auto c = e->FindClass(fixture);
     check_dispatch(e, c);
     check_data(e);
+    check_array_lifetime(e);
+    check_stored_arrays(e, c);
     check_shared_array(e);
     check_handle_storage(e);
     check_temporary_string(e);

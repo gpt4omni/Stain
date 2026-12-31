@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -70,7 +71,19 @@ int main() {
     add_texture("assets/android/textures/water/test.ktx", ZIP_CM_DEFLATE);
     add_texture("assets/android/textures/test.bin", ZIP_CM_STORE);
     add_texture("assets/content/test.ktx", ZIP_CM_STORE);
+    add_texture("assets/content/damaged.ktx", ZIP_CM_DEFLATE);
     assert(zip_close(zip) == 0);
+    // Give the last deflated asset a bad central-directory CRC. A metadata
+    // probe must leave the payload untouched, and a real read must reject it.
+    {
+        std::fstream archive(apk, std::ios::in | std::ios::out | std::ios::binary);
+        std::string bytes(std::istreambuf_iterator<char>{archive}, {});
+        auto last = bytes.rfind("PK\x01\x02");
+        assert(last != bytes.npos && std::string_view(bytes).substr(last + 46).starts_with(
+            "assets/content/damaged.ktx"));
+        archive.seekp(last + 16);
+        assert(archive.put(bytes[last + 16] ^ 1));
+    }
     // The cache contains only the first deflated file. The second has to inflate.
     std::ofstream(root / "deflated.bin").write(reinterpret_cast<const char*>(texture), sizeof(texture));
     assert(stain_assets_init(apk.c_str()));
@@ -144,8 +157,14 @@ int main() {
     auto check = lookup<int(const char*, int)>("access");
     using Stat = int(const char*, struct stat*);
     auto info = lookup<Stat>("stat"), link_info = lookup<Stat>("lstat");
-    stain_assets_set_etc1_fallback(true);
     struct stat tex{};
+    constexpr auto damaged = "assets/content/damaged.ktx";
+    assert(info(damaged, &tex) == 0 && tex.st_size == sizeof(texture));
+    assert(check(damaged, R_OK) == 0);
+    assert(open_file(damaged, O_RDONLY) == -1);
+    assert(!open_asset(manager, "content/damaged.ktx", 3));
+    assert(info(damaged, &tex) == -1); // Remember a known decode failure.
+    stain_assets_set_etc1_fallback(true);
     const char* sky_path = "assets/android/textures/sky/test.tex";
     assert(check(sky_path, R_OK) == 0 && info(sky_path, &tex) == 0);
     assert(tex.st_size == sizeof(texture) && link_info(sky_path, &tex) == 0);

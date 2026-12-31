@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <mutex>
 #include <sys/stat.h>
@@ -213,6 +214,15 @@ void restore(JNIEnv* env) {
 User user() {
     std::lock_guard lock(state.mutex);
     return state.current;
+}
+
+std::string web_session(jlong& account) {
+    std::lock_guard lock(state.mutex);
+    account = state.current.id;
+    if (!account || !state.last || state.last->user.id != account) return {};
+    const auto& cookie = state.last->cookie;
+    if (cookie.expires && cookie.expires <= std::time(nullptr)) return {};
+    return cookie.value;
 }
 
 void login(std::string_view data, bool switching) {

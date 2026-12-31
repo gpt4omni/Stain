@@ -306,7 +306,7 @@ class Analysis(unittest.TestCase):
         native = dict(row, output_width=1280, output_height=720, applied_scale_pct=100)
         scaled = self.save("1.jsonl", native, row, row)
         fallback = self.save("2.jsonl", row, native)
-        self.assertIn("1280×720 SDL units   1600×900 native pixels   80% applied scale", self.output(scaled))
+        self.assertIn("1280×720 SDL units   1600×900 base pixels   80% applied scale", self.output(scaled))
         self.assertNotIn("differs from the launch request", self.output(scaled))
         self.assertIn("differs from the launch request", self.output(fallback))
         self.assertIn("Window dimensions or applied scales differ", self.output(scaled, fallback))

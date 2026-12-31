@@ -15,7 +15,8 @@ if [[ -z $version || $(uname -m) != x86_64 ]]; then
     echo "Expected an x86-64 build host and a version in CMakeLists.txt." >&2
     exit 1
 fi
-if [[ ! -x build/stain || ! -x build/stain-runtime || ! -x build/verify-android/bin/java ||
+if [[ ! -x build/stain || ! -x build/stain-runtime || ! -f build/webview.py ||
+      ! -x build/verify-android/bin/java ||
       ! -f build/verify-android/VerifyApk.class || ! -f build/verify-android/apksig.jar ]]; then
     echo "Run bin/build and bin/build-verifier before using --no-build." >&2
     exit 1
@@ -84,7 +85,7 @@ doc=$app/usr/share/doc/stain
 mkdir -p "$lib" "$doc" "$app/usr/bin" "$app/usr/share/applications"
 install -m755 packaging/appimage/AppRun "$app/"
 install -m755 build/stain packaging/appimage/stain-runtime "$app/usr/bin/"
-install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py} "$app/usr/bin/"
+install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py,webview.py} "$app/usr/bin/"
 cp -a build/verify-android "$app/usr/bin/"
 install -m755 build/stain-runtime "$lib/"
 touch -r build/stain-runtime "$app/usr/bin/stain-runtime"

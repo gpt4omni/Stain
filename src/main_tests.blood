@@ -40,6 +40,22 @@ test "render scale accepts only whole percentages on launch commands" {
     assert !valid(["doctor", "--scale", "75"])
 }
 
+test "base resolution combines with render scale and cannot repeat" {
+    for command in ["play", "meter", "profile", "smoke"] {
+        assert valid([command.clone(), "--resolution", "native"])
+        assert valid([command.clone(), "--resolution", "logical", "--scale", "75", "--arrows", "game", "--fps", "120"])
+        assert valid([command.clone(), "--fps", "60", "--scale", "100", "--arrows", "camera", "--resolution", "native"])
+        assert !valid([command.clone(), "--resolution"])
+        assert !valid([command.clone(), "--resolution", "logical", "--scale", "75", "--resolution", "native"])
+        for value in ["", "auto", "Logical", "logical ", "--scale", "1080", "100", "1920x1080"] {
+            assert !valid([command.clone(), "--resolution", value.clone()])
+        }
+    }
+    assert !valid(["assets", "--resolution", "logical"])
+    assert !valid(["report", "--resolution", "logical"])
+    assert !valid(["launcher", "--resolution", "logical"])
+}
+
 test "report accepts only the gameplay selector" {
     assert valid(["report"])
     assert valid(["report", "game"])

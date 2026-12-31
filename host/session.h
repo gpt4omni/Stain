@@ -22,6 +22,8 @@ void close();
 
 // Engine threads may call these while the activity thread is in a native.
 User user();
+// Only for the active account in the ephemeral first-party window.
+std::string web_session(jlong& account);
 void login(std::string_view data, bool switching = false);
 void logout();
 void changed();

@@ -176,11 +176,14 @@ void mouse() {
     CHECK(motions == 7 && sample.action == 1 && !sample.buttons);
     CHECK(sample.time == sample.down + 30);
     e = {};
-    e.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
     e.wheel.x = 0.25f;
     e.wheel.y = -2;
-    send(e, SDL_EVENT_MOUSE_WHEEL);
-    CHECK(sample.action == 8 && sample.sx == -0.25f && sample.sy == 2);
+    for (auto direction : {SDL_MOUSEWHEEL_NORMAL, SDL_MOUSEWHEEL_FLIPPED}) {
+        e.wheel.direction = direction;
+        auto before = motions;
+        send(e, SDL_EVENT_MOUSE_WHEEL);
+        CHECK(motions == before + 1 && sample.action == 8 && sample.sx == .25f && sample.sy == -2);
+    }
 
     // Only losing the last button cancels the whole GameActivity gesture.
     e = {};
@@ -811,8 +814,13 @@ void zoom_edges() {
     lock(false);
     CHECK(!transitions);
 
-    // Free pointer requires a matching edge. Shift Lock stays centered.
-    wheel(1);
+    // Natural scrolling must arm a free-pointer zoom on the same positive
+    // delta delivered to the camera. Shift Lock stays centered.
+    wheel(-.25f, true);
+    lock(true);
+    lock(false);
+    CHECK(!transitions);
+    wheel(.25f, true);
     lock(false);
     lock(true);
     lock(true);
@@ -906,6 +914,63 @@ void game_keys() {
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
     CHECK(!held[SDL_SCANCODE_W] && !held[SDL_SCANCODE_A]);
     CHECK(events == 2 * int(std::size(checks)) + 6);
+
+    // Exercise each movement key without W as a prerequisite, then roll
+    // from each direction into every other one on the same keyboard.
+    stain::join::state.store({StainFrameState::Phase::Game, 0, 1});
+    focused = true;
+    constexpr SDL_Scancode wasd[] = {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D};
+    auto movement = [&](SDL_Scancode sc, bool down, bool repeat = false) {
+        SDL_Event event{};
+        event.key.windowID = 1;
+        event.key.which = 1;
+        event.key.scancode = sc;
+        event.key.key = SDLK_A + (sc - SDL_SCANCODE_A);
+        event.key.down = down;
+        event.key.repeat = repeat;
+        send(event, down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, &api, editing);
+    };
+    for (auto first : wasd) {
+        for (auto next : wasd) {
+            if (first == next) continue;
+            const int start = events;
+            movement(first, true);
+            CHECK(held[first] && !held[next] && events == start + 1);
+            movement(next, true);
+            movement(first, true, true);
+            CHECK(held[first] && held[next] && events == start + 2);
+            movement(first, false);
+            CHECK(!held[first] && held[next] && events == start + 3);
+            movement(next, false);
+            CHECK(!held[next] && events == start + 4);
+        }
+
+        // A gameplay press still needs its release during or after chat.
+        // A press that began in chat stays there until its physical release.
+        for (bool release_in_chat : {true, false}) {
+            const int start = events;
+            movement(first, true);
+            CHECK(held[first] && events == start + 1);
+            editing = true;
+            movement(first, true, true);
+            CHECK(held[first] && events == start + 1);
+            editing = release_in_chat;
+            movement(first, false);
+            CHECK(!held[first] && events == start + 2);
+            editing = true;
+            movement(first, true);
+            editing = false;
+            movement(first, true, true);
+            movement(first, false);
+            CHECK(!held[first] && events == start + 2);
+            movement(first, true);
+            CHECK(held[first] && events == start + 3);
+            movement(first, false);
+            CHECK(!held[first] && events == start + 4);
+        }
+    }
+    focused = false;
+    stain::join::state.store({});
 
     // Disconnect one keyboard mid-chord. Keep the other keyboard's hold
     // and modifier state, even when a later key up has an aggregate ID.
@@ -1019,7 +1084,8 @@ void direct_events() {
             index = button;
         },
         [](JNIEnv*, jclass cls, float x, float y, float distance) {
-            CHECK(cls == &input && x == 22 && y == 44 && distance == -2);
+            CHECK(cls == &input && x == 22 && y == 44);
+            sample.sy = distance;
             ++wheels;
         },
         [](JNIEnv*, jclass cls, jboolean down, jint scan, jint code, jboolean repeat) {
@@ -1063,10 +1129,15 @@ void direct_events() {
     e.wheel.windowID = 1;
     e.wheel.mouse_x = 11;
     e.wheel.mouse_y = 22;
-    e.wheel.direction = SDL_MOUSEWHEEL_FLIPPED;
-    e.wheel.y = 2;
-    send(e, SDL_EVENT_MOUSE_WHEEL, &api);
-    CHECK(wheels == 1);
+    for (auto direction : {SDL_MOUSEWHEEL_NORMAL, SDL_MOUSEWHEEL_FLIPPED}) {
+        e.wheel.direction = direction;
+        for (float dy : {2.f, -.125f}) {
+            e.wheel.y = dy;
+            auto before = wheels;
+            send(e, SDL_EVENT_MOUSE_WHEEL, &api);
+            CHECK(wheels == before + 1 && sample.sy == dy);
+        }
+    }
     e = {};
     e.button.windowID = 1;
     e.button.x = 11;

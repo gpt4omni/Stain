@@ -161,6 +161,8 @@ int main() {
 
     start(profile);
     assert(!session::user().id);
+    jlong page_user = -1;
+    assert(session::web_session(page_user).empty() && !page_user);
     jar += "; " + prefix + "synthetic";
     std::thread([] { session::login(login_json); }).join();
     assert(session::user() == player);
@@ -182,12 +184,14 @@ int main() {
 
     start(profile);
     assert(session::user() == player && native_id == "6000000001");
+    assert(session::web_session(page_user) == "synthetic" && page_user == player.id);
     assert(restored_header == ".ROBLOSECURITY=synthetic");
     jar = prefix + "synthetic-rotated";
     session::changed();
     stop();
     start(profile);
     assert(restored_header == ".ROBLOSECURITY=synthetic-rotated");
+    assert(session::web_session(page_user) == "synthetic-rotated" && page_user == player.id);
     // A sign-out on an engine thread invalidates the snapshot in progress.
     logout_during_read = true;
     jar = prefix + "synthetic-stale";
@@ -195,6 +199,7 @@ int main() {
     session::poll(stain_env());
     logout_during_read = false;
     assert(!session::user().id);
+    assert(session::web_session(page_user).empty() && !page_user);
     session::changed(); // A late sync still sees the old jar.
     stop();
     assert(items.empty());

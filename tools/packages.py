@@ -79,7 +79,7 @@ class Redirects(urllib.request.HTTPRedirectHandler):
 @contextlib.contextmanager
 def fetch(url, headers=None):
     check_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.5.1 (Linux; x86_64)", **(headers or {})})
+    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.5.2 (Linux; x86_64)", **(headers or {})})
     with urllib.request.build_opener(Redirects()).open(req, timeout=45) as response:
         if response.status != 200 or response.headers.get_content_type() == "text/html":
             raise MirrorError("APKPure did not provide a download. Import an APK instead.")

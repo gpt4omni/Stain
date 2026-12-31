@@ -1,6 +1,6 @@
 Package {
     name: "stain"
-    version: "0.5.1"
+    version: "0.5.2"
     entry: "stain.main"
     ffi: Ffi { symbols: ["execve", "umask"] }
 }

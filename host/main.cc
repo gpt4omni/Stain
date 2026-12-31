@@ -10,6 +10,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "session.h"
+#include "webview.h"
 #include <charconv>
 #include <chrono>
 #include <cstdio>
@@ -167,6 +168,7 @@ int run(int argc,char** argv){
     if (!smoke) {
         stain::profile::Scope session_time(stain::profile::Stage::Session);
         stain::session::open(profile, handle);
+        stain::web::enable();
     }
     if(stain_activity_start(handle,apk.c_str(),files.c_str(),package.c_str(),w,h,window)){
         stain::session::close();
@@ -182,6 +184,7 @@ int run(int argc,char** argv){
     }
     {
         stain::profile::Scope shutdown(stain::profile::Stage::Shutdown);
+        stain::web::stop();
         stain_activity_stop();
         stain::session::close();
     }

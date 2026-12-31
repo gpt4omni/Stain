@@ -16,6 +16,7 @@ printf 'runtime\n' > build/stain-runtime
 printf 'helper\n' > build/packages.py
 printf 'open\n' > build/launcher.py
 printf 'analyze\n' > build/analyze.py
+printf 'webview\n' > build/webview.py
 cp packaging/stain.svg build/launcher.svg
 
 app="$HOME/.local/lib/stain"
@@ -41,7 +42,7 @@ bin/install --no-build
 [[ $(readlink "$link") == "$app/stain" && -x "$app/stain-runtime" ]]
 [[ $("$link" --help) == 'test launcher --help' ]]
 cmp "$app/packages.py" build/packages.py
-for file in launcher.py launcher.svg analyze.py; do
+for file in launcher.py launcher.svg analyze.py webview.py; do
     cmp "$app/$file" "build/$file"
     [[ ! -x "$app/$file" ]]
 done
@@ -68,13 +69,37 @@ touch -d '@10' "$app/stain-runtime"
 bin/install --no-build
 [[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
 
+# A 0.5.1 receipt predates webview.py. Even a matching copy at that path
+# belongs to someone else until the installer adds it to the receipt.
+python3 - "$app/.stain-install.json" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+receipt = json.loads(path.read_text())
+del receipt["webview.py"]
+path.write_text(json.dumps(receipt))
+PY
+expect_refusal
+cmp "$app/webview.py" build/webview.py
+rm "$app/webview.py"
+ln -s missing "$app/webview.py"
+expect_refusal
+[[ -L "$app/webview.py" ]]
+rm "$app/webview.py"
+bin/install --no-build
+cmp "$app/webview.py" build/webview.py
+[[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
+echo custom >> "$app/webview.py"
+expect_refusal
+grep -q custom "$app/webview.py"
+cp build/webview.py "$app/webview.py"
+
 # Simulate an older receipt. Even an identical unowned shortcut is a conflict.
 python3 - "$app/.stain-install.json" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 receipt = json.loads(path.read_text())
 del receipt["stain-meter.desktop"]
-for file in ("launcher.py", "launcher.svg", "analyze.py"):
+for file in ("launcher.py", "launcher.svg", "analyze.py", "webview.py"):
     del receipt[file]
     (path.parent / file).unlink()
 path.write_text(json.dumps(receipt))
@@ -94,6 +119,7 @@ cmp "$meter" expected.desktop
 cmp "$app/stain-runtime" build/stain-runtime
 [[ $(stat -c %Y "$app/stain-runtime") != 10 ]]
 cmp "$app/launcher.py" build/launcher.py
+cmp "$app/webview.py" build/webview.py
 echo custom >> "$app/launcher.py"
 expect_refusal
 grep -q custom "$app/launcher.py"

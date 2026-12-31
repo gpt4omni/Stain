@@ -695,19 +695,19 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_MOUSE_WHEEL: {
         const auto& w = event.wheel;
         if (w.which == SDL_TOUCH_MOUSEID) return;
-        float sign = w.direction == SDL_MOUSEWHEEL_FLIPPED ? -1.f : 1.f;
+        // SDL already applies the desktop's scroll direction. Negating
+        // FLIPPED deltas here would undo natural scrolling on Wayland.
         const auto* api = target.pointer();
         mouse_position(w.mouse_x, w.mouse_y, api != nullptr, w.which);
         if (api) {
             const auto p = mouse.position(0);
-            const float dy = w.y * sign;
-            if (dy && std::isfinite(dy)) {
-                arm_zoom(dy);
-                api->wheel(stain_env(), api->input, p.x, p.y, dy);
+            if (w.y && std::isfinite(w.y)) {
+                arm_zoom(w.y);
+                api->wheel(stain_env(), api->input, p.x, p.y, w.y);
             }
             return;
         }
-        target.motion(mouse, Scroll, 0, 0, 0, w.x * sign, w.y * sign);
+        target.motion(mouse, Scroll, 0, 0, 0, w.x, w.y);
         break;
     }
     case SDL_EVENT_FINGER_DOWN:

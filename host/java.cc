@@ -10,6 +10,7 @@
 #include "activity.h"
 #include "looper.h"
 #include "session.h"
+#include "web_bus.h"
 
 #include <SDL3/SDL_touch.h>
 #include <algorithm>
@@ -187,13 +188,18 @@ jfieldID field(JNIEnv* env, jobject obj, const char* name, const char* type) {
 
 void set_path(JNIEnv* env, jobject obj, const fs::path& path) {
     auto id = field(env, obj, "path", "Ljava/lang/String;");
-    env->SetObjectField(obj, id, env->NewStringUTF(path.c_str()));
+    auto value = env->NewStringUTF(path.c_str());
+    env->SetObjectField(obj, id, value);
+    stain_release_string(value);
 }
 
 fs::path path_of(JNIEnv* env, jobject obj) {
     if (!obj) return {};
     auto id = field(env, obj, "path", "Ljava/lang/String;");
-    return utf(env, env->GetObjectField(obj, id));
+    auto value = env->GetObjectField(obj, id);
+    auto path = utf(env, value);
+    env->DeleteLocalRef(value);
+    return path;
 }
 
 jvalue file(JNIEnv* env, const fs::path& path) {
@@ -834,6 +840,9 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         clock_gettime(CLOCK_MONOTONIC,&ts);
         return {.j=ts.tv_sec*1000+ts.tv_nsec/1000000};
     }
+    if ((type == "com/roblox/universalapp/messagebus/RawCallback" ||
+         type == "com/roblox/universalapp/messagebus/Connection") &&
+        stain::web::callback(env, obj, method, signature, args)) return none;
     const bool gl = type == "com/roblox/engine/jni/NativeGLJavaInterface";
     const bool helper = type == "com/roblox/client/startup/NativeHelper";
     if (gl && name == "onDataModelNotificationCallback" &&
@@ -847,10 +856,41 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
     }
     if (gl && name == "getDeviceStaticParams")
         return one("com/roblox/engine/jni/model/DeviceStaticParams");
+    // The player leaves the focused field blank for the Android editor.
+    // These constructor versions share their first five floats and input type.
+    static constexpr const char* geometry[] = {"x", "y", "width", "height", "fontSize"};
+    if (type == "com/roblox/engine/jni/model/NativeTextBoxInfo" && name == "<init>" && args &&
+        (sig == "(FFFFFZIIIIIIZZ)V" || sig == "(FFFFFZIIIIIIZZZ)V" ||
+         sig == "(FFFFFZIIIIIIZZZFFFF)V")) {
+        for (size_t i = 0; i < std::size(geometry); ++i)
+            env->SetFloatField(obj, field(env, obj, geometry[i], "F"), args[i].f);
+        set_int(env, obj, "inputType", args[10].i);
+        set_int(env, obj, "hasLayout", 1);
+        return none;
+    }
     // Both Java entry points use the same editor. A zero text box ID is valid.
     if ((gl && name == "showKeyboard") || (helper && name == "gameActivity_showKeyboard")) {
         if (sig == "(JZ[BLcom/roblox/engine/jni/model/NativeTextBoxInfo;)V" && args) {
-            stain_ime_focus(env, args[0].j, static_cast<jbyteArray>(args[2].l));
+            auto info = args[3].l;
+            StainTextBox box;
+            if (info && get_int(env, info, "hasLayout") == 1) {
+                auto metric = [&](size_t n) {
+                    return env->GetFloatField(info, field(env, info, geometry[n], "F"));
+                };
+                box = {metric(0), metric(1), metric(2), metric(3), metric(4),
+                       stain_in_game() && get_int(env, info, "inputType") == 0};
+                // A zero-size transfer field can arrive before hideKeyboard.
+                // It must not steal the next gameplay press if hide is delayed.
+                if (box.width == 0 && box.height == 0) {
+                    stain_ime_blur();
+                    return none;
+                }
+                if (!(box.x >= 0 && box.x < 32768 && box.y >= 0 && box.y < 32768 &&
+                      box.width > 0 && box.width <= 32768 && box.height > 0 && box.height <= 32768 &&
+                      box.font > 0 && box.font <= 2048))
+                    box = {};
+            }
+            stain_ime_focus(env, args[0].j, static_cast<jbyteArray>(args[2].l), box);
             return none;
         }
     }
@@ -891,7 +931,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         const auto result = failed ? Phase::Failed : Phase::Left;
         while (state.phase == Phase::Joining || state.phase == Phase::Game ||
                (failed && state.phase == Phase::Left)) {
-            if (stain::join::transition(state, {result, state.flags, attempt}) || state.attempt != attempt) break;
+            if (stain::join::transition(state, {result, state.flags, attempt})) {
+                stain_ime_blur();
+                break;
+            }
+            if (state.attempt != attempt) break;
         }
         return none;
     }
@@ -914,7 +958,11 @@ jvalue stain_call(JNIEnv* env, jobject obj, const char* slash_class, const char*
         if (name == "gameActivity_onExperienceStart" && sig == "()V") {
             auto state = stain::join::state.load();
             while (state.phase != Phase::Startup) {
-                if (stain::join::transition(state, {Phase::Joining, 0, state.attempt + 1})) break;
+                if (stain::join::transition(state, {Phase::Joining, 0, state.attempt + 1})) {
+                    // The previous screen can disappear without hiding its editor.
+                    stain_ime_blur();
+                    break;
+                }
             }
             return none;
         }

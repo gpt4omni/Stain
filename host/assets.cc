@@ -26,9 +26,10 @@ namespace {
 namespace profile = stain::profile;
 using profile::Stage;
 constexpr std::string_view prefix = "assets/";
+enum class Access { Metadata, Payload, ZipOnly };
 
-// Drop pages touched only during indexing or conversion from read-only file
-// mappings. Existing views stay valid. Leave partial pages to their neighbors.
+// Drop one-use input pages from read-only file mappings. Existing views
+// stay valid. Leave partial pages to their neighbors.
 void release_pages(const uint8_t* data, size_t length) {
     const long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return;
@@ -117,6 +118,7 @@ struct Entry {
                     profile::add(Stage::Mapped, zip.size);
                     return;
                 }
+                release_pages(p, zip.size);
             }
         }
 
@@ -134,6 +136,9 @@ struct Entry {
             auto status = libdeflate_deflate_decompress_ex(
                 decoder, source, zip.compressed, buf.get(), zip.size, &consumed, nullptr);
             libdeflate_free_decompressor(decoder);
+            // The fallback retains the decoded copy. No later read needs
+            // these compressed input pages. Leave the benchmark control alone.
+            if (!zip_only) release_pages(source, zip.compressed);
             if (status != LIBDEFLATE_SUCCESS || consumed != zip.compressed) return;
             profile::add(Stage::Deflate, consumed);
             profile::add(Stage::Inflate, zip.size);
@@ -194,7 +199,7 @@ struct AAssetManager {
         return true;
     }
 
-    Entry* view(std::string_view name, bool zip_only = false) {
+    Entry* view(std::string_view name, Access access = Access::Payload) {
         auto it = entries.find(name);
         if (it == entries.end()) {
             profile::add(Stage::AssetMiss);
@@ -204,8 +209,15 @@ struct AAssetManager {
         // Repeated lookups can skip the once callback machinery. Publish
         // the complete result, including a failed decode, to later readers.
         if (!entry.ready.load(std::memory_order_acquire)) {
+            // stat and access need only the validated directory record.
+            // Leave CRC checks and any permanent decode buffer for a reader.
+            // Only immutable metadata may be used while a load is in flight.
+            if (access == Access::Metadata) {
+                profile::add(Stage::AssetHit);
+                return &entry;
+            }
             std::call_once(entry.once, [&] {
-                entry.load(apk, cache, zip_only);
+                entry.load(apk, cache, access == Access::ZipOnly);
                 entry.ready.store(true, std::memory_order_release);
             });
         }
@@ -357,7 +369,7 @@ bool stain_assets_init(const char* path) {
 
 bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
     if (!manager || !name || !bytes) return false;
-    auto entry = manager->view(name);
+    auto entry = manager->view(name, data ? Access::Payload : Access::Metadata);
     if (!entry) return false;
     if (data) *data = entry->guest_data();
     *bytes = entry->zip.size;
@@ -366,9 +378,10 @@ bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
 
 int stain_assets_benchmark(bool zip_only) {
     if (!manager) return 1;
-    auto pass = [zip_only] {
+    auto access = zip_only ? Access::ZipOnly : Access::Payload;
+    auto pass = [access] {
         for (auto name : manager->names) {
-            if (!manager->view(name, zip_only)) return false;
+            if (!manager->view(name, access)) return false;
         }
         return true;
     };
@@ -380,7 +393,7 @@ int stain_assets_benchmark(bool zip_only) {
     // alone can defer. Use the same streaming workload and entry order.
     uint32_t crc = 0;
     for (auto name : manager->names) {
-        auto entry = manager->view(name, zip_only);
+        auto entry = manager->view(name, access);
         crc = libdeflate_crc32(crc, entry->data, entry->zip.size);
     }
     auto consumed = Clock::now();

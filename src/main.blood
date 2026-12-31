@@ -6,7 +6,7 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.5.1 · Roblox for Linux x86-64
+Stain 0.5.2 · Roblox for Linux x86-64
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain meter [options]         Start Roblox and record frame statistics
@@ -23,6 +23,9 @@ Stain 0.5.1 · Roblox for Linux x86-64
   Meter reports persist after exit. Ordinary play leaves them unchanged.
 
   --fps N     Request 30 to 4000 FPS for this launch (default in-game setting).
+  --resolution logical|native
+              Choose the base resolution before render scaling.
+              Logical uses fewer pixels on scaled Wayland displays.
   --scale N   Wayland render scale for one launch, 25 to 100% (default 100%).
               Lower values render fewer pixels and may soften the image.
   --arrows camera|game   Left and right turn with mouse sensitivity (default)
@@ -102,6 +105,7 @@ priv fn number(value: str) -> bool {
 
 priv fn valid_option(flag: str, value: str) -> bool {
     if flag == "--arrows" { return value == "camera" || value == "game" }
+    if flag == "--resolution" { return value == "logical" || value == "native" }
     let n = std.num.parse_u64(value) ?? return false
     if value != "$n" { return false }
     match flag {
@@ -112,7 +116,7 @@ priv fn valid_option(flag: str, value: str) -> bool {
 }
 
 priv fn valid_options(args: Vec<str>) -> bool {
-    if args.len() % 2 == 0 || args.len() > 7 { return false }
+    if args.len() % 2 == 0 || args.len() > 9 { return false }
     for i in 0..(args.len() / 2) {
         let flag = args[2 * i + 1]
         if !valid_option(flag, args[2 * i + 2]) { return false }
@@ -236,6 +240,7 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         let flag = args[2 * i + 1]
         let value = args[2 * i + 2]
         if flag == "--scale" && value != "100" { env = env.set("STAIN_RENDER_SCALE", value)? }
+        if flag == "--resolution" { env = env.set("STAIN_RESOLUTION", value)? }
         if flag == "--fps" { env = env.set("STAIN_FPS_TARGET", value)? }
         if flag == "--arrows" && value == "game" { env = env.set("STAIN_ARROW_KEYS", value)? }
     }
@@ -291,9 +296,10 @@ priv fn run(args: Vec<str>) -> u8
     needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys }
     fails { std.sys.IoError, std.Malformed } {
     if !valid(args) {
-        if args.contains("--scale") || args.contains("--fps") || args.contains("--arrows") {
+        if args.contains("--scale") || args.contains("--fps") || args.contains("--arrows") || args.contains("--resolution") {
             std.sys.Stdio.eprintln("Use each option once. --scale takes a whole number from 25 to 100 and --fps from 30 to 4000.")
-            std.sys.Stdio.eprintln("--arrows takes camera or game. Try stain play --scale 75 --fps 240 --arrows game.")
+            std.sys.Stdio.eprintln("--resolution takes logical or native. --arrows takes camera or game.")
+            std.sys.Stdio.eprintln("Try stain play --scale 75 --resolution logical --fps 240 --arrows game.")
         } else {
             std.sys.Stdio.eprintln(help())
         }

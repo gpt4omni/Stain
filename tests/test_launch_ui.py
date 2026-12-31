@@ -20,6 +20,9 @@ if __name__ == "__main__":
 from tools import launcher
 
 
+THEMES = ("split", "rift", "afterimage", "draft", "weave")
+
+
 class Launcher(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -55,6 +58,41 @@ class Launcher(unittest.TestCase):
         self.assertEqual(launcher.load_settings(self.config).command("stain"),
                          ["stain", "meter", "--scale", "85", "--arrows", "game"])
 
+    def test_pre_theme_config_preserves_game_keys_without_rewriting(self):
+        self.config.parent.mkdir(parents=True)
+        raw = b'{"scale":67,"fps":144,"mode":"profile","arrows":"game"}'
+        self.config.write_bytes(raw)
+        loaded = launcher.load_settings(self.config)
+        self.assertEqual(loaded, launcher.Settings(67, 144, "profile", "game", "split"))
+        self.assertEqual(self.config.read_bytes(), raw)
+
+    def test_theme_round_trip_does_not_change_player_arguments(self):
+        base = launcher.Settings(67, 144, "profile", "game")
+        self.assertEqual(base.theme, "split")
+        for theme in THEMES:
+            with self.subTest(theme=theme):
+                expected = base._replace(theme=theme)
+                launcher.save_settings(self.config, expected)
+                self.assertEqual(json.loads(self.config.read_text())["theme"], theme)
+                loaded = launcher.load_settings(self.config)
+                self.assertEqual(loaded, expected)
+                self.assertEqual(loaded.command("stain"),
+                                 ["stain", "profile", "--scale", "67", "--fps", "144",
+                                  "--arrows", "game"])
+
+    def test_base_resolution_is_independent_of_scale(self):
+        for default in ("logical", "native"):
+            with patch.object(launcher, "DEFAULT_RESOLUTION", default):
+                for mode in ("logical", "native"):
+                    settings = launcher.Settings(scale=65, resolution=mode)
+                    launcher.save_settings(self.config, settings)
+                    loaded = launcher.load_settings(self.config)
+                    self.assertEqual(loaded, settings)
+                    args = ["stain", "play", "--scale", "65"]
+                    if mode != default:
+                        args.extend(["--resolution", mode])
+                    self.assertEqual(loaded.command("stain"), args)
+
     def test_round_trip(self):
         self.assertEqual(launcher.FPS_TARGETS[-1], 4000)
         program = "/path with spaces/stain"
@@ -80,6 +118,9 @@ class Launcher(unittest.TestCase):
         for field, value in (("fps", False), ("fps", 240.0), ("fps", -1), ("mode", "sync"),
                              ("mode", False), ("mode", ["profile"]), ("mode", "play --scale 75"),
                              ("arrows", True), ("arrows", ["game"]), ("arrows", "game --fps 100"),
+                             ("theme", False), ("theme", None), ("theme", ["rift"]),
+                             ("theme", "../rift"), ("theme", "split --fps 60"),
+                             ("resolution", False), ("resolution", "logical --scale 65"),
                              ("scale", 101), ("scale", launcher.MIN_SCALE - 1),
                              ("scale", "75 --fps 60")):
             with self.subTest(field=field, value=value):
@@ -157,7 +198,7 @@ class Launcher(unittest.TestCase):
         self.assertEqual((self.home / "arguments").read_text().splitlines(),
                          ["profile", "--scale", "75", "--fps", "2000", "--arrows", "game"])
         self.assertEqual(launcher.load_settings(self.config),
-                         launcher.Settings(75, 2000, "profile", "game"))
+                         launcher.Settings(75, 2000, "profile", "game", "weave"))
 
 
 def exercise_window():
@@ -233,6 +274,13 @@ def exercise_window():
             # A key that dismisses a popup must not also close Settings
             # or reopen the same dropdown when the next repeat arrives.
             arrows = controls["Left/right arrows"]
+            theme = controls["Theme"]
+            assert isinstance(theme, Gtk.DropDown)
+            assert list(controls).index("Theme") > list(controls).index("Left/right arrows")
+            model = theme.get_model()
+            assert tuple(model.get_item(i).get_string().casefold()
+                         for i in range(model.get_n_items())) == THEMES
+            assert theme.get_selected() == THEMES.index("split")
             menu = Gtk.Popover()
             menu.set_parent(arrows)
             menu.set_child(Gtk.Button(label="Choice"))
@@ -251,6 +299,7 @@ def exercise_window():
             with patch.object(os, "execve") as launch:
                 controls["Open"].emit("clicked")
                 launch.assert_not_called()
+            theme.set_selected(THEMES.index("draft"))
             controls["Render scale"].set_value(80)
             assert arrows.get_selected_item().get_string() == "Camera"
             arrows.set_selected(launcher.ARROWS.index("game"))
@@ -261,6 +310,7 @@ def exercise_window():
             assert summary() == ["In-game", "100%", "Off"]
             controls["Settings"].emit("clicked")
             assert controls["Render scale"].get_value() == 100
+            assert theme.get_selected() == THEMES.index("split")
             assert arrows.get_selected_item().get_string() == "Camera"
             # Deliver a keyboard activation after canceling and reopening.
             # Split the two signals explicitly to avoid a timing-dependent test.
@@ -277,13 +327,16 @@ def exercise_window():
             controls["FPS target"].set_selected(launcher.FPS_TARGETS.index(2000))
             controls["Performance data"].set_selected(launcher.MODES.index("profile"))
             arrows.set_selected(launcher.ARROWS.index("game"))
+            theme.set_selected(THEMES.index("rift"))
             with patch.object(launcher, "save_settings", side_effect=PermissionError):
                 controls["Save"].emit("clicked")
             assert feedback.get_visible() and "save settings" in feedback.get_text()
             assert window.get_default_widget() == controls["Save"]
             assert not launcher.settings_path().exists()
+            assert theme.get_selected() == THEMES.index("rift")
             # Double-clicking Save must not click Open in the same spot.
-            stack = window.get_child().get_first_child()
+            stack = next(w for w in widgets(window.get_child())
+                         if isinstance(w, Gtk.Stack) and w.has_css_class("pages"))
             clicks = next(c for c in stack.observe_controllers() if isinstance(c, Gtk.GestureClick))
             with patch.object(clicks, "set_state") as claim:
                 clicks.emit("pressed", 1, 100, 100)
@@ -294,7 +347,28 @@ def exercise_window():
                 claim.assert_called_once()
             assert not feedback.get_visible()
             assert summary() == ["2,000 FPS", "75%", "Detailed profile"]
-            controls["Settings"].emit("clicked")
+            # Check the visible home artwork before reopening Settings or restarting.
+            def artwork():
+                picture = next(w for w in widgets(window.get_child())
+                               if isinstance(w, Gtk.Picture) and w.get_mapped())
+                assert picture.get_paintable()
+                return picture.get_paintable(), tuple(picture.get_css_classes()), tuple(
+                    stack.get_visible_child().get_css_classes()), tuple(window.get_css_classes())
+
+            cycle = ("rift", "afterimage", "draft", "split", "weave")
+            for index, name in enumerate(cycle):
+                assert window.get_default_widget() == controls["Open"]
+                assert launcher.load_settings(launcher.settings_path()) == launcher.Settings(
+                    75, 2000, "profile", "game", name)
+                current = artwork()
+                controls["Settings"].emit("clicked")
+                assert theme.get_selected() == THEMES.index(name)
+                if index == len(cycle) - 1:
+                    break
+                next_name = cycle[index + 1]
+                theme.set_selected(THEMES.index(next_name))
+                controls["Save"].emit("clicked")
+                assert artwork() != current, next_name
             assert arrows.get_selected_item().get_string() == "Game keys"
             controls["Cancel"].emit("clicked")
             assert window.get_default_widget() == controls["Open"]

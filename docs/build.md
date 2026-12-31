@@ -13,6 +13,8 @@ drivers. Install the following tools and development files.
   `/usr/bin/python3`.
 - The desktop launch screen uses PyGObject and GTK 4 (`python-gobject`
   and `gtk4` on Arch Linux). Direct launches work without GTK.
+- The optional in-app page viewer uses PyGObject with Soup 3 and WebKitGTK
+  2.42 or newer. It supports the WebKit 6.0 and WebKit2 4.1 bindings.
 - SDL3, Vulkan, EGL, OpenGL ES 2, `wayland-egl`, libelf, libzip, libdeflate,
   libsecret and json-c. The build requires `wayland-egl` even if you use X11.
 - JDK 17+ with JNI headers. Set `JAVA_HOME` if CMake cannot find the JDK.
@@ -43,7 +45,7 @@ The commands in the player guide assume `~/.local/bin` is on `PATH`.
 
 ## Build the release packages
 
-These commands target an Arch Linux x86-64 build machine. For 0.5.1
+These commands target an Arch Linux x86-64 build machine. For 0.5.2
 we built the native host with Clang 23.1.3, GNU ld 2.47 and the JNI
 headers from Eclipse Temurin 21.0.12.1+1. JDK 17 headers also pass the
 test suite, but produce a different binary. CMake caches its choice of
@@ -69,7 +71,7 @@ bin/test
 bin/build-verifier
 bin/build-flatpak
 bin/build-appimage --no-build
-(cd dist && sha256sum Stain-0.5.1-x86_64.{AppImage,flatpak} > SHA256SUMS)
+(cd dist && sha256sum Stain-0.5.2-x86_64.{AppImage,flatpak} > SHA256SUMS)
 ```
 
 The builders write to `dist/`. Run `bin/build-appimage` without arguments
