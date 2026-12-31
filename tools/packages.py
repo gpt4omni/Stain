@@ -3,6 +3,7 @@
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -10,10 +11,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,13 +41,33 @@ MAX_APK = 512 * 1024**2
 
 
 class Error(Exception):
-    pass
+    category = "package"
+
+
+class MirrorError(Error):
+    category = "mirror"
+
+
+class InterruptedDownload(Error):
+    category = "network"
+
+
+class VerificationError(Error):
+    category = "verification"
+
+
+class MissingTools(Error):
+    category = "missing-tools"
+
+
+class StorageError(Error):
+    category = "disk"
 
 
 def check_url(url):
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in HOSTS:
-        raise Error("APKPure returned an unexpected download location. Import an APK instead.")
+        raise MirrorError("APKPure returned an unexpected download location. Import an APK instead.")
 
 
 class Redirects(urllib.request.HTTPRedirectHandler):
@@ -55,62 +79,184 @@ class Redirects(urllib.request.HTTPRedirectHandler):
 @contextlib.contextmanager
 def fetch(url, headers=None):
     check_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.1 (Linux; x86_64)", **(headers or {})})
+    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.5.1 (Linux; x86_64)", **(headers or {})})
     with urllib.request.build_opener(Redirects()).open(req, timeout=45) as response:
         if response.status != 200 or response.headers.get_content_type() == "text/html":
-            raise Error("APKPure did not provide a download. Import an APK instead.")
+            raise MirrorError("APKPure did not provide a download. Import an APK instead.")
         yield response
         # Bounded HTTPResponse.read(size) can return EOF with bytes outstanding.
         # A partial listing may still contain a complete, older release record.
         if response.length:
-            raise Error("Incomplete APKPure response. Try again or import an official APK.")
+            raise InterruptedDownload("Incomplete APKPure response. Try again or import an official APK.")
+
+
+def listing_fields(data, field, *path):
+    """Walk only the requested protobuf path. Skip unrelated scalar fields."""
+    pos = 0
+
+    def varint():
+        nonlocal pos
+        value = 0
+        for shift in range(0, 70, 7):
+            if pos >= len(data):
+                break
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128 and value < 1 << 64:
+                return value
+        raise MirrorError("Malformed APKPure listing. Try again or import an official APK.")
+
+    while pos < len(data):
+        number, wire = divmod(varint(), 8)
+        if not 0 < number < 1 << 29 or wire not in (0, 1, 2, 5):
+            raise MirrorError("Malformed APKPure listing. Try again or import an official APK.")
+        if wire == 0:
+            varint()
+            continue
+        length = varint() if wire == 2 else (8 if wire == 1 else 4)
+        end = pos + length
+        if end > len(data):
+            raise MirrorError("Truncated APKPure listing. Try again or import an official APK.")
+        if number == field and wire == 2:
+            if path:
+                yield from listing_fields(data[pos:end], *path)
+            else:
+                yield data[pos:end]
+        pos = end
+
+
+def single(data, *path):
+    items = listing_fields(data, *path)
+    first = next(items, b"")
+    if next(items, None) is not None:
+        raise MirrorError("Ambiguous APKPure listing. Try again or import an official APK.")
+    return first
 
 
 def latest(data):
-    # APKPure's binary listing uses one version_list record per release.
-    # Treat it only as a hint. Verify the signed package and version independently.
     records = {}
-    for row in data.split(b"\x0cversion_list")[1:]:
-        version = re.search(rb'com\.roblox\.client\*.(\d{1,10})2.([0-9.]{1,48}):', row, re.S)
-        if version:
-            code, name = version.groups()
-            records[int(code)] = (name.decode(), row)
+    for row in listing_fields(data, 1, 7, 2):
+        if single(row, 1) != b"version_list":
+            continue
+        app = single(row, 3, 2)
+        if single(app, 4) != PACKAGE.encode():
+            continue
+        code, name = single(app, 5), single(app, 6)
+        if not re.fullmatch(rb'[1-9][0-9]{0,9}', code) or not re.fullmatch(rb'[0-9.]{1,48}', name):
+            raise MirrorError("Invalid APKPure version. Try again or import an official APK.")
+        records.setdefault(int(code), []).append((name.decode(), app))
     if not records:
-        raise Error("No x86_64 versions found in APKPure's response. Use import.")
+        raise MirrorError("No x86_64 versions found in APKPure's response. Use import.")
     code = max(records)
-    name, row = records[code]
-    urls = re.findall(rb'https://download\.pureapk\.com/b/APK/[!-~]+', row)
-    if len(urls) != 1:
-        raise Error("The newest listing lacks a single x86_64 APK. Import a base and split.")
-    return code, name, urls[0].decode()
+    names = {name for name, _ in records[code]}
+    # Separate records can advertise XAPK and APK for one build. Field 10
+    # starts with ASCII 'R', so use field 9's length, never a printable suffix.
+    urls = {url for _, app in records[code] for url in listing_fields(app, 24, 9)
+            if re.fullmatch(rb'https://download\.pureapk\.com/b/APK/[!-~]+', url)}
+    if len(names) != 1 or len(urls) != 1:
+        raise MirrorError("The newest listing lacks a single x86_64 APK. Import a base and split.")
+    return code, names.pop(), urls.pop().decode()
 
 
-def transfer(source, destination, limit=MAX_APK):
+def retry_delay(exc, attempt):
+    """Bound the wait. Respect longer server cooldowns by leaving retry to the user."""
+    delay = 1 << attempt
+    if isinstance(exc, urllib.error.HTTPError):
+        exc.close()
+        if exc.code not in (408, 429, 500, 502, 503, 504):
+            return None
+        after = (exc.headers or {}).get("Retry-After")
+        if after is not None:
+            if not re.fullmatch(r"[0-9]{1,2}", after) or int(after) > 5:
+                return None
+            delay = max(delay, int(after))
+        return delay
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (TimeoutError, ConnectionError, InterruptedDownload, http.client.IncompleteRead)):
+        return delay
+    if isinstance(reason, socket.gaierror) and reason.errno == socket.EAI_AGAIN:
+        return delay
+    return None
+
+
+def retry_download(operation):
+    for attempt in range(3):
+        try:
+            return operation()
+        except (OSError, InterruptedDownload, http.client.HTTPException) as exc:
+            delay = retry_delay(exc, attempt)
+            if delay is None or attempt == 2:
+                raise
+            print(f"Download interrupted. Retrying in {delay}s…", flush=True)
+            time.sleep(delay)
+
+
+def download_apk(url, destination):
+    # Each attempt owns its own partial file. Nothing is installed until
+    # the complete response, package identity, and APK signature all pass.
+    def attempt():
+        with tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
+            partial = Path(scratch) / destination.name
+            with fetch(url) as response:
+                transfer(response, partial)
+            partial.rename(destination)
+    retry_download(attempt)
+
+
+def transfer(source, destination, limit=MAX_APK, *, local=False):
     with destination.open("xb") as out:
+        if local and hasattr(os, "copy_file_range"):
+            # A short or unsupported copy leaves the rest to the normal loop.
+            try:
+                limit -= os.copy_file_range(source.fileno(), out.fileno(), limit)
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM):
+                    raise
         while block := source.read(1024 * 1024):
             limit -= len(block)
             if limit < 0:
                 raise Error(f"{destination.name} exceeds its size limit.")
             out.write(block)
+        if not out.tell() and getattr(source, "length", None):
+            raise InterruptedDownload("Incomplete APKPure response. Try again or import an official APK.")
         if not out.tell():
             raise Error(f"{destination.name} is empty.")
 
 
-def android_tool(name, *args):
+def sdk_tool(name):
     sdk = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
     versions = sorted((sdk / "build-tools").glob("*"), reverse=True)
     exe = next((d / name for d in versions if os.access(d / name, os.X_OK)), shutil.which(name))
     if not exe:
-        raise Error(f"Install Android SDK Build Tools and set ANDROID_HOME to find {name}.")
-    env = dict(os.environ, LC_ALL="C")
+        raise MissingTools(f"Install Android SDK Build Tools and set ANDROID_HOME to find {name}.")
+    return exe
+
+
+def sdk_environment():
+    env = dict(os.environ, LC_ALL="C.UTF-8")
     jdk = Path(os.getenv("JAVA_HOME") or Path.home() / ".local/share/mise/installs/java/17")
     if (jdk / "bin/java").is_file():
         env["PATH"] = f"{jdk}/bin:{env.get('PATH', '')}"
-    result = subprocess.run([exe, *args], env=env, capture_output=True, text=True,
+    return env
+
+
+def require_verifier():
+    # Native installs depend on the SDK. Discover missing prerequisites
+    # before fetching a large APK, without disturbing already verified builds.
+    if not VERIFIER.is_dir():
+        sdk_tool("aapt")
+        sdk_tool("apksigner")
+        if not shutil.which("java", path=sdk_environment().get("PATH")):
+            raise MissingTools("Install Java 17+ and set JAVA_HOME or PATH to find it.")
+
+
+def android_tool(name, *args):
+    result = subprocess.run([sdk_tool(name), *args], env=sdk_environment(), capture_output=True, text=True,
                             errors="replace", timeout=90)
     if result.returncode:
         detail = (result.stderr or result.stdout).strip().splitlines()
-        raise Error(f"{name} failed. Check the APK and Java 17+. {detail[0][:200] if detail else ''}")
+        raise VerificationError(f"{name} failed. Check the APK and Java 17+. {detail[0][:200] if detail else ''}")
     return result.stdout
 
 
@@ -122,7 +268,7 @@ def sdk_identity(apk):
         report, re.M))
     if (not digests or not digests <= SIGNERS or not re.search(r"^Number of signers: 1$", report, re.M)
             or not re.search(r"^Verified using v[23] .*: true$", report, re.M)):
-        raise Error(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
+        raise VerificationError(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
     badging = android_tool("aapt", "dump", "badging", apk)
     line = next((s for s in badging.splitlines() if s.startswith("package: ")), "")
     fields = dict(re.findall(r"(\w+)='([^']*)'", line))
@@ -146,28 +292,31 @@ def verification_runtime():
             if os.statvfs(directory).f_flag & (os.ST_NOEXEC | os.ST_RDONLY):
                 continue
             scratch = tempfile.TemporaryDirectory(prefix="stain-verify-", dir=directory)
-            break
         except OSError:
             continue
-    else:
-        raise Error("Stain needs executable temporary space for APK verification.")
 
-    with scratch as runtime:
-        try:
-            with lzma.open(archive) as stream, tarfile.open(fileobj=stream, mode="r:") as image:
-                image.extractall(runtime, filter="data")
-                # tar ends before the XZ footer. Check the entire stream before exec.
-                while stream.read(65536):
-                    pass
-        except (EOFError, lzma.LZMAError, tarfile.TarError) as exc:
-            raise Error("Stain's packaged Java runtime is damaged. Reinstall Stain.") from exc
-        yield Path(runtime)
+        with scratch as runtime:
+            try:
+                with lzma.open(archive) as stream, tarfile.open(fileobj=stream, mode="r:") as image:
+                    image.extractall(runtime, filter="data")
+                    # tar ends before the XZ footer. Check the entire stream before exec.
+                    while stream.read(65536):
+                        pass
+            except OSError as exc:
+                if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                    continue
+                raise
+            except (EOFError, lzma.LZMAError, tarfile.TarError) as exc:
+                raise VerificationError("Stain's packaged Java runtime is damaged. Reinstall Stain.") from exc
+            yield Path(runtime)
+            return
+    raise StorageError("Stain needs executable temporary space for APK verification.")
 
 
 def bundled_identity(apk, runtime=None):
     # The release bundles supply a private Java runtime and Android apksig.
     # Never resolve a verifier from the game's data directory or PATH.
-    env = os.environ.copy()
+    env = dict(os.environ, LC_ALL="C.UTF-8")
     for key in ("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "CLASSPATH"):
         env.pop(key, None)
     jre = verification_runtime() if runtime is None else contextlib.nullcontext(runtime)
@@ -178,7 +327,7 @@ def bundled_identity(apk, runtime=None):
         )
     lines = result.stdout.decode("ascii", errors="replace").splitlines()
     if result.returncode or len(lines) != 5:
-        raise Error(f"{apk.name} failed Android APK verification. Use an unmodified official build.")
+        raise VerificationError(f"{apk.name} failed Android APK verification. Use an unmodified official build.")
     pins, package, code, name, split = lines
     fields = {"name": package, "versionCode": code, "versionName": name}
     if split:
@@ -189,7 +338,7 @@ def bundled_identity(apk, runtime=None):
 def verify(apk, split=False, *, runtime=None):
     digests, fields = bundled_identity(apk, runtime) if VERIFIER.is_dir() else sdk_identity(apk)
     if not digests or not digests <= SIGNERS:
-        raise Error(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
+        raise VerificationError(f"{apk.name} lacks a trusted Roblox signature. Use an unmodified official build.")
     code, name = fields.get("versionCode", ""), fields.get("versionName", "")
     # Bundle-generated splits can omit the display name. The numeric code is mandatory.
     if fields.get("name") != PACKAGE or not re.fullmatch(r"[1-9]\d{0,9}", code) or not (name or split):
@@ -207,7 +356,7 @@ def verify_build(directory):
         if not split.is_symlink():
             scode, sname, skeys = verify(split, True, runtime=runtime)
             if scode != code or (sname and sname != name) or skeys != keys:
-                raise Error("Base and split must share the same version and signing certificates.")
+                raise VerificationError("Base and split must share the same version and signing certificates.")
         elif split.readlink() != Path(BASE):
             raise Error(f"Unexpected split link in {directory}.")
     with zipfile.ZipFile(directory / BASE) as base:
@@ -216,7 +365,7 @@ def verify_build(directory):
     return code, name
 
 
-def engine(directory, *, check_only=False):
+def engine(directory, *, check_only=False, destination=None):
     # Only the engine needs to exist outside the signed APK for the linker.
     with zipfile.ZipFile(directory / SPLIT) as apk:
         entries = [e for e in apk.infolist() if e.filename == f"lib/x86_64/{ENGINE}"]
@@ -234,7 +383,7 @@ def engine(directory, *, check_only=False):
                 if hashlib.file_digest(src, "sha256").digest() != digest(directory / ENGINE):
                     raise Error(f"{directory / ENGINE} does not match the signed APK. Refusing to certify it.")
             else:
-                transfer(src, directory / ENGINE, entries[0].file_size)
+                transfer(src, (destination or directory) / ENGINE, entries[0].file_size)
 
 
 def digest(path):
@@ -242,10 +391,10 @@ def digest(path):
         return hashlib.file_digest(src, "sha256").digest()
 
 
-def receipt(directory):
+def receipt(directory, names=(BASE, ENGINE)):
     """The runtime's two stat records. These are a change detector, not proof of origin."""
     rows = []
-    for name in (BASE, ENGINE):
+    for name in names:
         info = (directory / name).lstat()
         if not stat.S_ISREG(info.st_mode):
             raise Error(f"Expected a regular file at {directory / name}.")
@@ -260,27 +409,42 @@ def certify_existing(directory, tmp, version, *, staged=None):
     split = directory / SPLIT
     if (split.is_symlink() and split.readlink() != Path(BASE)) or not split.is_file():
         raise Error(f"Expected a local split APK or link to {BASE} in {directory}.")
-    before = receipt(directory)
+    missing = not os.path.lexists(directory / ENGINE)
+    names = (BASE,) if missing else (BASE, ENGINE)
+    before = receipt(directory, names)
     dest = directory / RECEIPT
     if staged is None:
-        certified = (not dest.is_symlink() and dest.is_file() and dest.stat().st_size == len(before)
-                     and dest.read_bytes() == before)
+        certified = (not missing and not dest.is_symlink() and dest.is_file()
+                     and dest.stat().st_size == len(before) and dest.read_bytes() == before)
         # A mirror label can trigger a recheck, but only write the signed name.
         if certified and assets_ready(directory, version):
             return
         print(f"Rechecking installed build {directory.name} against its signed APKs…", flush=True)
+        if missing:
+            original = split.stat()
         code, version = verify_build(directory)
         if str(code) != directory.name:
             raise Error(f"Signed APK version {code} does not match {directory}.")
-        if not certified:
+        if missing:
+            engine(directory, destination=tmp)
+            current = split.stat()
+            if not os.path.samestat(original, current) or original.st_mtime_ns != current.st_mtime_ns:
+                raise Error(f"{split} changed during verification. Try again.")
+        elif not certified:
             engine(directory, check_only=True)
     else:
         # The staged files have just passed SDK verification. Compare the
         # original files, then use their own inodes and timestamps in the record.
-        names = (BASE, ENGINE) if split.is_symlink() and (staged / SPLIT).is_symlink() else (BASE, SPLIT, ENGINE)
+        if not (split.is_symlink() and (staged / SPLIT).is_symlink()):
+            names += (SPLIT,)
         if any(digest(staged / name) != digest(directory / name) for name in names):
             raise Error(f"Different files already exist in {directory}. Keeping current.")
     prepare_assets(directory, tmp, version)
+    if missing:
+        # Publish a complete library without overwriting a file that appeared meanwhile.
+        source = staged or tmp
+        before += receipt(source, (ENGINE,))
+        (directory / ENGINE).hardlink_to(source / ENGINE)
     if receipt(directory) != before:
         raise Error(f"Files in {directory} changed during verification. Try again.")
     pending = tmp / RECEIPT
@@ -290,11 +454,15 @@ def certify_existing(directory, tmp, version, *, staged=None):
 
 def latest_release():
     print("Checking APKPure for an x86_64 Roblox build…", flush=True)
+    return retry_download(read_listing)
+
+
+def read_listing():
     # Target ABI and Android API level only. No per-device or account identifiers.
     with fetch(INDEX, {"x-abis": "x86_64", "x-sv": "36"}) as response:
         data = response.read(4 * 1024**2 + 1)
         if len(data) > 4 * 1024**2:
-            raise Error("Oversized APKPure version listing. Use import.")
+            raise MirrorError("Oversized APKPure version listing. Use import.")
     return latest(data)
 
 
@@ -398,11 +566,11 @@ def install(root, files):
                 if not src.is_file():
                     raise Error(f"Expected an APK file at {src}.")
                 with src.open("rb") as stream:
-                    transfer(stream, stage / dst)
+                    transfer(stream, stage / dst, local=True)
         else:
             offered, label, url = latest_release()
             if offered < active:
-                raise Error(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
+                raise MirrorError(f"Mirror offers {offered}, older than installed build {active}. Keeping current.")
             # A dangling current link still sets the version floor. Re-fetch only
             # if its target is missing, never overwrite a conflicting build.
             live = root / "builds" / str(active)
@@ -410,18 +578,21 @@ def install(root, files):
                 certify_existing(live, Path(tmp), label)
                 print(f"Already using the newest listed x86_64 build ({active}).")
                 return
+            require_verifier()
             print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
-            with fetch(url) as response:
-                transfer(response, stage / BASE)
+            download_apk(url, stage / BASE)
             expected = offered, label
 
-        if len(files) != 2 or digest(stage / BASE) == digest(stage / SPLIT):
+        if len(files) != 2 or (
+            (stage / BASE).stat().st_size == (stage / SPLIT).stat().st_size
+            and digest(stage / BASE) == digest(stage / SPLIT)
+        ):
             # A universal APK serves both roles. Keep its signed bytes intact.
             (stage / SPLIT).unlink(missing_ok=True)
             (stage / SPLIT).symlink_to(BASE)
         code, name = verify_build(stage)
         if expected and (code, name) != expected:
-            raise Error("Signed APK does not match the mirror listing. Keeping current.")
+            raise VerificationError("Signed APK does not match the mirror listing. Keeping current.")
         if code < active:
             raise Error(f"Refusing downgrade from {active} to {code}.")
         engine(stage)
@@ -439,6 +610,26 @@ def install(root, files):
         print(f"Verified Roblox {name} ({code}) at {dest}.")
 
 
+def failure(exc):
+    if isinstance(exc, Error):
+        return exc.category, str(exc)
+    if isinstance(exc, urllib.error.HTTPError):
+        exc.close()
+        return "mirror", f"APKPure returned HTTP {exc.code}. Try later or import an official APK."
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        return "tls", "TLS connection failed. Check your clock and trusted CA certificates."
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, socket.gaierror,
+                        http.client.HTTPException)):
+        return "network", "Could not complete the APKPure download. Check your connection and retry."
+    if isinstance(exc, (subprocess.TimeoutExpired, zipfile.BadZipFile)):
+        return "verification", "Could not verify the Android package. Use an unmodified official APK."
+    if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EACCES,
+                                                 errno.EPERM, errno.EIO, errno.ENOENT, errno.EFBIG):
+        return "disk", str(exc)
+    return "unknown", str(exc)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
@@ -452,12 +643,12 @@ def main():
     files = [] if args.action == "sync" else [p for p in (args.base, args.split) if p]
     try:
         install(args.root.absolute(), files)
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        sys.exit(f"APKPure returned HTTP {exc.code}. Try later or import an official APK.")
     except (OSError, Error, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired,
             http.client.HTTPException) as exc:
-        sys.exit(f"Stain package update failed: {exc}")
+        category, detail = failure(exc)
+        print(f"Stain package update failed: {detail}", file=sys.stderr)
+        print(f"STAIN_INSTALL_ERROR={category}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":

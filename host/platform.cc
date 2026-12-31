@@ -131,15 +131,27 @@ bool view(const char* path,FileView& bytes,bool metadata_only=false) {
     if(start==p.npos) return false;
     // A slow asset lookup may span the end of an attempt or a retry.
     const auto before=stain::join::enabled ? stain::join::state.load() : StainFrameState{};
+    auto lookup=[&](const char* name) {
+        if(!stain_asset_view(name,base,n)) return false;
+        if(before.phase==StainFrameState::Phase::Joining)
+            stain::join::note(stain::join::AssetNormalized,before.attempt);
+        return true;
+    };
+    // Borrow the original suffix for a direct sibling of content/.
+    // Any further navigation still goes through full normalization.
+    constexpr auto sibling="content/../"sv;
+    if(p.starts_with(sibling)) {
+        auto tail=p.substr(sibling.size());
+        if(!tail.empty() && !tail.starts_with('/') && !tail.starts_with('.') &&
+           !tail.ends_with('/') && tail.find("/.")==tail.npos && tail.find("//")==tail.npos)
+            return lookup(tail.data());
+    }
     // Keep the suffix relative so an attempt to go above the root retains "..".
     const auto normalized=fs::path(p.substr(start)).lexically_normal();
     const auto& name=normalized.native();
     if(name.empty() || name.ends_with('/') || name=="." || name==".." || name.starts_with("../"))
         return false;
-    if(!stain_asset_view(name.c_str(),base,n)) return false;
-    if(before.phase==StainFrameState::Phase::Joining)
-        stain::join::note(stain::join::AssetNormalized,before.attempt);
-    return true;
+    return lookup(name.c_str());
 }
 int asset_fd(const void* base,size_t n,int flags=O_RDONLY) {
     int fd=memfd_create("stain-asset",MFD_CLOEXEC);

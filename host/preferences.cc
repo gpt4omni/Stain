@@ -12,6 +12,7 @@
 namespace stain::framerate {
 namespace {
 using namespace std::literals;
+constexpr int max_settings_size = 256 * 1024;
 constexpr auto tag = R"(<int name="FramerateCap">)"sv;
 constexpr auto fresh = R"(<roblox version="4"><Item class="UserGameSettings"><Properties><int name="FramerateCap">-1</int></Properties></Item></roblox>)"sv;
 
@@ -33,7 +34,7 @@ struct File {
         struct stat st{};
         if (retry([&] { return fstat(fd, &st); }) || !S_ISREG(st.st_mode) ||
             st.st_uid != geteuid() || st.st_nlink != 1 ||
-            st.st_size <= 0 || st.st_size > 256 * 1024) return false;
+            st.st_size <= 0 || st.st_size > max_settings_size) return false;
         text.resize(st.st_size);
         for (size_t pos = 0; pos < text.size();) {
             auto count = retry([&] { return pread(fd, text.data() + pos, text.size() - pos, pos); });
@@ -85,6 +86,8 @@ void Preferences::configure(const std::filesystem::path& files, unsigned fps) {
     }
     auto target = std::to_string(fps);
     if (current == target) return;
+    // A wider cap must not make the player's next save too large for commit().
+    if (text.size() - current.size() + target.size() > max_settings_size) return;
     requested = std::move(target);
     original = current;
     text.replace(current.data() - text.data(), current.size(), requested);

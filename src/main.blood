@@ -6,7 +6,7 @@ extern service Linux {
 
 priv fn help() -> str {
     """
-Stain 0.5.0 · Roblox for Linux x86-64
+Stain 0.5.1 · Roblox for Linux x86-64
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain meter [options]         Start Roblox and record frame statistics
@@ -311,7 +311,10 @@ priv fn run(args: Vec<str>) -> u8
     }
     let home = std.sys.Env.var("HOME") ?? ""
     let data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"
-    if !data.starts_with("/") || home.is_empty() { return 1 }
+    if !data.starts_with("/") || (home.is_empty() && (std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "").is_empty()) {
+        std.sys.Stdio.eprintln("Stain needs an absolute XDG_DATA_HOME or HOME directory.")
+        return 1
+    }
     let root = "$data/stain"
     if command == "analyze" {
         let argv: Vec<str> = ["/usr/bin/python3", "-I", "$dir/analyze.py", "$root/profiles"]
@@ -361,7 +364,7 @@ priv fn run(args: Vec<str>) -> u8
         if ok {
             std.sys.write_text(stamp, "$now")?
         } else {
-            if manual || active.is_empty() { return 1 }
+            if manual || selected(packages).is_empty() { return 1 }
             std.sys.Stdio.eprintln("Update check failed. Using the last verified installation.")
         }
     }

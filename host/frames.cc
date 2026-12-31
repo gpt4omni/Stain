@@ -283,7 +283,10 @@ unsigned long long stain_frames() {
     // there is no previous timestamp for a frame-time sample.
     if (api == StainPresenter::Vulkan) ++vulkan_presents;
     if (api == StainPresenter::EGL) ++egl_presents;
-    const auto total = presents.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Recording is fixed before renderer startup. All recording writers
+    // hold sampling, so only unlocked readers need the counter to be atomic.
+    const auto total = presents.load(std::memory_order_relaxed) + 1;
+    presents.store(total, std::memory_order_relaxed);
     const auto elapsed = now - previous;
     previous = now;
     if (!display || total == 1 || current.phase != previous_state.phase ||
@@ -319,10 +322,11 @@ unsigned long long stain_frames() {
 
 // Display calls this only after a successful Vulkan present or EGL swap.
 void stain_present() {
-    if (latest.path.empty())
+    if (latest.path.empty()) [[likely]]
         presents.fetch_add(1, std::memory_order_relaxed);
     else
-        sample_present(stain_display_revision(), 0, 0, StainPresenter::Unknown);
+        // Smoke has no native buffer read to validate against the display snapshot.
+        sample_present(stain_meter_present ? stain_display_revision() : 0, 0, 0, StainPresenter::Unknown);
 }
 
 // Avoid reserving two timing windows on every event-loop tick.

@@ -1,15 +1,15 @@
-# Stain 0.5.0 package sources
+# Stain 0.5.1 package sources
 
-The [v0.5.0 tree](https://github.com/gpt4omni/Stain/tree/v0.5.0)
+The [v0.5.1 tree](https://github.com/gpt4omni/Stain/tree/v0.5.1)
 contains the Stain sources, build scripts and [Android compatibility layer
-notices](https://github.com/gpt4omni/Stain/blob/v0.5.0/host/THIRD-PARTY-NOTICES.md).
-See [Building Stain](https://github.com/gpt4omni/Stain/blob/v0.5.0/docs/build.md)
+notices](https://github.com/gpt4omni/Stain/blob/v0.5.1/host/THIRD-PARTY-NOTICES.md).
+See [Building Stain](https://github.com/gpt4omni/Stain/blob/v0.5.1/docs/build.md)
 for the packaging commands.
 
 Both packages carry a small OpenJDK runtime and the Android Open Source
 Project's APK verifier. The updater runs them to verify an installation.
 The AppImage reads Java from its compressed filesystem. The Flatpak
-[unpacks Java](https://github.com/gpt4omni/Stain/blob/v0.5.0/tools/packages.py)
+[unpacks Java](https://github.com/gpt4omni/Stain/blob/v0.5.1/tools/packages.py)
 into a private temporary directory for each check, then removes it.
 The original notices and licenses are in `verify-android/` alongside the launcher.
 
@@ -33,7 +33,7 @@ Each package carries its applicable notices.
 The AppImage also includes [SDL 3.4.22](https://github.com/libsdl-org/SDL/releases/tag/release-3.4.22),
 [Debian libsecret 0.21.7-1](https://sources.debian.org/src/libsecret/0.21.7-1/)
 and the [AppImage Type 2 runtime](https://github.com/AppImage/type2-runtime/tree/20251108).
-The [AppImage builder](https://github.com/gpt4omni/Stain/blob/v0.5.0/bin/build-appimage)
+The [AppImage builder](https://github.com/gpt4omni/Stain/blob/v0.5.1/bin/build-appimage)
 records the download URLs, checksums and SDL configuration.
 
 Roblox is downloaded separately. Neither package distributes Roblox software,

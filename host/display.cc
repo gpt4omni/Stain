@@ -484,6 +484,14 @@ void remember_image(uint64_t chain, uint32_t image, bool degraded) {
     return UINT32_MAX;
 }
 
+// Under measured_chain, a single rebuild request covers all degraded images
+// already acquired from the active chain.
+void mark_acquire_notified() {
+    screen.acquire_notified = true;
+    screen.pending_images.clear();
+    screen.acquire_pending = false;
+}
+
 [[gnu::cold]] int finish_notice(const PresentInfo& p, uint32_t i, int result) {
     if (result == -1 || result == -2) {
         // Out-of-memory leaves the image and synchronization untouched.
@@ -494,9 +502,7 @@ void remember_image(uint64_t chain, uint32_t image, bool degraded) {
         (p.results && p.results[i] && p.results[i] != suboptimal)) return result;
     std::lock_guard lock(measured_chain);
     if (p.swaps[i] != screen.swapchain || screen.acquire_notified) return result;
-    screen.acquire_notified = true;
-    screen.pending_images.clear();
-    screen.acquire_pending = false;
+    mark_acquire_notified();
     if (p.results) p.results[i] = suboptimal;
     return suboptimal;
 }
@@ -549,7 +555,10 @@ int present(void* queue, const void* info) {
         auto active = screen.swapchain;
         for (uint32_t i = 0; i < p->count; ++i) {
             if (!active || active != p->swaps[i]) continue;
+            if (p->results && p->results[i] && p->results[i] != suboptimal) continue;
             screen.resize_hint = ResizeHint::Sent;
+            // Another image may already be waiting to report this resize.
+            if (!screen.pending_images.empty()) mark_acquire_notified();
             if (p->results && !p->results[i]) p->results[i] = suboptimal;
             return suboptimal;
         }

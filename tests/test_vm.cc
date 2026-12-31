@@ -126,6 +126,10 @@ static void check_temporary_string(JNIEnv* e) {
     std::thread worker([=] {
         auto env = stain_env();
         CHECK(env->GetStringLength(second) == 25);
+        CHECK(env->GetStringUTFLength(second) == 27);
+#ifdef JNI_VERSION_24
+        CHECK(env->GetStringUTFLengthAsLong(second) == 27);
+#endif
         env->DeleteGlobalRef(second);
         CHECK(stain_vm()->DetachCurrentThread() == JNI_OK);
     });
@@ -168,6 +172,7 @@ static void check_temporary_bytes(JNIEnv* e) {
     CHECK(e->GetObjectRefType(b) == JNIInvalidRefType);
     CHECK(e->GetObjectRefType(c) == JNIInvalidRefType);
     CHECK(e->GetObjectRefType(global) == JNIGlobalRefType);
+    CHECK(e->GetArrayLength(global) == 3);
     jbyte out[3]{};
     e->GetByteArrayRegion(global, 0, 3, out);
     CHECK(!std::memcmp(out, "abc", 3));

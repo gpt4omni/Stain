@@ -3,7 +3,7 @@
 For the quick install, see the [README](../README.md#install).
 
 Replace `stain` in these examples with `flatpak run io.github.gpt4omni.Stain`
-or `./Stain-0.5.0-x86_64.AppImage` for the corresponding release package.
+or `./Stain-0.5.1-x86_64.AppImage` for the corresponding release package.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
 ```sh
@@ -63,6 +63,21 @@ the player profile. Smoke tests use separate XDG directories for data,
 cache, configuration and state. The AppImage and native installations use your user permissions.
 The Flatpak keeps its own data under
 `~/.var/app/io.github.gpt4omni.Stain/data/stain`. Keep profiles and logs private.
+
+### If the first Roblox install fails
+
+Wait for any other install to finish. Press **Open** to retry, or run
+`stain sync` in a terminal to retry with more detail. Keep your profile
+and package files in place.
+
+| Launcher message | What to check |
+| --- | --- |
+| Download failed | Check your internet connection. |
+| TLS connection failed | Check the system clock and update your system’s trusted certificates. |
+| APKPure couldn’t supply Roblox | The mirror may be unavailable or lack a compatible build. Retry later or [import an official APK](#install-the-client-and-launch). |
+| APK verification failed or Roblox package error | Import an unmodified official Roblox APK. For split packages, pass the base APK first, then the split for your CPU from the same release. |
+| Missing APK tools | For native installs, install Android SDK Build Tools and Java 17+. Flatpak and AppImage include the verifier. |
+| Couldn’t save Roblox | Check free space and write access to the Stain data directory above. |
 
 ### Stay signed in
 

@@ -97,6 +97,22 @@ int main() {
     std::ofstream(nested) << settings("144");
     assert(!prefs.commit(nested.c_str(), file.c_str()));
     assert(read(file) == settings("144"));
+    fs::remove(pending);
+
+    // At the file size limit, a wider launch cap would block unrelated saves.
+    auto full = settings("60");
+    full.resize(256 * 1024, ' ');
+    std::ofstream(file) << full;
+    prefs.configure(root, 30);
+    assert(prefs.active() && visible().size() == full.size());
+    prefs.configure(root, 4000);
+    assert(!prefs.active() && read(file) == full);
+    full = settings("60", "5");
+    full.resize(256 * 1024, ' ');
+    std::ofstream(pending) << full;
+    assert(!prefs.commit(pending.c_str(), file.c_str()));
+    assert(read(file) == full);
+
     for (auto invalid : {settings("240") + settings("120"), settings("1a"), std::string(256*1024,' ') + settings("30")}) {
         std::ofstream(file) << invalid;
         prefs.configure(root, 2000);
