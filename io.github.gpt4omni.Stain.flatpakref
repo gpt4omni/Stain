@@ -1,0 +1,9 @@
+[Flatpak Ref]
+Name=io.github.gpt4omni.Stain
+Title=Stain
+Branch=stable
+Url=https://raw.githubusercontent.com/gpt4omni/Stain/flatpak/
+SuggestRemoteName=stain
+DeploySideloadCollectionID=io.github.gpt4omni.Stain
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+GPGKey=mDMEazbmFxYJKwYBBAHaRw8BAQdAuub/cDAQwtVtFsB33fEH/obeOEA/PrKaM0dzoiCoE660JlN0YWluIHJlbGVhc2Ugc2lnbmluZyAoZ3B0NG9tbmkvU3RhaW4piJAEExYKADgWIQSgiILnxHCUoeYYLYT59vkViR+IyAUCazbmFwIbAwULCQgHAgYVCgkICwIEFgIDAQIeAQIXgAAKCRD59vkViR+IyF37AQCEEVXFfplK3H9zx7tg4vGjv0QHpoWRxWj8tkMbCBVCqgD/cEIsRSIo2pJGbfNPlQRICFWh4F8a5UIEREwUZmWTUgo=
