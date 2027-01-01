@@ -384,7 +384,9 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
 - Gameplay FPS divides successful presents by elapsed time across intervals
   that start and end in a loaded game. The launch, menu and join still
   appear in the raw data. Frame-time percentiles are medians of individual
-  intervals' percentiles. Lower p99 means fewer long gaps in a typical interval.
+  intervals' percentiles. A lower p99 means the 99th-percentile gap is
+  shorter. Check the longest gap and the count over 100 ms for isolated
+  stalls.
   The time of the longest frame is measured from the start of profiling.
   Each raw row records when its longest interval ended (`max_frame_end_ms`)
   and how long ago the last frame arrived (`present_age_ms`). A pause can
