@@ -67,7 +67,7 @@ class Arm64Packages(unittest.TestCase):
                 with zipfile.ZipFile(self.home / pkg.SPLIT, "w") as apk:
                     apk.writestr("lib/arm64-v8a/libroblox.so", header)
                 with self.assertRaisesRegex(pkg.Error, "arm64-v8a shared library"):
-                    pkg.engine(self.home)
+                    pkg.engine(self.home, base=None)
                 self.assertFalse((self.home / pkg.ENGINE).exists())
 
     def test_same_universal_apk_uses_separate_native_caches(self):

@@ -27,6 +27,15 @@ def fmt(value, digits=1):
     return "—" if value is None else f"{value:,.{digits}f}"
 
 
+def add_schedule(samples, policy, priority):
+    if type(priority) is int and (
+        (policy in ("other", "idle", "batch") and priority == 0)
+        or (policy in ("fifo", "rr") and 1 <= priority <= 99)
+    ):
+        key = (policy, priority)
+        samples[key] = samples.get(key, 0) + 1
+
+
 @dataclass
 class Stage:
     calls: int = 0
@@ -58,14 +67,24 @@ class Run:
     rss: float | None = None
     peak_rss: float | None = None
     game_rss: list = field(default_factory=list)
+    game_rss_parts: list = field(default_factory=list)
     wall: float = 0
-    cpu: float = 0
+    user_cpu: float = 0
+    system_cpu: float = 0
     machine_wall: float = 0
     machine_cpu: float = 0
     ui_wall: float = 0
     ui_cpu: float = 0
+    ui_switch_wall: float = 0
+    ui_switches: int = 0
+    ui_schedules: dict = field(default_factory=dict)
+    present_on_ui: int = 0
+    present_off_ui: int = 0
     frames: int = 0
     no_present_ms: float = 0
+    no_present_cpu: float = 0
+    trailing_ms: float = 0
+    unfinished_ms: float = 0
     mismatches: int = 0
     dropped: int = 0
     lows: list = field(default_factory=list)
@@ -120,6 +139,9 @@ class Run:
             self.rss = max(self.rss or 0, rss)
             if game:
                 self.game_rss.append(rss)
+                parts = (row.get("rss_anon_mib"), row.get("rss_file_mib"), row.get("rss_shmem_mib"))
+                if None not in parts:
+                    self.game_rss_parts.append(tuple(number(value) for value in parts))
         self.mismatches += number(row["buffer_mismatches"])
         for name, data in row["stages"].items():
             if not name.isidentifier() or not name.isascii():
@@ -128,9 +150,12 @@ class Run:
             if game:
                 self.work.setdefault(name, Stage()).update(data)
         if not game:
+            self.finish_game()
             return
         self.wall += interval
-        self.cpu += number(row["user_ms"]) + number(row["system_ms"])
+        user, system = number(row["user_ms"]), number(row["system_ms"])
+        self.user_cpu += user
+        self.system_cpu += system
         if row.get("machine_busy_ms") is not None:
             self.machine_wall += interval
             self.machine_cpu += number(row["machine_busy_ms"])
@@ -138,10 +163,25 @@ class Run:
         if row.get("ui_user_ms") is not None and row.get("ui_system_ms") is not None:
             self.ui_wall += interval
             self.ui_cpu += number(row["ui_user_ms"]) + number(row["ui_system_ms"])
-        frames = number(row["presents"])
+        # UI checkpoints continue during a pause with no presentation sample.
+        if row.get("ui_involuntary_cs") is not None:
+            self.ui_switch_wall += interval
+            self.ui_switches += counter(row["ui_involuntary_cs"])
+        add_schedule(self.ui_schedules, row.get("ui_policy"), row.get("ui_priority"))
+        frames = counter(row["presents"])
         self.frames += frames
-        if not frames:
+        # A pause can still be open when gameplay ends. Start at the last
+        # successful present in a measured row, or use only whole empty
+        # checkpoints if the timestamp is absent or predates gameplay.
+        if frames:
+            age = row.get("present_age_ms")
+            self.trailing_ms = number(age) if age is not None else 0
+            if self.trailing_ms > interval + .002:
+                raise ValueError("last present predates an interval with presents")
+        else:
             self.no_present_ms += interval
+            self.no_present_cpu += user + system
+            self.trailing_ms += interval
         # Successful window presentations are measured under the frame
         # lock. A driver span can also describe a failed or offscreen call.
         known = 0
@@ -152,13 +192,12 @@ class Run:
                 known += count
         if known > frames:
             raise ValueError("graphics API counts exceed the number of presentations")
-        policy, priority = row.get("present_policy"), row.get("present_priority")
-        if frames and type(priority) is int and (
-            (policy in ("other", "idle", "batch") and priority == 0)
-            or (policy in ("fifo", "rr") and 1 <= priority <= 99)
-        ):
-            key = (policy, priority)
-            self.schedules[key] = self.schedules.get(key, 0) + 1
+        if frames:
+            add_schedule(self.schedules, row.get("present_policy"), row.get("present_priority"))
+            if row.get("present_on_ui") is True:
+                self.present_on_ui += 1
+            elif row.get("present_on_ui") is False:
+                self.present_off_ui += 1
         self.switches += number(row["involuntary_cs"])
         self.update_gaps(row, interval)
         self.sizes.add((number(row["render_width"]), number(row["render_height"])))
@@ -170,6 +209,10 @@ class Run:
         source = GPU_SOURCES.get(row.get("gpu_busy_source"))
         if source and row.get("gpu_busy_pct") is not None:
             self.gpu.setdefault(source, []).append(number(row["gpu_busy_pct"]))
+
+    def finish_game(self):
+        self.unfinished_ms = max(self.unfinished_ms, self.trailing_ms)
+        self.trailing_ms = 0
 
     def update_gaps(self, row, interval):
         overflow = counter(row["frame_overflow"])
@@ -238,6 +281,22 @@ class Run:
         return self.over_100ms * 60_000 / self.gap_wall if self.gap_count else None
 
     @property
+    def has_unfinished_pause(self):
+        # Completed gaps are rounded to microseconds. Highlight an open gap
+        # longer than any completed one even if it falls below 100 ms.
+        return self.unfinished_ms > 100 or (self.worst > 0 and round(self.unfinished_ms, 3) > self.worst)
+
+    @property
+    def cpu(self):
+        return self.user_cpu + self.system_cpu
+
+    @property
+    def cpu_ms_per_frame(self):
+        # CPU covers all threads and all gameplay time, including pauses.
+        # Count successful presents, even when their gap wasn't sampled.
+        return self.cpu / self.frames if self.frames else None
+
+    @property
     def cores(self):
         return self.cpu / self.wall if self.wall else None
 
@@ -255,6 +314,12 @@ class Run:
     @property
     def median_rss(self):
         return median(self.game_rss) if self.game_rss else None
+
+    @property
+    def median_rss_parts(self):
+        # Use the same checkpoints for the total and the component medians.
+        if self.game_rss and len(self.game_rss_parts) == len(self.game_rss):
+            return tuple(map(median, zip(*self.game_rss_parts)))
 
 
 def read(path):
@@ -315,6 +380,7 @@ def read_stream(file):
         rows += 1
     if not rows:
         raise ValueError("no complete profile intervals yet")
+    run.finish_game()
     return run
 
 
@@ -350,6 +416,9 @@ def report(path, run):
         return
     sizes = ", ".join(f"{w}×{h}" for w, h in sorted(run.sizes))
     print(f"Game   {fmt(run.fps)} FPS   {run.frames:,} presents in {run.wall/1000:.2f} s   {sizes}")
+    cost = f"   {fmt(run.cpu_ms_per_frame, 3)} CPU ms/frame" if run.frames else ""
+    print(f"Gameplay CPU   {run.cpu/1000:,.3f} s across all threads "
+          f"({run.user_cpu/1000:,.3f} s user, {run.system_cpu/1000:,.3f} s system){cost}")
     if run.lows:
         detail = "in one checkpoint"
         if len(run.lows) > 1:
@@ -366,12 +435,20 @@ def report(path, run):
         if run.gap_wall != run.wall:
             print("Warning   Some checkpoints lack counts of gaps over 100 ms.")
     if run.no_present_ms:
-        print(f"Checkpoints without presents total {run.no_present_ms/1000:.2f} s. "
-              "A pause enters the gap statistics when the next frame arrives.")
+        print(f"Checkpoints without presents total {run.no_present_ms/1000:.2f} s "
+              f"({run.no_present_ms/run.wall:.1%} of gameplay) "
+              f"and account for {run.no_present_cpu/1000:,.3f} s of gameplay CPU.")
+    if run.has_unfinished_pause:
+        print(f"At least {run.unfinished_ms:,.3f} ms without a present at the end of a gameplay segment. "
+              "Completed gap statistics exclude this pause.")
     if run.game_rss:
         samples = "sample" if len(run.game_rss) == 1 else "samples"
         print(f"Gameplay RSS   {run.median_rss:,.1f} MiB median over {len(run.game_rss):,} {samples}"
               f"   {max(run.game_rss):,.1f} MiB sampled peak")
+        if parts := run.median_rss_parts:
+            anon, file, shared = parts
+            print(f"Gameplay RSS medians   {anon:,.1f} MiB anonymous   {file:,.1f} MiB file-backed"
+                  f"   {shared:,.1f} MiB shared memory")
     if len(run.geometry) > 1:
         print("Window dimensions or applied scale changed or were unavailable at some checkpoints.")
     elif run.geometry and None not in run.geometry:
@@ -385,10 +462,13 @@ def report(path, run):
         if unknown:
             counts["Unknown"] = unknown
         print("Game presents   " + "   ".join(f"{api} {n:,}" for api, n in counts.items()))
-    if run.schedules:
-        print("Presenter scheduling samples   " + "   ".join(
-            f"SCHED_{policy.upper()} {priority} × {n:,}"
-            for (policy, priority), n in sorted(run.schedules.items())))
+    if run.present_on_ui or run.present_off_ui:
+        print(f"Presenter thread samples   Main {run.present_on_ui:,}   Other {run.present_off_ui:,}")
+    for label, samples in (("Presenter", run.schedules), ("Main thread", run.ui_schedules)):
+        if samples:
+            print(f"{label} scheduling samples   " + "   ".join(
+                f"SCHED_{policy.upper()} {priority} × {n:,}"
+                for (policy, priority), n in sorted(samples.items())))
     if run.work.get("display_resize", Stage()).calls:
         print("The window changed during gameplay. Sizes are snapshots. Timing can omit gaps across a resize.")
     print("Median interval percentiles   " + "   ".join(
@@ -412,6 +492,9 @@ def report(path, run):
                       f"(includes {run.excess_twice_us/n:.2f} µs beyond twice the budget)   "
                       f"Mean spare time {run.spare_us/n:.2f} µs")
     print(f"Process   {run.cores:.2f} CPU cores   {run.switches*1000/run.wall:.0f} involuntary switches/s")
+    if run.ui_switch_wall:
+        print(f"Main thread involuntary switches   {run.ui_switches*1000/run.ui_switch_wall:,.1f}/s"
+              f"   {run.ui_switch_wall/1000:.2f} s measured")
     if run.machine_wall:
         print(f"Whole machine   {run.machine_cores:.2f} busy CPU cores including Stain"
               f"   {run.machine_wall/1000:.2f} s measured")
@@ -447,7 +530,7 @@ def compare(before, after):
         print("Both runs need complete gameplay intervals for a comparison.")
         return
     print("\nChange from first to second")
-    if before.geometry != after.geometry or len(before.geometry) > 1:
+    if before.geometry != after.geometry or len(before.geometry) != 1 or None in before.geometry:
         print("Window dimensions or applied scales differ, varied during play or are unknown.")
     if (before.sizes != after.sizes or len(before.sizes) != 1 or before.build != after.build
             or before.build is None or any(not w or not h for w, h in before.sizes)):
@@ -460,13 +543,18 @@ def compare(before, after):
     if (before.presenters.keys() != after.presenters.keys() or len(before.presenters) != 1
             or any(sum(run.presenters.values()) != run.frames for run in (before, after))):
         print("Graphics APIs differ, changed during play or are unknown. Compare runs using the same API.")
+    for label, run in (("First", before), ("Second", after)):
+        if run.has_unfinished_pause:
+            print(f"{label} run   Gap statistics omit an unfinished pause of at least {run.unfinished_ms:,.3f} ms.")
     if before.schedules and after.schedules and before.schedules.keys() != after.schedules.keys():
         print("Presentation threads used different scheduling policies or priorities.")
+    if before.ui_schedules and after.ui_schedules and before.ui_schedules.keys() != after.ui_schedules.keys():
+        print("Main threads used different scheduling policies or priorities.")
     if before.target != after.target or before.target is None:
         print("Frame targets differ or are unknown. The cap can change measured FPS.")
     for metric, get in (("FPS", lambda r: r.fps),
                         ("Median 1% low FPS", lambda r: r.median_low if not (r.dropped or r.missing_lows) else None),
-                        ("Median p99 ms", lambda r: r.typical("p99_ms")),
+                        ("Median p99 ms", lambda r: r.typical("p99_ms") if not r.dropped else None),
                         ("Worst gap ms", lambda r: r.worst or None),
                         (">100 ms gaps/min", lambda r: r.long_gaps_per_minute if r.gap_wall == r.wall else None),
                         ("Present ms", lambda r: r.work.get("present", Stage()).mean_ms),
@@ -476,7 +564,7 @@ def compare(before, after):
                         ("Process peak MiB", lambda r: r.peak_rss),
                         ("Machine cores", lambda r: r.machine_cores if r.machine_wall == r.wall else None),
                         ("Main CPU cores", lambda r: r.ui_cores if r.ui_wall == r.wall else None),
-                        ("CPU ms/frame", lambda r: r.cpu / r.frames if r.frames else None)):
+                        ("CPU ms/frame", lambda r: r.cpu_ms_per_frame)):
         a, b = get(before), get(after)
         if a is not None and b is not None:
             change = f"   {100*(b/a-1):+7.1f}%" if a else ""

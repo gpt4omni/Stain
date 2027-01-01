@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/auxv.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -81,6 +82,27 @@ void sync_test() {
     assert(clockwait(cond, m, CLOCK_REALTIME, &past) == ETIMEDOUT);
     assert(clockwait(cond, m, CLOCK_PROCESS_CPUTIME_ID, nullptr) == EINVAL);
     assert(monotonic(cond, m, &past) == ETIMEDOUT);
+    // A zero deadline is in the past on both clocks. Check that a future
+    // monotonic value is not mistaken for an expired wall-clock deadline.
+    // Allow spurious wakes and put no upper bound on scheduling latency.
+    auto future = [&](auto wait, void* condition) {
+        timespec due{}, now{};
+        assert(clock_gettime(CLOCK_MONOTONIC, &due) == 0);
+        due.tv_nsec += 2'000'000;
+        due.tv_sec += due.tv_nsec / 1'000'000'000;
+        due.tv_nsec %= 1'000'000'000;
+        int rc;
+        do {
+            rc = wait(condition, m, &due);
+        } while (rc == 0);
+        assert(rc == ETIMEDOUT && trylock(m) == EBUSY);
+        assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        assert(now.tv_sec > due.tv_sec || (now.tv_sec == due.tv_sec && now.tv_nsec >= due.tv_nsec));
+    };
+    future(timed, cond);
+    uint32_t realtime[12]{};
+    future(monotonic, realtime); // Explicit clock overrides the default initializer.
+    assert(lookup<Op>("pthread_cond_destroy")(realtime) == 0);
     assert(trylock(m) == EBUSY);
     bool ready = false;
     std::thread t([&] {
@@ -96,18 +118,45 @@ void sync_test() {
     assert(lookup<Op>("pthread_cond_destroy")(cond) == 0);
     assert(destroy(m) == 0 && storage[11] == 0xcafe);
 
-    uint32_t rw[14]{};
+    uint32_t rw[14];
+    std::memset(rw, 0xaa, sizeof(rw));
+    auto init_rw = lookup<int(void*, const pthread_rwlockattr_t*)>("pthread_rwlock_init");
+    assert(init_rw(rw, nullptr) == 0);
     assert(lookup<Op>("pthread_rwlock_rdlock")(rw) == 0);
     assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
     assert(lookup<Op>("pthread_rwlock_wrlock")(rw) == 0);
     assert(lookup<Op>("pthread_rwlock_unlock")(rw) == 0);
     assert(lookup<Op>("pthread_rwlock_destroy")(rw) == 0);
 
-    alignas(8) uint32_t sem[5]{0, 0, 0, 0, 42};
-    assert(lookup<int(void*, int, unsigned)>("sem_init")(sem, 0, 0) == 0);
-    assert(lookup<Op>("sem_post")(sem) == 0);
-    assert(lookup<Op>("sem_wait")(sem) == 0);
-    assert(lookup<Op>("sem_destroy")(sem) == 0 && sem[4] == 42);
+    // Two 16-byte guest semaphores, one aligned to 4 and one to 8, with
+    // guard words on both sides. Exchange the payload only via post/wait.
+    alignas(8) uint32_t sem[11]{};
+    sem[0] = sem[5] = sem[10] = 0xcafe;
+    auto* send = sem + 1;
+    auto* reply = sem + 6;
+    auto sem_init = lookup<int(void*, int, unsigned)>("sem_init");
+    auto post = lookup<Op>("sem_post");
+    auto take = lookup<Op>("sem_wait");
+    auto sem_destroy = lookup<Op>("sem_destroy");
+    assert(sem_init(send, 1, 0) == -1 && errno == ENOTSUP);
+    assert(sem_init(send, 0, std::numeric_limits<unsigned>::max()) == -1 && errno == EINVAL);
+    assert(sem_init(send, 0, 0) == 0 && sem_init(reply, 0, 0) == 0);
+    int payload = 0;
+    std::thread worker([&] {
+        for (int i = 1; i <= 64; ++i) {
+            assert(take(send) == 0 && payload == i);
+            payload = -i;
+            assert(post(reply) == 0);
+        }
+    });
+    for (int i = 1; i <= 64; ++i) {
+        payload = i;
+        assert(post(send) == 0);
+        assert(take(reply) == 0 && payload == -i);
+    }
+    worker.join();
+    assert(sem_destroy(send) == 0 && sem_destroy(reply) == 0);
+    assert(sem[0] == 0xcafe && sem[5] == 0xcafe && sem[10] == 0xcafe);
 }
 
 void deadline_test() {
@@ -163,6 +212,43 @@ void deadline_test() {
     assert(lookup<Op>("sem_destroy")(sem) == 0 && sem[4] == 42);
 }
 
+// Trap the expected abort in a child so tests never dump core.
+void expect_bounds_error(auto test) {
+    auto child = fork();
+    assert(child >= 0);
+    if (!child) {
+        close(STDERR_FILENO);
+        signal(SIGABRT, [](int) { _exit(42); });
+        test();
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+}
+
+void checked_strchr_test() {
+    auto find = lookup<const char*(const char*, int, size_t)>("__strchr_chk");
+    char bytes[64];
+    for (size_t n = 1; n <= sizeof(bytes); ++n) {
+        // End at the object boundary for every alignment and tail length.
+        auto* s = bytes + sizeof(bytes) - n;
+        std::memset(s, 'a', n);
+        s[n - 1] = 0;
+        assert(find(s, 'b', n) == nullptr);
+        assert(find(s, 256, n) == s + n - 1);
+        assert(find(s, 0, SIZE_MAX) == s + n - 1);
+        s[n - 1] = static_cast<char>(0xff);
+        assert(find(s, -1, n) == s + n - 1); // Match before exhaustion, without a NUL.
+        s[0] = 0;
+        assert(find(s, 0xff, n) == nullptr);
+    }
+    const char repeated[] = "abcxx";
+    assert(find(repeated, 'x', sizeof(repeated)) == repeated + 3);
+    expect_bounds_error([&] { find("abc", 'a', 0); });
+    expect_bounds_error([&] { find("0123456789abcdefg", 'g', 16); });
+}
+
 void stdio_test() {
     auto* streams = lookup<unsigned char>("__sF");
     auto fd = lookup<int(FILE*)>("fileno");
@@ -175,9 +261,14 @@ void stdio_test() {
     assert(file);
     auto put = lookup<size_t(const void*, size_t, size_t, FILE*, size_t)>("__fwrite_chk");
     auto get = lookup<size_t(void*, size_t, size_t, FILE*, size_t)>("__fread_chk");
+    assert(fd(file) == fileno(file));
+    assert(put("abcd", 0, SIZE_MAX, file, 0) == 0);
+    expect_bounds_error([&] { put("abcd", 2, SIZE_MAX / 2 + 1, file, SIZE_MAX); });
     assert(put("abcd", 2, 2, file, 4) == 2);
     rewind(file);
     char bytes[4]{};
+    assert(get(bytes, SIZE_MAX, 0, file, 0) == 0);
+    expect_bounds_error([&] { get(bytes, 2, 2, file, 3); });
     assert(get(bytes, 2, 2, file, 4) == 2 && !std::memcmp(bytes, "abcd", 4));
     assert(lookup<int(FILE*)>("fclose")(file) == 0);
 }
@@ -293,7 +384,9 @@ void long_double_test() {
 }  // namespace
 
 int main() {
-    assert(stain_bionic("memcpy") == nullptr);
+    for (auto name : {"", "memcpy", "xscanf", "sysconF", "__strchr_chK", "_fread_chk"})
+        assert(stain_bionic(name) == nullptr);
+    assert(stain_bionic(nullptr) == nullptr);
     assert(lookup<int*()>("__errno")() == &errno);
     auto conf = lookup<long(int)>("sysconf");
     auto page = lookup<int()>("getpagesize")();
@@ -306,12 +399,28 @@ int main() {
     char value[92];
     auto get = lookup<int(const char*, char*)>("__system_property_get");
     assert(get("ro.build.version.sdk", value) == 2 && !strcmp(value, "35"));
-    assert(get("unknown", value) == 0 && !*value);
+    assert(get("ro.build.version.release", value) == 2 && !strcmp(value, "15"));
+#if defined(__aarch64__)
+    constexpr auto abi = "arm64-v8a", device = "Linux aarch64";
+#else
+    constexpr auto abi = "x86_64", device = "Linux x86_64";
+#endif
+    for (auto key : {"ro.product.cpu.abi", "ro.product.cpu.abilist", "ro.product.cpu.abilist64"})
+        assert(get(key, value) == int(std::strlen(abi)) && !strcmp(value, abi));
+    for (auto key : {"ro.product.model", "ro.product.device"})
+        assert(get(key, value) == int(std::strlen(device)) && !strcmp(value, device));
+    for (auto key : {"ro.product.brand", "ro.product.manufacturer", "ro.product.name"})
+        assert(get(key, value) == 5 && !strcmp(value, "Stain"));
+    for (auto key : {"ro.product.", "ro.productname", "ro.product.abilist", "unknown"}) {
+        value[0] = 'x';
+        assert(get(key, value) == 0 && !*value);
+    }
     uint64_t mask[2] = {0, 123};
     assert(lookup<int(uint64_t*)>("sigfillset")(mask) == 0 && mask[0] == UINT64_MAX);
     assert(lookup<int(uint64_t*)>("sigemptyset")(mask) == 0 && mask[0] == 0);
     assert(lookup<int(int, const uint64_t*, uint64_t*)>("pthread_sigmask")(SIG_SETMASK, nullptr, mask) == 0);
     assert(mask[1] == 123);
+    checked_strchr_test();
     sync_test();
     deadline_test();
     stdio_test();

@@ -1,6 +1,6 @@
 # Linux ARM64 and Fedora Asahi Remix
 
-Stain 0.6.0 ARM64 build 1 targets Linux on 64-bit Arm with 4 KiB or 16 KiB
+Stain 0.7.0 ARM64 build 1 targets Linux on 64-bit Arm with 4 KiB or 16 KiB
 pages. **Experimental.** The x86-64 and ARM64 downloads are separate.
 This is a cross-build. We have not verified gameplay on Apple Silicon.
 
@@ -12,7 +12,7 @@ Keep the default Wayland session and the distribution's graphics drivers.
 [Asahi uses 16 KiB pages](https://asahilinux.org/docs/sw/broken-software/).
 There is no need to change kernels.
 
-Get one package from [ARM64 build 1](https://github.com/gpt4omni/Stain/releases/tag/v0.6.0-arm64.1).
+Get one package from [ARM64 build 1](https://github.com/gpt4omni/Stain/releases/tag/v0.7.0-arm64.1).
 The system check prints the architecture and page size, asks the system
 loader to resolve the player's libraries and checks Python and GTK. It
 leaves Roblox closed and can run before the first download. For more
@@ -21,10 +21,10 @@ details, run the same package with `diagnostics --json`.
 ### AppImage
 
 ```sh
-chmod +x Stain-0.6.0-aarch64.AppImage
-./Stain-0.6.0-aarch64.AppImage doctor --system
-./Stain-0.6.0-aarch64.AppImage --install-desktop
-./Stain-0.6.0-aarch64.AppImage
+chmod +x Stain-0.7.0-aarch64.AppImage
+./Stain-0.7.0-aarch64.AppImage doctor --system
+./Stain-0.7.0-aarch64.AppImage --install-desktop
+./Stain-0.7.0-aarch64.AppImage
 ```
 
 ### Archive without FUSE
@@ -33,8 +33,8 @@ If the AppImage cannot mount, use the archive instead. Keep the extracted
 directory together and start it through `AppRun`.
 
 ```sh
-tar -xzf Stain-0.6.0-aarch64.tar.gz
-cd Stain-0.6.0-aarch64
+tar -xzf Stain-0.7.0-aarch64.tar.gz
+cd Stain-0.7.0-aarch64
 ./AppRun doctor --system
 ./AppRun --install-desktop
 ./AppRun
@@ -51,6 +51,23 @@ timestamp live in `packages-arm64` and `last-check-arm64`. Existing launcher
 preferences and player profiles stay in place. For a manual import, use a
 universal APK or supply the ARM64 split with the matching base, for example
 `./AppRun import base.apk split_config.arm64_v8a.apk`.
+
+## Updating Stain
+
+The AppImage launcher checks for Stain updates once a day. Open **Stain
+updates** to turn **Install automatically** on or off. The updater needs
+`gpgv` or `gpgv2` to verify releases. You can check without installing an
+update, then install it with the player closed.
+
+```sh
+./Stain-0.7.0-aarch64.AppImage update --check
+./Stain-0.7.0-aarch64.AppImage update
+```
+
+Reopen the launcher after installing. For the tar.gz archive, download
+the new archive, extract it in a new directory and run
+`./AppRun --install-desktop` there if you use the shortcut.
+The `sync` command updates the Android player separately.
 
 ## Display and input
 

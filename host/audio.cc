@@ -67,7 +67,7 @@ extern const SLAndroidConfigurationItf_ config_methods;
 
 struct Buffer {
     const uint8_t* bytes;
-    U remaining;
+    U frames;
 };
 
 struct Object {
@@ -100,41 +100,56 @@ struct Object {
     void* context = nullptr;
 };
 
-// SDL serializes the pull callback with this recursive lock. A callback can
-// enqueue another buffer immediately, without a second mutex or worker thread.
+// SDL holds the stream lock throughout pull. A synchronous refill on
+// that thread can use the same player's queue without reentering SDL's
+// recursive lock. Other players and other threads must still lock.
+struct Refill {
+    static inline thread_local Object* active = nullptr;
+    Object* previous = active;
+    explicit Refill(Object& o) { active = &o; }
+    ~Refill() { active = previous; }
+};
+
 struct Lock {
     SDL_AudioStream* stream;
-    explicit Lock(Object& o) : stream(o.stream) { SDL_LockAudioStream(stream); }
-    ~Lock() { SDL_UnlockAudioStream(stream); }
+    explicit Lock(Object& o) : stream(Refill::active == &o ? nullptr : o.stream) {
+        if (stream) SDL_LockAudioStream(stream);
+    }
+    ~Lock() { if (stream) SDL_UnlockAudioStream(stream); }
 };
 
 void pull(void* userdata, SDL_AudioStream* stream, int needed, int) {
     auto& o = *static_cast<Object*>(userdata);
     if (o.state != SL_PLAYSTATE_PLAYING || !o.count || needed <= 0) return;
-    U remaining = U(needed);
+    // Enqueue already requires whole frames. Round the SDL request once
+    // even when it spans many buffers and immediate callback refills.
+    U remaining = U(needed) / o.frame_bytes;
     // SDL's request excludes the input it holds back for resampling.
     // Supply that lookahead once per clip to avoid a short first pull.
     if (o.prime) {
         SDL_AudioSpec output{};
         if (SDL_GetAudioStreamFormat(stream, nullptr, &output) && output.freq != o.spec.freq)
-            remaining += stain::audio::resampler_frames * o.frame_bytes;
+            remaining += stain::audio::resampler_frames;
         o.prime = false;
     }
     do {
         Buffer& b = o.ring[o.head];
-        U n = std::min(b.remaining, remaining);
-        n -= n % o.frame_bytes;
-        if (!n || !SDL_PutAudioStreamData(stream, b.bytes, int(n))) return;
-        remaining -= n;
-        o.frames += n / o.frame_bytes;
-        b.bytes += n;
-        b.remaining -= n;
-        if (b.remaining) continue;
-        o.head = (o.head + 1) % o.capacity;
+        const U frames = std::min(b.frames, remaining);
+        const U bytes = frames * o.frame_bytes;
+        if (!frames || !SDL_PutAudioStreamData(stream, b.bytes, int(bytes))) return;
+        remaining -= frames;
+        o.frames += frames;
+        b.bytes += bytes;
+        b.frames -= frames;
+        if (b.frames) continue;
+        if (++o.head == o.capacity) o.head = 0;
         --o.count;
         ++o.completed;
-        if (o.callback) o.callback(&o.queue.methods, o.context);
-        else if (o.simple_callback) o.simple_callback(&o.simple.methods, o.context);
+        if (o.callback || o.simple_callback) {
+            Refill refill(o);
+            if (o.callback) o.callback(&o.queue.methods, o.context);
+            else o.simple_callback(&o.simple.methods, o.context);
+        }
         // SDL holds back the last input frames for resampling. Release
         // them only if the callback didn't refill the queue.
         if (!o.count) {
@@ -147,9 +162,12 @@ void pull(void* userdata, SDL_AudioStream* stream, int needed, int) {
 template<class Handle> SLresult enqueue(Handle self, const void* data, U size) {
     Object& o = get(self);
     if (!data || !size || size % o.frame_bytes) return invalid;
+    const U frames = size / o.frame_bytes;
     Lock lock(o);
     if (o.count == o.capacity) return SL_RESULT_BUFFER_INSUFFICIENT;
-    o.ring[(o.head + o.count) % o.capacity] = {static_cast<const uint8_t*>(data), size};
+    U tail = o.head + o.count;
+    if (tail >= o.capacity) tail -= o.capacity;
+    o.ring[tail] = {static_cast<const uint8_t*>(data), frames};
     ++o.count;
     return ok;
 }

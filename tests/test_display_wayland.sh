@@ -5,10 +5,14 @@ display=${1:-"$(dirname "$0")/../build/standalone/display"}
 [[ -x "$display" ]] || { echo "Missing display test executable: $display" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -r -- "$tmp"' EXIT
+machine=$(uname -m)
 run_case() {
     local scale=$1 resolution=${2:-} density=${3:-1}
     local output_scale=$density
-    if [[ "$resolution" == logical ]]; then output_scale=1; fi
+    case "$machine:$resolution" in
+        *:native) ;;
+        *:logical|aarch64:*|arm64:*) output_scale=1 ;;
+    esac
     local -a client=("$display" --egl --expect-scale "$scale" --expect-output-scale "$output_scale")
     if [[ "$resolution" == *x* ]]; then
         client=(env WAYLAND_DEBUG=client "${client[@]}" --expect-resolution
@@ -57,6 +61,7 @@ run_case() {
 }
 
 for scale in 100 75 50 25; do run_case "$scale"; done
+run_case 100 "" 2
 run_case 75 logical 2
 run_case 75 native 2
 run_case 100 640x360  # Initial buffer and window match, then diverge.

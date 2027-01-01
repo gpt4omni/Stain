@@ -61,11 +61,29 @@ void check_interval(json_object* report, uint64_t presents, uint64_t total) {
     assert(number(report, "user_ms") >= 0 && number(report, "system_ms") >= 0);
     if (field(report, "machine_busy_ms")) assert(number(report, "machine_busy_ms") >= 0);
     assert(number(report, "ui_user_ms") >= 0 && number(report, "ui_system_ms") >= 0);
+    assert(json_object_is_type(field(report, "ui_involuntary_cs"), json_type_int));
+    assert(number(report, "ui_involuntary_cs") >= 0);
+    if (sched_getscheduler(0) == SCHED_OTHER) {
+        assert(json_object_is_type(field(report, "ui_policy"), json_type_string));
+        assert(std::string(json_object_get_string(field(report, "ui_policy"))) == "other");
+        assert(number(report, "ui_priority") == 0);
+    }
     assert(number(report, "voluntary_cs") >= 0 && number(report, "involuntary_cs") >= 0);
     if (field(report, "rss_mib")) {
         auto rss = number(report, "rss_mib");
         assert(rss > 0 && number(report, "peak_rss_mib") >= rss);
     }
+    double parts = 0;
+    unsigned present = 0;
+    for (const auto key : {"rss_anon_mib", "rss_file_mib", "rss_shmem_mib"}) {
+        if (!field(report, key)) continue;
+        auto mib = number(report, key);
+        assert(mib >= 0);
+        parts += mib;
+        ++present;
+    }
+    if (present == 3 && field(report, "rss_mib"))
+        assert(std::abs(parts - number(report, "rss_mib")) < .000003);
     // No renderer was started in this process.
     assert(!field(report, "gpu_busy_pct") && !field(report, "gpu_busy_source"));
     assert(json_object_object_length(field(report, "stages")) == int(Stage::Count));
@@ -106,6 +124,7 @@ int main() {
     std::ifstream file(path);
     auto first = row(file);
     check_interval(first.get(), 0, 0);
+    assert(!field(first.get(), "present_on_ui"));
     assert(!field(first.get(), "present_policy") && !field(first.get(), "present_priority"));
     assert(!field(first.get(), "display_backend"));
     assert(!field(first.get(), "applied_scale_pct"));
@@ -133,6 +152,10 @@ int main() {
         });
     }
     for (auto& worker : workers) worker.join();
+    // Merge UI and worker samples of the same stage. The maximum
+    // comes from the UI here and from the worker in the next batch.
+    record(Stage::Present, 17);
+    add(Stage::Mapped, 5);
     record(Stage::FenceWait, 57);
     { Scope tick(Stage::Tick); }
     for (int i = 0; i < 128; ++i) {
@@ -143,11 +166,16 @@ int main() {
     { Scope finite_poll(poll_stage(5, true)); }
     for (int us = 100000; us > 0; us -= 1000) interval(us);
     buffer_mismatch();
-    assert(cut(true));
-    // An interval collected during publication belongs to the next batch.
+    {
+        Scope across_cut(Stage::Load);
+        assert(cut(true));
+    }
+    // UI and worker samples arriving before publication stay in the next batch.
+    record(Stage::Join, 11);
+    add(Stage::AssetMiss, 3);
     interval(1234);
-    // Worker records after the cut must stay with the next frame batch.
     std::thread([] {
+        assert(!cut(true)); // A worker cannot rotate the UI thread's batch.
         record(Stage::Join, 73);
         add(Stage::AssetMiss, 7);
         for (unsigned i = 0; i < 65; ++i) {
@@ -165,6 +193,8 @@ int main() {
     auto game = row(file);
     assert(std::string(json_object_get_string(field(game.get(), "display_backend"))) == "wayland");
     check_interval(game.get(), 101, 101);
+    assert(json_object_is_type(field(game.get(), "present_on_ui"), json_type_boolean));
+    assert(json_object_get_boolean(field(game.get(), "present_on_ui")));
     if (sched_getscheduler(0) == SCHED_OTHER) {
         assert(json_object_is_type(field(game.get(), "present_policy"), json_type_string));
         assert(std::string(json_object_get_string(field(game.get(), "present_policy"))) == "other");
@@ -185,8 +215,9 @@ int main() {
     stages = field(game.get(), "stages");
     assert(number(field(stages, "fence_wait"), "ns") == 57);
     auto present = field(stages, "present");
-    assert(number(present, "count") == 400 && number(present, "ns") == 1000 && number(present, "max_ns") == 4);
-    assert(number(field(stages, "mapped"), "units") == 6400);
+    assert(number(present, "count") == 401 && number(present, "ns") == 1017 && number(present, "max_ns") == 17);
+    assert(number(field(stages, "mapped"), "units") == 6405);
+    assert(!number(field(stages, "load"), "count"));
     assert(number(field(stages, "tick"), "count") == 1);
     assert(!number(field(stages, "join"), "count"));
     assert(!number(field(stages, "asset_miss"), "units"));
@@ -210,8 +241,10 @@ int main() {
     check_tail(next.get(), 1234, 0);
     stages = field(next.get(), "stages");
     assert(!number(field(stages, "present"), "count") && !number(field(stages, "mapped"), "units"));
-    assert(number(field(stages, "join"), "count") == 1 && number(field(stages, "join"), "ns") == 73);
-    assert(number(field(stages, "asset_miss"), "units") == 7);
+    auto join = field(stages, "join");
+    assert(number(join, "count") == 2 && number(join, "ns") == 84 && number(join, "max_ns") == 73);
+    assert(number(field(stages, "asset_miss"), "units") == 10);
+    assert(number(field(stages, "load"), "count") == 1);
     poll = field(stages, "poll");
     assert(number(poll, "count") == 65 && number(poll, "timed_count") == 2);
     assert(!number(field(stages, "fence_wait"), "count"));
@@ -224,6 +257,9 @@ int main() {
     publish(snapshot);
     auto overflow = row(file);
     check_interval(overflow.get(), 9000, 9102);
+    // The first gameplay batch's buffer is back in use.
+    stages = field(overflow.get(), "stages");
+    assert(!number(field(stages, "present"), "count") && !number(field(stages, "mapped"), "units"));
     assert(number(overflow.get(), "frame_count") == 8192);
     assert(number(overflow.get(), "frame_overflow") == 808);
     assert(number(overflow.get(), "max_ms") == 1000);
@@ -261,17 +297,21 @@ int main() {
     check_tail(tail.get(), uint64_t{UINT32_MAX} + 100001, 2);
 
     auto first_end = std::chrono::steady_clock::now();
-    interval(300, first_end);
+    // The worker's sample must survive a second gap on the publishing thread.
+    std::thread([=] { interval(300, first_end); }).join();
     snapshot.last_present = std::chrono::steady_clock::now();
     interval(300, snapshot.last_present);
     snapshot.total_frames += 2;
     assert(cut(true));
     publish(snapshot);
     auto tied = row(file);
+    assert(json_object_is_type(field(tied.get(), "present_on_ui"), json_type_boolean));
+    assert(!json_object_get_boolean(field(tied.get(), "present_on_ui")));
     assert(number(tied.get(), "max_frame_end_ms") <= number(tied.get(), "elapsed_ms"));
     assert(cut(true));
     publish(snapshot);
     auto empty = row(file);
+    assert(!field(empty.get(), "present_on_ui"));
     assert(!field(empty.get(), "present_policy") && !field(empty.get(), "present_priority"));
     assert(!field(empty.get(), "max_frame_end_ms") && number(empty.get(), "present_age_ms") >= 0);
     check_budget(empty.get(), 0, 0, 0);

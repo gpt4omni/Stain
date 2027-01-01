@@ -68,6 +68,17 @@ class Analysis(unittest.TestCase):
         self.assertNotIn("Gameplay RSS", self.output(old))
         self.assertNotIn("Game RSS MiB", self.output(old, a))
 
+    def test_gameplay_rss_components_share_a_sample_window(self):
+        row = sample(rss_anon_mib=180, rss_file_mib=50, rss_shmem_mib=0)
+        path = self.save("split.jsonl", sample(), row, dict(row, rss_anon_mib=200, rss_mib=250))
+        self.assertEqual(analyze.read(path).median_rss_parts, (190, 50, 0))
+        self.assertIn("190.0 MiB anonymous   50.0 MiB file-backed   0.0 MiB shared memory", self.output(path))
+        partial = self.save("partial.jsonl", sample(), row, dict(row, rss_file_mib=None))
+        self.assertIsNone(analyze.read(partial).median_rss_parts)
+        self.assertNotIn("MiB anonymous", self.output(partial))
+        with self.assertRaises(ValueError):
+            analyze.read(self.save("bad.jsonl", sample(), dict(row, rss_anon_mib=-1)))
+
     def test_process_high_water_is_distinct_from_sampled_peaks(self):
         menu = sample(False, rss_mib=1800, peak_rss_mib=2100)
         shutdown = sample(rss_mib=None, peak_rss_mib=2500,
@@ -117,6 +128,10 @@ class Analysis(unittest.TestCase):
         self.assertIn("without presents total 2.50 s", output)
         self.assertRegex(output, r">100 ms gaps/min.*-100\.0%")
         self.assertNotIn("Median 1% low FPS", output)
+        self.assertNotIn("Median p99 ms", output)
+        self.assertNotIn("Median p99 ms", self.output(clean, path))
+        self.assertIn("Median p99 ms", self.output(clean, clean))
+        self.assertIn("Median interval percentiles", output)
         line = next(s for s in self.output(clean, path).splitlines() if s.startswith(">100 ms gaps/min"))
         self.assertTrue(line.endswith("0.000 →    36.000"))
 
@@ -160,6 +175,72 @@ class Analysis(unittest.TestCase):
         self.assertIn("Sampled rows", self.output(file))
         self.assertNotIn("Main thread", self.output(file))
 
+    def test_process_cpu_per_frame_uses_all_gameplay_cpu_and_successful_presents(self):
+        # Some presents lack measured gaps. A pause still consumes process
+        # CPU, and parallel work can exceed the duration of a checkpoint.
+        first = sample(interval_ms=500, presents=100, frame_count=75, user_ms=950, system_ms=50)
+        pause = timing([], interval_ms=2000, user_ms=60, system_ms=40)
+        last = sample(interval_ms=1500, presents=300, frame_count=295, frame_overflow=2,
+                      user_ms=2400, system_ms=500)
+        join = sample(user_ms=5000, stages={"join": {"count": 1, "ns": 1, "max_ns": 1, "units": 0}})
+        path = self.save("1.jsonl", sample(False), sample(), first, pause, join, last, sample(False))
+        run = analyze.read(path)
+        self.assertEqual(run.cpu, 4000)
+        self.assertEqual(run.cpu_ms_per_frame, 10)
+        output = self.output(path)
+        self.assertIn("Gameplay CPU   4.000 s across all threads (3.410 s user, 0.590 s system)", output)
+        self.assertIn("10.000 CPU ms/frame", output)
+        self.assertIn("without presents total 2.00 s (50.0% of gameplay)", output)
+        self.assertIn("and account for 0.100 s of gameplay CPU", output)
+        other = self.save("2.jsonl", sample(), sample())
+        self.assertRegex(self.output(path, other), r"CPU ms/frame +10\.000 → +5\.000 +-50\.0%")
+
+    def test_cpu_per_frame_distinguishes_no_frames_from_measured_zero_cpu(self):
+        empty = self.save("1.jsonl", sample(), timing([], user_ms=230, system_ms=20))
+        zero = self.save("2.jsonl", sample(), sample(user_ms=0, system_ms=0))
+        self.assertIn("Gameplay CPU   0.250 s", self.output(empty))
+        self.assertIsNone(analyze.read(empty).cpu_ms_per_frame)
+        self.assertNotIn("CPU ms/frame", self.output(empty))
+        self.assertIn("0.000 CPU ms/frame", self.output(zero))
+        self.assertNotRegex(self.output(empty, zero), r"(?m)^CPU ms/frame")
+
+    def test_unfinished_pause_includes_partial_checkpoint_but_not_shutdown_or_rejoin(self):
+        last = timing([10_000] * 100, interval_ms=1750, present_age_ms=750)
+        pause = timing([], interval_ms=1043.504, present_age_ms=1793.504)
+        stage = {"count": 1, "ns": 1, "max_ns": 1, "units": 0}
+        for end in ([], [sample(stages={"shutdown": stage}, presents=0)],
+                    [sample(stages={"join": stage}, presents=0), timing([])]):
+            with self.subTest(end=end):
+                path = self.save("1.jsonl", sample(), last, pause, *end)
+                run = analyze.read(path)
+                self.assertEqual(run.worst, 10)
+                self.assertEqual(run.over_100ms, 0)
+                self.assertIn("At least 1,793.504 ms without a present", self.output(path))
+        resumed = self.save("2.jsonl", sample(), last, pause, timing([1_800_000], present_age_ms=100))
+        self.assertEqual(analyze.read(resumed).over_100ms, 1)
+        self.assertNotIn("At least", self.output(resumed))
+
+    def test_unfinished_pause_cannot_include_time_outside_gameplay(self):
+        stale = timing([], present_age_ms=4000)
+        path = self.save("1.jsonl", stale, timing([], interval_ms=250, present_age_ms=4250))
+        self.assertIn("At least 250.000 ms without a present", self.output(path))
+        legacy = self.save("2.jsonl", sample(), sample(), timing([], interval_ms=350))
+        self.assertIn("At least 350.000 ms without a present", self.output(legacy))
+        partial = self.save("3.jsonl", sample(), sample(present_age_ms=110))
+        self.assertIn("At least 110.000 ms without a present", self.output(partial))
+
+    def test_comparison_flags_unfinished_pause_longer_than_completed_gaps(self):
+        first = self.save("1.jsonl", sample(), sample(present_age_ms=16.0001))
+        paused = self.save("2.jsonl", sample(), sample(present_age_ms=30))
+        comparison = self.output(first, paused).split("Change from first to second")[1]
+        self.assertNotIn("First run", comparison)
+        self.assertIn("Second run   Gap statistics omit an unfinished pause of at least 30.000 ms.", comparison)
+
+    def test_inconsistent_cpu_cost_denominator_or_present_age(self):
+        for bad in (sample(presents=0.5), sample(present_age_ms=-1), sample(present_age_ms=1001)):
+            with self.subTest(row=bad), self.assertRaises(ValueError):
+                analyze.read(self.save("1.jsonl", sample(), bad))
+
     def test_budget_counts_include_overflow_and_exclude_join(self):
         row = sample(fps_target=2000, frame_count=96, frame_overflow=4,
                      frames_over_target=64, frames_over_60hz=1)
@@ -175,7 +256,7 @@ class Analysis(unittest.TestCase):
         run = self.save("1.jsonl", row, row, longer)
         output = self.output(run, run)
         self.assertIn("Within budget   60 of 100 intervals (60.0000%)", output)
-        self.assertIn("Median p99 ms", output)
+        self.assertNotIn("Median p99 ms", output)
         untargeted = dict(row, fps_target=0, frames_over_target=None)
         self.assertNotIn("Within budget", self.output(self.save("2.jsonl", untargeted, untargeted)))
 
@@ -339,6 +420,35 @@ class Analysis(unittest.TestCase):
         with self.assertRaises(ValueError):
             analyze.read(invalid)
 
+    def test_main_schedule_includes_pauses_and_presenter_role_is_independent(self):
+        main = sample(ui_policy="other", ui_priority=0, ui_involuntary_cs=1,
+                      present_policy="other", present_priority=0, present_on_ui=True)
+        worker = dict(main, present_on_ui=False, ui_involuntary_cs=None)
+        pause = dict(main, interval_ms=2000, presents=0, ui_involuntary_cs=2)
+        run = self.save("1.jsonl", main, main, worker, pause)
+        text = self.output(run)
+        self.assertIn("Presenter thread samples   Main 1   Other 1", text)
+        self.assertIn("Presenter scheduling samples   SCHED_OTHER 0 × 2", text)
+        self.assertIn("Main thread scheduling samples   SCHED_OTHER 0 × 3", text)
+        self.assertIn("Main thread involuntary switches   1.0/s   3.00 s measured", text)
+        rt = self.save("2.jsonl", main, sample(ui_policy="rr", ui_priority=4, ui_involuntary_cs=0))
+        self.assertIn("Main thread scheduling samples   SCHED_RR 4 × 1", self.output(rt))
+        self.assertIn("Main thread involuntary switches   0.0/s", self.output(rt))
+        self.assertIn("Main threads used different scheduling", self.output(run, rt))
+        self.assertNotIn("Main threads used different scheduling", self.output(run, run))
+
+    def test_main_scheduling_ignores_missing_or_unrecognized_samples(self):
+        path = self.save("1.jsonl", sample(), sample(),
+                         sample(ui_policy="fifo", ui_priority=True, present_on_ui=0),
+                         sample(ui_policy="unknown", ui_priority=0, present_on_ui=None))
+        text = self.output(path)
+        self.assertNotIn("Main thread scheduling samples", text)
+        self.assertNotIn("Presenter thread samples", text)
+        self.assertNotIn("Main thread involuntary switches", text)
+        for invalid in (-1, False, 1.5):
+            with self.assertRaises(ValueError):
+                analyze.read(self.save("2.jsonl", sample(), sample(ui_involuntary_cs=invalid)))
+
     def test_missing_or_duplicate_checkpoints_cannot_hide_idle_time(self):
         start = sample(elapsed_ms=1250.001, total_frames=350)
         stall = sample(elapsed_ms=2250, total_frames=350, presents=0)
@@ -375,7 +485,7 @@ class Analysis(unittest.TestCase):
         legacy = self.save("3.jsonl", sample(), sample())
         warnings = self.output(legacy, legacy)
         for text in ("Frame targets differ", "Requested scales differ", "Graphics APIs differ",
-                     "Display backends differ"):
+                     "Display backends differ", "Window dimensions or applied scales differ"):
             self.assertIn(text, warnings)
 
     def test_resize_between_same_size_samples(self):

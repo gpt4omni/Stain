@@ -1,5 +1,6 @@
 #include "loader.h"
 
+#include <fcntl.h>
 #include <gelf.h>
 #include <mcpelauncher/linker.h>
 
@@ -10,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <utility>
 
 namespace {
 // The Android linker runs guest code directly, so match the compiler target.
@@ -134,13 +134,17 @@ Libraries imports(Elf* elf, Resolver resolve, Libraries libraries) {
         // separate from the host's glibc handles.
         if (std::string_view(lib) == "libdl.so") continue;
         auto& exports = libraries[lib];
-        std::string key(name);
-        if (exports.contains(key)) continue;
+        auto [entry, inserted] = exports.try_emplace(name, nullptr);
+        if (!inserted) continue;
         void* addr = resolve ? resolve(lib, name) : nullptr;
         if (!addr) addr = ::dlsym(RTLD_DEFAULT, name);
         if (addr) {
-            exports.emplace(std::move(key), addr);
-        } else if (GELF_ST_BIND(sym.st_info) != STB_WEAK) {
+            entry->second = addr;
+            continue;
+        }
+        // An unresolved weak symbol must not mask a required import later.
+        exports.erase(entry);
+        if (GELF_ST_BIND(sym.st_info) != STB_WEAK) {
             std::fprintf(stderr, "stain: unresolved import %s (%s)\n", name, lib);
             missing = true;
         }
@@ -167,8 +171,13 @@ void* stain_load(const char* absolute_so, Resolver resolve) {
             std::perror(absolute_so);
             return nullptr;
         }
+        // The import scan only needs a few ELF sections. Read those directly
+        // so a cold mmap fault doesn't pull in megabytes of unrelated code.
+        // This hint only affects the parser's descriptor, closed before dlopen.
+        int fd = fileno(file.get());
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
         std::unique_ptr<Elf, decltype(&elf_end)> elf(
-            elf_begin(fileno(file.get()), ELF_C_READ_MMAP, nullptr), elf_end);
+            elf_begin(fd, ELF_C_READ, nullptr), elf_end);
         state.libraries = imports(elf.get(), resolve, state.libraries);
         // All names are owned now. Drop the parser view before dlopen maps the client.
         elf.reset();

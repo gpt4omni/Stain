@@ -13,32 +13,40 @@
 #include <utility>
 
 namespace {
-// Keep cursor steps and UTF-16 conversion in agreement. Some SDL versions
+// Validate and count UTF-16 code units together. Some SDL versions
 // reject valid supplementary characters in SDL_StepUTF8.
-bool valid_utf8(const char* text, size_t size) {
+int utf16_length(const char* text, size_t size) {
+    int units = 0;
     auto p = reinterpret_cast<const unsigned char*>(text);
     auto end = p + size;
     while (p != end) {
         auto lead = *p++;
+        ++units;
         if (lead < 0x80) continue;
-        if (lead < 0xc2 || lead > 0xf4) return false;
+        if (lead < 0xc2 || lead > 0xf4) return -1;
         int extra = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
-        if (end - p < extra) return false;
+        if (end - p < extra) return -1;
         // Exclude overlong sequences, surrogate halves, and values past U+10FFFF.
         if ((lead == 0xe0 && *p < 0xa0) || (lead == 0xed && *p >= 0xa0) ||
             (lead == 0xf0 && *p < 0x90) || (lead == 0xf4 && *p >= 0x90))
-            return false;
+            return -1;
+        units += extra == 3;
         while (extra--)
-            if ((*p++ & 0xc0) != 0x80) return false;
+            if ((*p++ & 0xc0) != 0x80) return -1;
     }
-    return true;
+    return units;
 }
+
+// SDL moves by UTF-8 bytes, Android counts UTF-16 units. Keep both
+// offsets together so a single key never has to recount the prefix.
+struct Offset {
+    int byte{}, units{};
+};
 
 struct Editor {
     static constexpr int limit = 8192;
     char bytes[limit + 1]{};
-    int end = 0;
-    int cursor = 0;
+    Offset end, cursor;
     jlong id = 0;
     bool all = false;
     std::atomic<bool> active{};
@@ -47,55 +55,71 @@ struct Editor {
     bool replace_only = false;
     StainTextBox box;
 
-    void reset() {
+    void reset(bool focused = false) {
+        // Keep focus continuously published when switching fields. Keys
+        // arriving during setup will wait for the new text under guard.
+        active = focused;
         explicit_bzero(bytes, sizeof(bytes));
-        end = cursor = 0;
+        end = cursor = {};
         all = false;
         // A blur and a new focus can arrive between two SDL ticks.
         cancel_composition |= composing;
-        active = composing = replace_only = false;
+        composing = replace_only = false;
         id = 0;
         box = {};
     }
 
-    int step(int pos, int sign) const {
+    Offset step(Offset pos, int sign) const {
+        int next = pos.byte;
         do {
-            pos += sign;
-        } while (pos > 0 && pos < end && (bytes[pos] & 0xc0) == 0x80);
-        return std::clamp(pos, 0, end);
+            next += sign;
+        } while (next > 0 && next < end.byte && (bytes[next] & 0xc0) == 0x80);
+        if (next < 0 || next > end.byte) return pos;
+        // Only four-byte scalars occupy two UTF-16 code units.
+        return {next, pos.units + sign * (std::abs(next - pos.byte) == 4 ? 2 : 1)};
     }
-    void erase(int from, int to) {
+    void erase(Offset from, Offset to) {
         if (replace_only && !all) return;
-        std::memmove(bytes + from, bytes + to, end - to);
-        explicit_bzero(bytes + end - (to - from), to - from);
-        end -= to - from;
+        std::memmove(bytes + from.byte, bytes + to.byte, end.byte - to.byte);
+        end.byte -= to.byte - from.byte;
+        end.units -= to.units - from.units;
+        explicit_bzero(bytes + end.byte, to.byte - from.byte);
         cursor = from;
         all = replace_only = false;
     }
     bool insert(const char* input) {
         if (replace_only && !all) return false;
         int n = strnlen(input, limit + 1);
-        if (!n || n > limit - (all ? 0 : end) || !valid_utf8(input, n)) return false;
-        if (all) erase(0, end);
-        std::memmove(bytes + cursor + n, bytes + cursor, end - cursor);
-        std::memcpy(bytes + cursor, input, n);
-        cursor += n;
-        end += n;
+        if (!n || n > limit - (all ? 0 : end.byte)) return false;
+        int units = utf16_length(input, n);
+        if (units < 0) return false;
+        if (all) erase({}, end);
+        std::memmove(bytes + cursor.byte + n, bytes + cursor.byte, end.byte - cursor.byte);
+        std::memcpy(bytes + cursor.byte, input, n);
+        cursor.byte += n;
+        cursor.units += units;
+        end.byte += n;
+        end.units += units;
         return true;
     }
 };
 std::atomic<bool> dirty{};
 std::mutex guard;
 Editor editor;
+
+void mark_dirty() {
+    // Presentation takes the editor snapshot under guard. Raising
+    // the redraw flag does not need a sequentially consistent exchange.
+    dirty.store(true, std::memory_order_release);
+}
 } // namespace
 void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial, StainTextBox box) {
     std::lock_guard lock(guard);
-    editor.reset();
-    dirty.store(true);
+    editor.reset(true);
+    mark_dirty();
     // IDs are opaque, including zero.
     editor.id = id;
     editor.box = box;
-    editor.active = true;
     if (!initial) return;
     int n = std::min(env->GetArrayLength(initial), editor.limit + 1);
     if (n <= 0) return;
@@ -103,12 +127,13 @@ void stain_ime_focus(JNIEnv* env, jlong id, jbyteArray initial, StainTextBox box
     int length = strnlen(editor.bytes, n);
     // Never publish an empty or partial value in place of an initial
     // string we cannot represent. Ctrl+A still allows explicit replacement.
-    if (length > editor.limit || !valid_utf8(editor.bytes, length)) {
+    int units = length > editor.limit ? -1 : utf16_length(editor.bytes, length);
+    if (units < 0) {
         explicit_bzero(editor.bytes, n);
         editor.replace_only = true;
         return;
     }
-    editor.end = editor.cursor = length;
+    editor.end = editor.cursor = {length, units};
     // Insert relies on a zero-filled tail. Discard bytes after the
     // terminator so the next edit cannot bring them back.
     if (length < n) explicit_bzero(editor.bytes + length, n - length);
@@ -121,13 +146,13 @@ bool stain_ime_active() {
 void stain_ime_blur() {
     std::lock_guard lock(guard);
     editor.reset();
-    dirty.store(true);
+    mark_dirty();
 }
 
 bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit edit) {
     if (event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
         event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || event.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
-        dirty.store(true);
+        mark_dirty();
         return false;
     }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED ||
@@ -139,6 +164,9 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
     if (!edit || (event.type != SDL_EVENT_TEXT_INPUT && event.type != SDL_EVENT_TEXT_EDITING &&
                   event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_KEY_UP))
         return false;
+    // Gameplay keys normally have no editor. A worker may blur an
+    // active field while we wait, so check again under the lock.
+    if (!editor.active) return false;
     std::unique_lock lock(guard);
     auto& e = editor;
     if (!e.active) return false;
@@ -151,7 +179,7 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
     // The optional unplaced indicator may have gained a new surface or
     // been enabled since the last event. A placed line only needs a paint
     // when the text, selection, cursor or layout actually changes.
-    if (e.box.width <= 0) dirty.store(true);
+    if (e.box.width <= 0) mark_dirty();
     bool submit = false;
     if (event.type == SDL_EVENT_TEXT_INPUT) {
         if (!event.text.text) return true;
@@ -164,29 +192,29 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
         const auto& key = event.key;
         if ((key.mod & SDL_KMOD_CTRL) && !(key.mod & (SDL_KMOD_ALT | SDL_KMOD_MODE | SDL_KMOD_GUI)) &&
             (key.key == SDLK_A || (key.key == SDLK_UNKNOWN && key.scancode == SDL_SCANCODE_A))) {
-            if (!e.all && (e.replace_only || e.end != 0)) {
+            if (!e.all && (e.replace_only || e.end.byte != 0)) {
                 e.all = true;
-                dirty.store(true);
+                mark_dirty();
             }
             return true;
         }
-        const int cursor = e.cursor, end = e.end;
+        const int cursor = e.cursor.byte, end = e.end.byte;
         const bool selected = e.all;
         switch (key.scancode) {
             case SDL_SCANCODE_BACKSPACE:
                 if (e.all)
-                    e.erase(0, e.end);
+                    e.erase({}, e.end);
                 else
                     e.erase(e.step(e.cursor, -1), e.cursor);
                 break;
             case SDL_SCANCODE_DELETE:
                 if (e.all)
-                    e.erase(0, e.end);
+                    e.erase({}, e.end);
                 else
                     e.erase(e.cursor, e.step(e.cursor, 1));
                 break;
             case SDL_SCANCODE_LEFT:
-                e.cursor = e.all ? 0 : e.step(e.cursor, -1);
+                e.cursor = e.all ? Offset{} : e.step(e.cursor, -1);
                 e.all = false;
                 break;
             case SDL_SCANCODE_RIGHT:
@@ -194,7 +222,7 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
                 e.all = false;
                 break;
             case SDL_SCANCODE_HOME:
-                e.cursor = 0;
+                e.cursor = {};
                 e.all = false;
                 break;
             case SDL_SCANCODE_END:
@@ -203,7 +231,7 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
                 break;
             case SDL_SCANCODE_ESCAPE:
                 e.reset();
-                dirty.store(true);
+                mark_dirty();
                 return false;
             case SDL_SCANCODE_RETURN:
             case SDL_SCANCODE_KP_ENTER:
@@ -213,19 +241,12 @@ bool stain_ime_event(const SDL_Event& event, JNIEnv* env, jclass cls, StainEdit 
             default:
                 return true;
         }
-        if (!submit && cursor == e.cursor && end == e.end && selected == e.all) return true;
+        if (!submit && cursor == e.cursor.byte && end == e.end.byte && selected == e.all) return true;
     }
-    dirty.store(true);
+    mark_dirty();
     if (e.replace_only) return true;
     const auto id = e.id;
-    // SDL uses UTF-8 byte positions. Android cursors count UTF-16 code units.
-    int position = 0;
-    // Validated UTF-8 has one lead byte per scalar. Supplementary
-    // scalars occupy an additional UTF-16 code unit.
-    for (int i = 0; i < e.cursor; ++i) {
-        const auto c = static_cast<unsigned char>(e.bytes[i]);
-        position += ((c & 0xc0) != 0x80) + (c >= 0xf0);
-    }
+    const int position = e.cursor.units;
     auto value = env->NewStringUTF(e.bytes);
     // A hide callback can arrive after the next batch of gameplay keys.
     // Release this field under the lock, before the callback can focus another.
@@ -410,13 +431,13 @@ void stain_ime_present(bool focused) {
         state.selected = editor.all;
         line.box = editor.box;
         if (line.box.plain) {
-            line.value.assign(editor.bytes, editor.end);
-            line.cursor = editor.cursor;
+            line.value.assign(editor.bytes, editor.end.byte);
+            line.cursor = editor.cursor.byte;
         } else {
             // Never copy an unknown field or credential out of the editor.
             const int visible = line.box.width > 0 ? 128 : 16;
-            for (int i = 0; i < editor.end && state.dots < visible; i = editor.step(i, 1)) {
-                if (i < editor.cursor) ++state.caret;
+            for (Offset i{}; i.byte < editor.end.byte && state.dots < visible; i = editor.step(i, 1)) {
+                if (i.byte < editor.cursor.byte) ++state.caret;
                 ++state.dots;
             }
             if (line.box.width > 0) {

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Stain VERSION 0.6.0 LANGUAGES C CXX)
+project(Stain VERSION 0.7.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -25,11 +25,12 @@ include(host/linker.cmake)
 target_compile_options(linker PRIVATE
     "-ffile-prefix-map=${stain_linker_SOURCE_DIR}=./_deps/stain_linker-src"
     -ffunction-sections -fdata-sections $<$<CONFIG:Release>:-Os>)
-# Optimize startup and configuration for size. Keep the frame, audio and JNI
-# paths at the normal Release optimization level.
+# Optimize startup, configuration and the optional web UI for size. Keep
+# the frame, audio and JNI paths at the normal Release optimization level.
 set_source_files_properties(
     host/activity.cc host/loader.cc host/main.cc host/preferences.cc
     host/connectivity.cc host/session.cc host/session_data.cc host/rejoin.cc
+    host/web_bus.cc host/webview.cc
     PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
 include(host/audio.cmake)
 # Keep the generated header and archive together for each target ABI.

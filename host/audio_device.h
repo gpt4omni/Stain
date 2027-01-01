@@ -54,6 +54,7 @@ private:
     std::mutex writer;
     SDL_AudioStream* stream = nullptr;
     int frame_bytes = 0, minimum = 0, maximum = 0;
+    int cached_queue = -1;
     std::atomic<int> target_bytes{0};
     PullPeriod pulls;
     sem_t ready{};

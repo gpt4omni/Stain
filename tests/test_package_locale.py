@@ -19,7 +19,7 @@ class PackageLocale(unittest.TestCase):
         self.apk = Path(root) / "Téléchargements" / "ゲーム 1.apk"
         self.enterContext(patch.dict(os.environ, clear=True, LC_ALL="C", LANG="C",
                                      ANDROID_HOME=root, JAVA_HOME=root, CLASSPATH="untrusted"))
-        self.run = self.enterContext(patch.object(pkg.subprocess, "run"))
+        self.run = self.enterContext(patch("subprocess.run"))
         self.run.return_value.returncode = 0
 
     def assert_utf8_path(self):

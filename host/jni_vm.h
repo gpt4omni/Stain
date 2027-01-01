@@ -5,13 +5,13 @@
 JavaVM* stain_vm();
 JNIEnv* stain_env();  // Attaches the calling thread.
 
-// Ordinary objects have stable identity for the host's lifetime. The name
+// Host-created objects have stable identity for the host's lifetime. The name
 // is borrowed from the object, or the represented type for a class handle.
 jobject stain_object(const char* slash_class);
 const char* stain_class(jobject object);
 
-// Snapshots, arrays, direct buffer wrappers and reflection results start
-// with a local reference. Fields and object array slots hold references
+// JNI allocations, snapshots, arrays, direct buffers and reflection results
+// start with a local reference. Fields and object array slots hold references
 // until replaced or retired. Avoid cycles as the VM has no tracing GC.
 jobject stain_local_object(const char* slash_class);
 // For uncached Java adapter results. JNI NewStringUTF remains host-owned.

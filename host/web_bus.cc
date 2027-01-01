@@ -42,10 +42,16 @@ struct Listeners {
     std::string key;
 } listeners;
 
-template<class T> T lookup(void* handle, const char* cls, const char* method) {
-    auto name = std::string("Java_") + cls + "_" + method;
-    std::replace(name.begin(), name.end(), '/', '_');
-    return reinterpret_cast<T>(stain_symbol(handle, name.c_str()));
+template<class T> T lookup(void* handle, std::string_view cls, std::string_view method) {
+    // The eight fixed class/method pairs fit on the stack. Leave room for
+    // the separator and the terminating zero in the initialized tail.
+    char name[128] = "Java_";
+    constexpr size_t prefix = sizeof("Java_") - 1;
+    if (prefix + cls.size() + 1 + method.size() >= sizeof(name)) return nullptr;
+    auto out = std::replace_copy(cls.begin(), cls.end(), name + prefix, '/', '_');
+    *out++ = '_';
+    std::copy(method.begin(), method.end(), out);
+    return reinterpret_cast<T>(stain_symbol(handle, name));
 }
 
 bool failed(JNIEnv* env) {
@@ -59,6 +65,13 @@ bool failed(JNIEnv* env) {
 std::string utf8(JNIEnv* env, jstring value, int limit) {
     auto length = value ? env->GetStringLength(value) : 0;
     if (length <= 0 || length > limit) return {};
+    // Equal byte and UTF-16 lengths imply non-NUL ASCII. Read that directly
+    // without materializing a second, wide buffer for the lifetime of value.
+    if (env->GetStringUTFLength(value) == length) {
+        std::string text(length, '\0');
+        env->GetStringUTFRegion(value, 0, length, text.data());
+        return text;
+    }
     auto chars = env->GetStringChars(value, nullptr);
     if (!chars) return {};
     glong read{}, bytes{};
@@ -206,7 +219,11 @@ bool join_server(JNIEnv* env, std::string_view selection) {
         parts.remove_prefix(item.size());
     }
     if (!seen) return false;
-    auto data = R"({"url":"roblox://experiences/start?)" + std::string(selection) + R"("})";
+    // Reserve before copying a private selection. Zero the sole buffer below.
+    constexpr std::string_view prefix = R"({"url":"roblox://experiences/start?)";
+    std::string data;
+    data.reserve(prefix.size() + selection.size() + 2);
+    data.append(prefix).append(selection).append(R"("})");
     String message(env->NewStringUTF("Linking.detectURL"), stain_release_string);
     String payload(env->NewStringUTF(data.c_str()), stain_release_string);
     explicit_bzero(data.data(), data.size());

@@ -4,7 +4,7 @@ For the quick install, see the [README](../README.md#install).
 
 For Flatpak, replace `stain` in these examples with
 `flatpak run io.github.gpt4omni.Stain`. For the AppImage, use
-`./Stain-0.6.0-x86_64.AppImage` or `./Stain-0.6.0-aarch64.AppImage`
+`./Stain-0.7.0-x86_64.AppImage` or `./Stain-0.7.0-aarch64.AppImage`
 according to your architecture.
 For a one-time Flatpak import from Downloads, grant read access for that command.
 
@@ -29,7 +29,10 @@ then open **Stain** or run `stain` in a terminal.
 
 | Command | Purpose |
 | --- | --- |
-| `stain` or `stain launcher` | Open the launch screen without starting the game or checking for updates. |
+| `stain` or `stain launcher` | Open the launch screen and check for [Stain updates](#update-stain) if enabled. |
+| `stain update --check` | Check for a signed Stain release without installing it. |
+| `stain update` | Install a newer signed Stain release on a supported native install or AppImage. |
+| `stain sync` | Check for a newer Roblox package. |
 | `stain play` | Start the player directly. |
 | `stain rejoin` | Try the [last selected public server](#rejoin-a-public-server). |
 | `stain flags list` | List the supported [FastFlag names](#fastflags) and your local overrides. |
@@ -68,7 +71,7 @@ or `smoke` in any order. Use whole numbers without leading zeros.
 For example, `stain play --fps 240 --background-fps 30 --volume 60`
 sets two frame limits and lowers Stain's volume for one session.
 
-With no valid installation, starting the player triggers a sync. After a
+With no valid Roblox installation, starting the player triggers a sync. After a
 successful sync or import, normal launches wait 24 hours before checking
 again. If an automatic update check fails, Stain can use the previous
 installation while its receipt still matches.
@@ -88,6 +91,41 @@ the player profile. Smoke tests use separate XDG directories for data,
 cache, configuration and state. The AppImage and native installations use your user permissions.
 The Flatpak keeps its own data under
 `~/.var/app/io.github.gpt4omni.Stain/data/stain`. Keep profiles and logs private.
+
+## Update Stain
+
+For a first upgrade from 0.6 or earlier, install 0.7 in the same format.
+Select the download arrow beside Minimize to see the update status.
+Updates leave your player data and launcher preferences in place.
+
+**AppImage and native Linux installs** check GitHub when you open the
+launcher. A successful check is good for 24 hours. Turn off **Install
+automatically** to check on demand with **Check and install**. The setting
+applies to both formats in the same user account. Direct launches such as
+`stain play` skip the Stain check. The Roblox package check runs separately.
+
+Stain verifies the release manifest with `gpgv` from GnuPG, then checks the
+download's size and SHA-256 digest. Keep your AppImage in a writable directory.
+An update replaces the file **at its existing path**, so the filename can
+still contain the old version. Open the download arrow to see the version
+you are running. ARM64 AppImages follow the experimental ARM64 channel.
+
+If you start playing before a download finishes, Stain can save the signed
+update for your next launch. It verifies the saved files again before
+installing. Reopen the launcher after installation. If the updater reports an
+error, close the player and run `stain update --check` or check the folder
+permissions. Native updates require a standard x86-64 `bin/install` layout,
+the installation receipt and unmodified files. Update custom builds and
+unpacked archives from their source.
+
+**Flatpak** uses its own signed repository. Choose **Check now** in the
+launcher and **Install update** when available, or use your desktop's
+software center. Desktop policy controls automatic Flatpak updates. You
+can also run this command from a terminal outside the sandbox.
+
+```sh
+flatpak update --user io.github.gpt4omni.Stain
+```
 
 ### If the first Roblox install fails
 
@@ -224,12 +262,12 @@ the 240 target as soon as the window regains focus. Background limiting is
 off by default. It can slow rendering in the background but doesn't pause
 a multiplayer game or raise an existing lower cap.
 
-At targets above 500 FPS, the avatar can stay visible in first person
-or turn transparent after zooming out. Stain briefly limits rendering
-to 240 FPS so the fade can finish. The limit lasts 0.55 seconds after
-you enter first person with the wheel or scroll vertically while the
-pointer is centered, including in Shift Lock. Each qualifying scroll
-restarts the timer. Your saved frame rate stays the same.
+At targets above 500 FPS, Stain briefly paces frames to let the avatar
+fade out in first person and become visible again on the way back out.
+This covers wheel zoom while turning with the right mouse button, Shift
+Lock and keyboard zoom with **I** and **O**. The temporary 240 FPS limit
+ends 0.55 seconds after the last qualifying zoom action. Your saved frame
+rate stays the same.
 
 The OpenGL ES fallback normally waits one display refresh per frame.
 When your target exceeds the display's reported refresh rate, Stain asks
@@ -277,8 +315,12 @@ The example requests a 960×720 game buffer. Stain keeps that size as you
 resize and stretches the image across the entire Wayland window. A square
 looks wider on a 16∶9 screen with this 4∶3 buffer. Horizontal and vertical
 pointer coordinates follow their respective axes. Choose **Native** or
-**Logical** to follow the window's aspect ratio again. Direct X11 and
-Wayland compositors without `wp_viewporter` fall back to native output.
+**Logical** to follow the window's aspect ratio again.
+
+On X11, on Wayland without `wp_viewporter`, or if the scaled surface fails
+to open, Stain uses the window's pixel size. On ARM64, Stretch keeps the
+window at logical density even during fallback. Only **Native** requests
+the display's full pixel density.
 
 To check the result, run `stain report` in a second terminal and wait for
 `sample_current` to be `true`. Compare `render_width` and `render_height`
@@ -359,6 +401,10 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
 - **Gameplay RSS** is the median resident memory reported at the end of
   complete gameplay intervals. **Peak RSS** includes the menu and loading
   screens. Both figures include shared memory and file-backed pages.
+  On supported kernels, raw checkpoints break current RSS into anonymous
+  memory (`rss_anon_mib`), file pages (`rss_file_mib`) and shared memory
+  (`rss_shmem_mib`). Anonymous memory also includes thread stacks and other
+  private mappings, so it can exceed the amount allocated on the heap.
   Compare the same scene after a similar warmup to measure changes.
 - **Game presents** shows how many frames the client submitted successfully
   through Vulkan and EGL during gameplay. The monitor can display fewer frames.
@@ -391,8 +437,15 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   measurements. **Presenter scheduling samples** shows the Linux scheduling
   policy and priority of the thread that completed the first measured frame
   interval in each reporting period. The count after × is the number of
-  observations. Compare runs with the same policy when possible.
-  These observations never change scheduling. GPU activity is optional.
+  observations. **Presenter thread samples** counts how often that first
+  interval ended on the main thread or another thread. A single sample
+  cannot establish where every frame ran. **Main thread scheduling samples**
+  records the policy at each checkpoint, including those with no frames.
+  **Main thread involuntary switches** uses only intervals with two valid
+  readings. It counts switches per second and does not measure time spent
+  waiting for the CPU. Compare runs with the same policy when possible.
+  These observations never change scheduling or record thread IDs.
+  GPU activity is optional.
   A device-wide reading includes other applications. If GPU activity is high,
   try reducing the scale and check both frame times and readability.
 - Stage timings include waits and may overlap. For example, the activity tick
@@ -405,6 +458,13 @@ stain analyze /path/to/first.jsonl /path/to/second.jsonl
   exclude zero-timeout polls. Only the core `vkWaitSemaphores` entry point
   contributes to `semaphore_wait`. `graphics_pipelines` counts calls to
   `vkCreateGraphicsPipelines`, even when one call creates several pipelines.
+- `vk_swapchain_present_mode` and `vk_swapchain_min_images` record the
+  requested base mode and minimum image count from the last successful
+  Vulkan swapchain creation at each checkpoint. Both stay null until
+  that first creation. Common mode values are 0 (immediate), 1 (mailbox),
+  2 (FIFO) and 3 (relaxed FIFO). The values persist through quiet intervals
+  and switches to EGL. They don't measure the actual image count, per-frame
+  mode changes, queue depth or display latency.
 - The `resolve` row measures time in the system address resolver. It includes
   numeric lookups and failures. Stain records only counts and timings,
   keeping host names, addresses and service names out of the profile.
@@ -431,6 +491,14 @@ local installation and recent measurements without starting Roblox or
 making a network request. Use `stain diagnostics --json` for a machine-readable
 version. Review the output before sharing it. The command does not post
 anything. Run `stain meter` or `stain profile` for fresh measurements.
+
+To compare memory use, run `stain profile --fps 240`, play the same scene
+for a minute and close the player. Run `stain diagnostics` and compare
+**median RSS** at the same render size and applied scale. A 0.7 profile
+also reports separate medians for anonymous, file-backed and shared
+memory when all three are available. These medians can come from different
+seconds. The process high-water mark in `stain analyze` includes startup
+and menus. GPU allocations may be accounted for separately by your driver.
 
 ## Optional shaders
 

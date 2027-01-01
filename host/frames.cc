@@ -47,9 +47,9 @@ struct Display {
     bool operator==(const Display&) const = default;
 };
 
-std::optional<Display> display_snapshot() {
+std::optional<Display> display_snapshot(unsigned revision) {
     Display d;
-    d.revision = stain_display_revision();
+    d.revision = revision;
     if (d.revision & 1) return {};
     auto hz = stain_display_refresh_rate();
     if (hz >= 1 && hz <= 1000000) d.hz = hz;
@@ -71,14 +71,16 @@ struct Window {
     Display display{};
 };
 
-std::atomic<uint64_t> presents{};
+// Start the per-present writes on a fresh line. The UI thread reads
+// next and checked_state on every recording tick.
+alignas(64) std::atomic<uint64_t> presents{};
 std::mutex sampling;
 uint64_t vulkan_presents{}, egl_presents{};
 Clock::time_point recording_started, previous;
 double first_present_ms{};
 StainFrameState previous_state;
-std::optional<Display> previous_display;
-uint64_t intervals;
+enum class Series { Empty, Started, Measuring };
+Series series{};
 Window other, game;
 std::string build_code;
 
@@ -102,10 +104,6 @@ struct Buffers {
     unsigned width{}, height{};
     bool operator==(const Buffers&) const = default;
 
-    void select(const Display& d) {
-        if (target != d) *this = {d};
-    }
-
     void add(unsigned w, unsigned h) {
         ++count;
         width = w;
@@ -117,6 +115,18 @@ struct Buffers {
         }
     }
 } buffers;
+
+// The sampling lock protects the display shared by the timing baseline
+// and buffer counters. Invalidate the baseline on an unsettled read, but
+// only reset counts once we can identify a different settled target.
+bool select_display(unsigned revision) {
+    const auto d = display_snapshot(revision);
+    if (!d || buffers.target != *d) {
+        series = Series::Empty;
+        if (d) buffers = {*d};
+    }
+    return d.has_value();
+}
 
 enum class Sample { Archived, Current, Previous };
 
@@ -272,13 +282,11 @@ unsigned long long stain_frames() {
     std::lock_guard guard(sampling);
     const auto now = Clock::now();
     const auto current = stain_frame_state();
-    auto display = display_snapshot();
-    // The display can change between the native buffer read and this lock.
-    if (stain_meter_present && display && display->revision != revision) display.reset();
-    if (stain_meter_present && display) {
-        buffers.select(*display);
-        buffers.add(width, height);
-    }
+    // The meter's opening revision precedes the native buffer read. Validate
+    // it after reading the display, covering both that read and the lock wait.
+    const bool meter = stain_meter_present;
+    const bool settled = select_display(meter ? revision : stain_display_revision());
+    if (meter && settled) buffers.add(width, height);
     // Include the first presentation after every transition, even when
     // there is no previous timestamp for a frame-time sample.
     if (api == StainPresenter::Vulkan) ++vulkan_presents;
@@ -289,22 +297,28 @@ unsigned long long stain_frames() {
     presents.store(total, std::memory_order_relaxed);
     const auto elapsed = now - previous;
     previous = now;
-    if (!display || total == 1 || current.phase != previous_state.phase ||
-        current.attempt != previous_state.attempt || display != previous_display) {
+    if (series == Series::Empty || current.phase != previous_state.phase ||
+        current.attempt != previous_state.attempt) {
         // Write once under the sampling lock before any window can be published.
         if (total == 1)
             first_present_ms = std::chrono::duration<double, std::milli>(now - recording_started).count();
         previous_state = current;
-        previous_display = display;
-        intervals = 0;
+        series = settled ? Series::Started : Series::Empty;
         return;
     }
     if (elapsed <= Clock::duration::zero()) return;
     // Keep the last completed game window until a new game has two presents.
     auto& window = current.phase == Phase::Game ? game : other;
+    if (series == Series::Started) {
+        window.intervals = 0;
+        window.phase = current.phase;
+        window.attempt = current.attempt;
+        window.display = buffers.target;
+        series = Series::Measuring;
+    }
     const auto us = std::chrono::round<std::chrono::microseconds>(elapsed).count();
     const uint32_t sample = std::clamp<int64_t>(us, 1, UINT32_MAX);
-    window.us[intervals % window.us.size()] = sample;
+    window.us[window.intervals++ % window.us.size()] = sample;
     if (current.phase == Phase::Game) {
         window.over_100_ms += sample > 100'000;
         if (sample > window.peak_us) {
@@ -313,10 +327,6 @@ unsigned long long stain_frames() {
         }
     }
     if (stain::profile::enabled()) stain::profile::interval(sample, now);
-    window.intervals = ++intervals;
-    window.phase = current.phase;
-    window.attempt = current.attempt;
-    window.display = *display;
     window.total = total;
 }
 
@@ -329,12 +339,14 @@ void stain_present() {
         sample_present(stain_meter_present ? stain_display_revision() : 0, 0, 0, StainPresenter::Unknown);
 }
 
-// Avoid reserving two timing windows on every event-loop tick.
+// Keep the snapshot and publication work off ordinary event-loop ticks.
 [[gnu::noinline]] static void publish_checkpoint(Clock::time_point now, bool finish) {
     // Retry on the next UI tick if a renderer or join callback is busy.
     // Do not delay the frame loop to publish a periodic diagnostic.
     next = now;
-    Window outside, inside;
+    // UI-only copies. A completed window stays immutable until its total
+    // advances, even across display, phase or attempt changes.
+    static Window outside, inside;
     Buffers sizes;
     stain::join::Snapshot snapshot;
     bool current;
@@ -348,31 +360,24 @@ void stain_present() {
         else if (!guard.try_lock()) return;
         // A window can move to another monitor and back while presentation
         // is paused. Discard the old baseline if we observed the change.
-        const auto display = display_snapshot();
-        if (stain_meter_present && display) {
-            buffers.select(*display);
+        if (select_display(stain_display_revision()) && stain_meter_present)
             sizes = buffers;
-        }
-        if (previous_display && display != *previous_display) {
-            previous_display.reset();
-            intervals = 0;
-        }
         auto checkpoint = stain::join::checkpoint(finish);
         if (!checkpoint) return;
         // An overdue profile batch can still be waiting for a stage counter.
         // Retry together next tick instead of rewriting both files every tick.
         if (!finish && !checkpoint->profile_ready && stain::profile::enabled() &&
             now >= stain::profile::deadline()) return;
-        outside = other;
-        inside = game;
+        if (outside.total != other.total) outside = other;
+        if (inside.total != game.total) inside = game;
         last_present = previous;
         snapshot = checkpoint->snapshot;
         checked_state = snapshot.status;
         // An attempt can start and load between presents. After the first
-        // present in a new window, intervals stays zero until the second.
+        // present in a new window, wait for a second to establish timing.
         // Match the live terminal during a pause. Keep the timing baseline
         // so the full gap counts when the next presentation finally arrives.
-        current = intervals && previous_state.phase == snapshot.status.phase &&
+        current = series == Series::Measuring && previous_state.phase == snapshot.status.phase &&
                   previous_state.attempt == snapshot.status.attempt &&
                   (!stain_meter_present || now - last_present < std::chrono::seconds(1));
         if (checkpoint->profile_ready) {

@@ -2,6 +2,7 @@
 
 #ifdef FIXTURE_android
 int AFixtureValue(void) { abort(); }
+int AFixtureProvided(void) { abort(); }
 #elif defined(FIXTURE_dl)
 void* dlopen(const char* path, int flags) { abort(); }
 void* dlsym(void* library, const char* name) { abort(); }

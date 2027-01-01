@@ -42,6 +42,10 @@ llvm-strip "$work/host/stain-runtime" -o "$work/stain-runtime"
 bin/build-verifier-arm64
 app=$tmp/Stain.AppDir
 bin/stage-arm64-appdir "$app"
+# Check the update helpers in both packages without executing target code.
+for helper in updates.py updates_ui.py update_portal.py; do
+    cmp "tools/$helper" "$app/usr/bin/$helper"
+done
 
 version=$(sed -n 's/^project(Stain VERSION \([0-9.]*\) .*/\1/p' CMakeLists.txt)
 bin/build-appimage-arm64 "$app" "$PWD/dist/arm64-experimental/Stain-$version-aarch64.AppImage"

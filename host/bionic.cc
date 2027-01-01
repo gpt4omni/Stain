@@ -4,9 +4,11 @@
 #include "profile.h"
 
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,7 +25,12 @@
 #include <string_view>
 #include <sys/auxv.h>
 #include <sys/ioctl.h>
+#include <type_traits>
 #include <unistd.h>
+
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 extern "C" int __xpg_strerror_r(int, char*, size_t);
 
@@ -123,13 +130,21 @@ int init_static(pthread_rwlock_t* rw, uint32_t) {
     return pthread_rwlock_init(rw, nullptr);
 }
 
+// Native pthread and semaphore objects have C init/destroy APIs. Allocate
+// their storage directly, without the C++ new-handler or exception path.
+template<class T>
+T* sync_storage() {
+    static_assert(std::is_trivial_v<T> && alignof(T) <= alignof(std::max_align_t));
+    return static_cast<T*>(std::malloc(sizeof(T)));
+}
+
 template<class T, class Attr, auto Init, auto Destroy>
 struct Sync {
     static int init(void* obj, const Attr* attr) {
-        auto* native = new (std::nothrow) T;
+        auto* native = sync_storage<T>();
         if (!native) return ENOMEM;
         int rc = Init(native, attr);
-        if (rc) delete native;
+        if (rc) std::free(native);
         else slot<T>(obj).store(native, std::memory_order_release);
         return rc;
     }
@@ -140,7 +155,7 @@ struct Sync {
         int rc = Destroy(native);
         if (!rc) {
             slot<T>(obj).store(nullptr, std::memory_order_relaxed);
-            delete native;
+            std::free(native);
         }
         return rc;
     }
@@ -155,17 +170,17 @@ struct Sync {
     [[gnu::cold]] static Result first_use(void* obj) {
         uint32_t flags;
         std::memcpy(&flags, obj, sizeof(flags));
-        auto* fresh = new (std::nothrow) T;
+        auto* fresh = sync_storage<T>();
         if (!fresh) return {nullptr, ENOMEM};
         int rc = init_static(fresh, flags);
         if (rc) {
-            delete fresh;
+            std::free(fresh);
             return {nullptr, rc};
         }
         T* native = nullptr;
         if (slot<T>(obj).compare_exchange_strong(native, fresh)) return {fresh, 0};
         Destroy(fresh);
-        delete fresh;
+        std::free(fresh);
         return {native, 0};
     }
 
@@ -240,30 +255,34 @@ int semaphore_init(void* obj, int shared, unsigned value) {
         errno = ENOTSUP;
         return -1;
     }
-    auto* s = new (std::nothrow) sem_t;
+    auto* s = sync_storage<sem_t>();
     if (!s) {
         errno = ENOMEM;
         return -1;
     }
     if (sem_init(s, 0, value) < 0) {
-        delete s;
+        const int error = errno;
+        std::free(s);
+        errno = error;
         return -1;
     }
-    slot<sem_t>(obj).store(s);
+    // Publish the initialized semaphore just like Sync::init. The native
+    // semaphore itself synchronizes posts and waits.
+    slot<sem_t>(obj).store(s, std::memory_order_release);
     return 0;
 }
 
 int semaphore_destroy(void* obj) {
-    sem_t* s = slot<sem_t>(obj).load();
+    sem_t* s = slot<sem_t>(obj).load(std::memory_order_acquire);
     if (sem_destroy(s) < 0) return -1;
-    delete s;
-    slot<sem_t>(obj).store(nullptr);
+    slot<sem_t>(obj).store(nullptr, std::memory_order_relaxed);
+    std::free(s);
     return 0;
 }
 
 template<auto Op, class... Args>
 int semaphore_op(void* obj, Args... args) {
-    return Op(slot<sem_t>(obj).load(), args...);
+    return Op(slot<sem_t>(obj).load(std::memory_order_acquire), args...);
 }
 
 int semaphore_monotonic(void* obj, const timespec* deadline) {
@@ -314,7 +333,8 @@ int scan_file(FILE* file, const char* format, ...) {
 
 template<class Data, auto Fn>
 size_t checked_io(Data* data, size_t size, size_t count, FILE* file, size_t bytes) {
-    if (size && count > bytes / size) bounds_error();
+    size_t total;
+    if (__builtin_mul_overflow(size, count, &total) || total > bytes) bounds_error();
     return Fn(data, size, count, native_stream(file));
 }
 
@@ -336,6 +356,28 @@ size_t checked_strlen(const char* str, size_t bytes) {
 }
 
 const char* checked_strchr(const char* str, int c, size_t bytes) {
+    if (bytes == SIZE_MAX) return std::strchr(str, c);
+#ifdef __SSE2__
+    // Stop on the first match or NUL. Keep even unaligned loads entirely
+    // inside the given object, and handle smaller tails one byte at a time.
+    if (bytes >= 16) {
+        if (*str == static_cast<char>(c)) return str;
+        const auto needle = _mm_set1_epi8(static_cast<char>(c));
+        do {
+            __m128i block;
+            std::memcpy(&block, str, sizeof(block));
+            const auto match = _mm_cmpeq_epi8(block, needle);
+            const auto end = _mm_cmpeq_epi8(block, _mm_setzero_si128());
+            const unsigned stop = _mm_movemask_epi8(_mm_or_si128(match, end));
+            if (stop) {
+                str += std::countr_zero(stop);
+                return *str == static_cast<char>(c) ? str : nullptr;
+            }
+            str += 16;
+            bytes -= 16;
+        } while (bytes >= 16);
+    }
+#endif
     while (bytes--) {
         if (*str == static_cast<char>(c)) return str;
         if (!*str++) return nullptr;
@@ -571,18 +613,19 @@ long android_sysconf(int query) {
 }
 
 int property(const char* key, char* out) {
+    auto copy = [out]<size_t N>(const char (&value)[N]) {
+        std::memcpy(out, value, N);
+        return static_cast<int>(N - 1);
+    };
     const std::string_view name(key);
-    const char* value = "";
-    if (name == "ro.build.version.sdk") value = stain::android::sdk_text;
-    else if (name == "ro.build.version.release") value = stain::android::release;
-    else if (name == "ro.product.cpu.abi" || name == "ro.product.cpu.abilist" ||
-             name == "ro.product.cpu.abilist64") value = stain::android::abi;
-    else if (name == "ro.product.model" || name == "ro.product.device") value = stain::android::device;
-    else if (name == "ro.product.brand" || name == "ro.product.manufacturer" ||
-             name == "ro.product.name") value = "Stain";
-    const size_t length = std::strlen(value);
-    std::memcpy(out, value, length + 1);
-    return static_cast<int>(length);
+    if (name == "ro.build.version.sdk") return copy(stain::android::sdk_text);
+    if (name == "ro.build.version.release") return copy(stain::android::release);
+    if (name == "ro.product.cpu.abi" || name == "ro.product.cpu.abilist" ||
+        name == "ro.product.cpu.abilist64") return copy(stain::android::abi);
+    if (name == "ro.product.model" || name == "ro.product.device") return copy(stain::android::device);
+    if (name == "ro.product.brand" || name == "ro.product.manufacturer" ||
+        name == "ro.product.name") return copy("Stain");
+    return copy("");
 }
 
 [[noreturn]] void android_assert(const char* file, int line, const char* message) {
@@ -607,7 +650,8 @@ uintptr_t* guard() {
 void* stain_bionic(const char* name) {
     if (!name) return nullptr;
     const std::string_view symbol(name);
-#define MAP(key, ...) if (symbol == #key) return reinterpret_cast<void*>(__VA_ARGS__)
+    // Group comparisons by initial without reordering the ABI mappings.
+#define MAP(key, ...) if (*name == #key[0] && symbol == #key) return reinterpret_cast<void*>(__VA_ARGS__)
     MAP(__errno, __errno_location);
     MAP(__gnu_strerror_r, strerror_r);
     MAP(strerror_r, __xpg_strerror_r);

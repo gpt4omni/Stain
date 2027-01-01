@@ -12,6 +12,8 @@ builder = runpy.run_path(str(Path(__file__).resolve().parents[1] / "bin/build-ta
 
 
 class PortableTar(unittest.TestCase):
+    helpers = ("launcher.py", "webview.py", "updates.py", "updates_ui.py", "update_portal.py")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -23,7 +25,7 @@ class PortableTar(unittest.TestCase):
             path.chmod(0o755)
         (self.app / "LICENSE").write_text("test")
         (self.app / "usr/legal").symlink_to("../LICENSE")
-        for helper in ("launcher.py", "webview.py"):
+        for helper in self.helpers:
             (self.app / "usr/bin" / helper).write_text(helper)
 
     def build(self, version="1.2.3"):
@@ -43,7 +45,7 @@ class PortableTar(unittest.TestCase):
                 self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, 0))
             for name in builder["ENTRY_POINTS"]:
                 self.assertEqual(tar.getmember(f"{root}/{name}").mode, 0o755)
-            for helper in ("launcher.py", "webview.py"):
+            for helper in self.helpers:
                 path = f"{root}/usr/bin/{helper}"
                 self.assertEqual(tar.getmember(path).mode, 0o644)
                 self.assertEqual(tar.extractfile(path).read(), helper.encode())

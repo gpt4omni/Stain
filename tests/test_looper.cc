@@ -72,6 +72,38 @@ void check_wake(ALooper* looper) {
     ALooper_release(retained);
 }
 
+void check_first_ready(bool wake) {
+    auto* l = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
+    CHECK(l);
+    int fd = -1, events = -1;
+    void* data = l;
+    CHECK(ALooper_pollOnce(0, &fd, &events, &data) == ALOOPER_POLL_TIMEOUT);
+    CHECK(!fd && !events && !data);
+
+    // An idle looper must observe its first wake or registration from
+    // another thread as soon as the borrowed descriptor is readable.
+    int source = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(source >= 0);
+    ALooper_acquire(l);
+    std::thread worker([&] {
+        if (wake) ALooper_wake(l);
+        else CHECK(ALooper_addFd(l, source, 0, ALOOPER_EVENT_INPUT, nullptr, &source) == 1);
+        ALooper_release(l);
+    });
+    pollfd ready{stain_looper_fd(), POLLIN, 0};
+    CHECK(poll(&ready, 1, 500) == 1 && (ready.revents & POLLIN));
+    if (wake) {
+        CHECK(poll_once(0) == ALOOPER_POLL_WAKE);
+    } else {
+        CHECK(ALooper_pollOnce(0, &fd, &events, &data) == 0);
+        CHECK(fd == source && events == ALOOPER_EVENT_INPUT && data == &source);
+        CHECK(ALooper_removeFd(l, source) == 1);
+    }
+    worker.join();
+    CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+    close(source);
+}
+
 void check_ids(ALooper* l) {
     int pipe_fds[2];
     CHECK(pipe(pipe_fds) == 0);
@@ -113,20 +145,24 @@ void check_activity_worker() {
     CHECK(ALooper_addFd(l, command, 1, ALOOPER_EVENT_INPUT, nullptr, &command) == 1);
     int events = -1;
     void* data = l;
-    auto idle = [&] {
-        // Go past both pacing thresholds without assuming scheduler timing.
-        for (int i = 0; i < 96; ++i) {
+    auto idle = [&](int count = 96) {
+        for (int i = 0; i < count; ++i) {
+            events = -1;
+            data = l;
             CHECK(probe(0, nullptr, &events, &data) == ALOOPER_POLL_TIMEOUT);
             CHECK(!events && !data);
         }
     };
-    idle();
+    // Cross all pacing thresholds without assuming scheduler timing. A
+    // command and wake in the same batch must still deliver the command.
+    idle(148);
     CHECK(eventfd_write(command, 1) == 0);
+    ALooper_wake(l);
     CHECK(probe(0, nullptr, &events, &data) == 1);
     CHECK(events == ALOOPER_EVENT_INPUT && data == &command);
     eventfd_t value;
     CHECK(eventfd_read(command, &value) == 0 && value == 1);
-    idle();
+    idle(148);
     ALooper_wake(l);
     CHECK(probe(0, nullptr, &events, &data) == ALOOPER_POLL_WAKE);
     CHECK(!events && !data);
@@ -491,6 +527,8 @@ int main() {
     CHECK(l && ALooper_prepare(0) == l && ALooper_forThread() == l);
     CHECK(stain_looper_frame_fd() == -1);
     check_wake(l);
+    std::thread(check_first_ready, false).join();
+    std::thread(check_first_ready, true).join();
     check_ids(l);
     std::thread(check_activity_worker).join();
     check_callbacks(l);
@@ -505,6 +543,13 @@ int main() {
     check_frames(10'000'000);
     std::thread new_owner([] {
         CHECK(ALooper_prepare(0));
+        CHECK(poll_once(0) == ALOOPER_POLL_TIMEOUT);
+        int frames = 0;
+        AChoreographer_postFrameCallback64(AChoreographer_getInstance(),
+            [](int64_t, void* ptr) { ++*static_cast<int*>(ptr); }, &frames);
+        pollfd ready{stain_looper_fd(), POLLIN, 0};
+        CHECK(poll(&ready, 1, 500) == 1);
+        CHECK(poll_once(0) == ALOOPER_POLL_CALLBACK && frames == 1);
         check_frames(10'000'000);
     });
     new_owner.join();

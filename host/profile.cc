@@ -35,6 +35,19 @@ static_assert(std::size(names) == size_t(Stage::Count));
 
 struct Totals {
     uint64_t count{}, ns{}, max_ns{}, units{};
+
+    void record(uint64_t elapsed_ns) noexcept {
+        ++count;
+        ns += elapsed_ns;
+        max_ns = std::max(max_ns, elapsed_ns);
+    }
+
+    void merge(Totals other) noexcept {
+        count += other.count;
+        ns += other.ns;
+        max_ns = std::max(max_ns, other.max_ns);
+        units += other.units;
+    }
 };
 
 // A span's three measurements always land in the same interval. No stage
@@ -72,9 +85,12 @@ struct Schedule {
     int priority{};
 };
 
+// Publish both fields together across render and reporting threads.
+std::atomic<SwapchainRequest> latest_swapchain{};
+
 // Sample the calling thread, which can differ from the one writing the report.
 // These queries are read-only and never store a thread ID.
-Schedule present_schedule() noexcept {
+Schedule thread_schedule() noexcept {
     int policy = sched_getscheduler(0);
     if (policy < 0) return {};
     policy &= ~SCHED_RESET_ON_FORK;
@@ -96,17 +112,24 @@ struct Frames {
     // At 4,000 FPS a late checkpoint can exhaust 4,096 entries in
     // 1.024 seconds. Keep two seconds of intervals before clipping ranks.
     std::array<uint32_t, 8192> us;
-    std::array<Totals, std::size(names)> stages;
-    size_t count{};
+    // UI counters and the presenter's samples can be updated concurrently.
+    alignas(64) std::array<Totals, std::size(names)> stages;
+    alignas(64) size_t count{};
     uint64_t overflow{}, mismatches{}, untimed_polls{};
     uint32_t max_us{};
+    bool present_on_ui{};
     Clock::time_point max_end{};
     FrameTotals overflow_totals;
     Schedule schedule;
+    SwapchainRequest swapchain{};
 };
 Frames batches[2];
 Frames* current = &batches[0];
 Frames* ready = &batches[1];
+
+// The same UI thread starts profiling and cuts batches. It can record
+// directly into the current batch. Other threads keep using stage locks.
+thread_local Totals* ui_stages{};
 
 int output = -1;
 std::string build;
@@ -132,9 +155,11 @@ std::optional<uint64_t> machine_busy_ticks() {
     return user + nice + system + irq + softirq;
 }
 
+bool on_ui_thread() noexcept { return gettid() == getpid(); }
+
 std::optional<rusage> ui_usage() {
     rusage usage{};
-    if (gettid() != getpid() || getrusage(RUSAGE_THREAD, &usage)) return {};
+    if (!on_ui_thread() || getrusage(RUSAGE_THREAD, &usage)) return {};
     return usage;
 }
 
@@ -150,18 +175,23 @@ unsigned requested_scale() {
 } // namespace
 
 void detail::add(Stage stage, uint64_t units) noexcept {
+    if (ui_stages) {
+        ui_stages[size_t(stage)].units += units;
+        return;
+    }
     auto& counter = counters[size_t(stage)];
     std::lock_guard guard(counter.mutex);
     counter.totals.units += units;
 }
 
 void detail::record(Stage stage, uint64_t elapsed_ns) noexcept {
+    if (ui_stages) {
+        ui_stages[size_t(stage)].record(elapsed_ns);
+        return;
+    }
     auto& counter = counters[size_t(stage)];
     std::lock_guard guard(counter.mutex);
-    auto& t = counter.totals;
-    ++t.count;
-    t.ns += elapsed_ns;
-    t.max_ns = std::max(t.max_ns, elapsed_ns);
+    counter.totals.record(elapsed_ns);
 }
 
 void start(const char* build_code) {
@@ -180,14 +210,22 @@ void start(const char* build_code) {
     getrusage(RUSAGE_SELF, &last_usage);
     last_ui = ui_usage();
     last_busy = machine_busy_ticks();
+    ui_stages = current->stages.data();
     origin = previous = Clock::now();
     detail::active.store(true, std::memory_order_relaxed);
 }
 
 void set_display(Backend system) { backend = system; }
 
+void set_swapchain(SwapchainRequest request) noexcept {
+    latest_swapchain.store(request, std::memory_order_relaxed);
+}
+
 void interval(uint32_t us, Clock::time_point completion) noexcept {
-    if (!current->count) current->schedule = present_schedule();
+    if (!current->count) {
+        current->schedule = thread_schedule();
+        current->present_on_ui = on_ui_thread();
+    }
     // Keep the first occurrence on ties and the true maximum on overflow.
     // Reuse the meter's completion timestamp. Never read another clock here.
     if (us > current->max_us) {
@@ -208,7 +246,7 @@ Clock::time_point deadline() noexcept {
 }
 
 bool cut(bool finish) noexcept {
-    if (!enabled()) return false;
+    if (!enabled() || !ui_stages) return false;
     auto now = Clock::now();
     if (now <= previous || (!finish && now < deadline())) return false;
     // A worker may be preempted while updating a stage. Defer the entire
@@ -222,14 +260,17 @@ bool cut(bool finish) noexcept {
     }
     end = now;
     std::swap(current, ready);
+    current->stages.fill({});
+    ui_stages = current->stages.data();
     for (size_t i = 0; i < guards.size(); ++i)
-        ready->stages[i] = std::exchange(counters[i].totals, {});
+        ready->stages[i].merge(std::exchange(counters[i].totals, {}));
     ready->untimed_polls = detail::untimed_polls.exchange(0, std::memory_order_relaxed);
     current->count = current->overflow = current->mismatches = 0;
     current->schedule = {};
     current->max_us = 0;
     current->max_end = {};
     current->overflow_totals = {};
+    ready->swapchain = latest_swapchain.load(std::memory_order_relaxed);
     return true;
 }
 
@@ -238,10 +279,10 @@ double cpu_ms(timeval now, timeval then) {
     return (now.tv_sec - then.tv_sec) * 1000. + (now.tv_usec - then.tv_usec) / 1000.;
 }
 
-// Read both resident set figures from one snapshot. Unlike ru_maxrss,
-// VmHWM excludes the launcher's memory before exec. Both are in KiB.
+// One /proc snapshot. VmHWM excludes memory from before exec. Keep the
+// optional breakdown separate from totals on kernels that omit it.
 struct Resident {
-    std::optional<double> current_mib, peak_mib;
+    std::optional<double> current_mib, peak_mib, anon_mib, file_mib, shmem_mib;
 };
 
 Resident resident() {
@@ -250,11 +291,16 @@ Resident resident() {
     Resident rss;
     char line[128];
     while (fgets(line, sizeof line, file)) {
-        if (line[0] != 'V') continue;
         unsigned long kib;
-        if (sscanf(line, "VmRSS: %lu", &kib) == 1) rss.current_mib = kib / 1024.;
-        else if (sscanf(line, "VmHWM: %lu", &kib) == 1) rss.peak_mib = kib / 1024.;
-        if (rss.current_mib && rss.peak_mib) break;
+        if (line[0] == 'V') {
+            if (sscanf(line, "VmRSS: %lu", &kib) == 1) rss.current_mib = kib / 1024.;
+            else if (sscanf(line, "VmHWM: %lu", &kib) == 1) rss.peak_mib = kib / 1024.;
+        } else if (line[0] == 'R') {
+            if (sscanf(line, "RssAnon: %lu", &kib) == 1) rss.anon_mib = kib / 1024.;
+            else if (sscanf(line, "RssFile: %lu", &kib) == 1) rss.file_mib = kib / 1024.;
+            else if (sscanf(line, "RssShmem: %lu", &kib) == 1) rss.shmem_mib = kib / 1024.;
+        }
+        if (rss.current_mib && rss.peak_mib && rss.anon_mib && rss.file_mib && rss.shmem_mib) break;
     }
     fclose(file);
     return rss;
@@ -289,6 +335,7 @@ void write_line(std::string_view line) {
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             detail::active.store(false, std::memory_order_relaxed);
+            ui_stages = nullptr;
             close(output);
             output = -1;
             std::fputs("stain: profile write failed\n", stderr);
@@ -320,8 +367,13 @@ void publish(const Snapshot& snapshot) {
          << ",\"system_ms\":" << cpu_ms(usage.ru_stime, last_usage.ru_stime);
     if (ui && last_ui)
         json << ",\"ui_user_ms\":" << cpu_ms(ui->ru_utime, last_ui->ru_utime)
-             << ",\"ui_system_ms\":" << cpu_ms(ui->ru_stime, last_ui->ru_stime);
-    else json << ",\"ui_user_ms\":null,\"ui_system_ms\":null";
+             << ",\"ui_system_ms\":" << cpu_ms(ui->ru_stime, last_ui->ru_stime)
+             << ",\"ui_involuntary_cs\":" << ui->ru_nivcsw - last_ui->ru_nivcsw;
+    else json << ",\"ui_user_ms\":null,\"ui_system_ms\":null,\"ui_involuntary_cs\":null";
+    if (auto s = ui ? thread_schedule() : Schedule{}; s.policy)
+        json << ",\"ui_policy\":\"" << s.policy << "\",\"ui_priority\":" << s.priority;
+    else json << ",\"ui_policy\":null,\"ui_priority\":null";
+    json << ",\"present_on_ui\":" << (!ready->count ? "null" : ready->present_on_ui ? "true" : "false");
     static const long hz = sysconf(_SC_CLK_TCK);
     json << ",\"machine_busy_ms\":";
     if (hz > 0 && busy && last_busy && *busy >= *last_busy)
@@ -330,15 +382,23 @@ void publish(const Snapshot& snapshot) {
     if (auto s = ready->schedule; s.policy)
         json << ",\"present_policy\":\"" << s.policy << "\",\"present_priority\":" << s.priority;
     else json << ",\"present_policy\":null,\"present_priority\":null";
+    if (auto request = ready->swapchain; request.min_images)
+        json << ",\"vk_swapchain_present_mode\":" << request.present_mode
+             << ",\"vk_swapchain_min_images\":" << request.min_images;
+    else json << ",\"vk_swapchain_present_mode\":null,\"vk_swapchain_min_images\":null";
     json << ",\"voluntary_cs\":" << usage.ru_nvcsw - last_usage.ru_nvcsw
-         << ",\"involuntary_cs\":" << usage.ru_nivcsw - last_usage.ru_nivcsw
-         << ",\"rss_mib\":";
+         << ",\"involuntary_cs\":" << usage.ru_nivcsw - last_usage.ru_nivcsw;
+    auto memory = [&](const char* field, std::optional<double> mib) {
+        json << field;
+        if (mib) json << *mib;
+        else json << "null";
+    };
     auto rss = resident();
-    if (rss.current_mib) json << *rss.current_mib;
-    else json << "null";
-    json << ",\"peak_rss_mib\":";
-    if (rss.peak_mib) json << *rss.peak_mib;
-    else json << "null";
+    memory(",\"rss_mib\":", rss.current_mib);
+    memory(",\"peak_rss_mib\":", rss.peak_mib);
+    memory(",\"rss_anon_mib\":", rss.anon_mib);
+    memory(",\"rss_file_mib\":", rss.file_mib);
+    memory(",\"rss_shmem_mib\":", rss.shmem_mib);
     if (auto gpu = gpu_sample())
         json << ",\"gpu_busy_pct\":" << gpu->busy_pct << ",\"gpu_busy_source\":\"" << gpu->source << '"';
     else json << ",\"gpu_busy_pct\":null,\"gpu_busy_source\":null";

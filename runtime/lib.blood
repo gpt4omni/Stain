@@ -22,7 +22,7 @@ priv fn elapsed(now: u64, start: u64) -> u64 { now - start }
 // Wait can wake for input before the next frame. Drain it promptly without
 // advancing either the activity or the frame meter until a tick is due.
 priv fn run(initial_hz: f32, smoke: bool, launch_ns: u64) -> i32 needs { Host } {
-    let start = Host.now_ns()
+    let start = if smoke { Host.now_ns() } else { 0 }
     let refresh = initial_hz
     let announced = false
     let tick = true
@@ -33,7 +33,7 @@ priv fn run(initial_hz: f32, smoke: bool, launch_ns: u64) -> i32 needs { Host } 
             Host.set_refresh(hz)
         }
         if tick { Host.tick() } else { Host.poll() }
-        if smoke && Host.ready() && !announced {
+        if smoke && !announced && Host.ready() {
             Host.announce(elapsed(Host.now_ns(), launch_ns))
             announced = true
         }
@@ -42,8 +42,9 @@ priv fn run(initial_hz: f32, smoke: bool, launch_ns: u64) -> i32 needs { Host } 
         tick = Host.wait()
     }
     Host.checkpoint(true)
+    if !smoke { return 0 }
     let frames = Host.frames()
     let ready = Host.ready()
-    if smoke { Host.report(ready, frames) }
-    if smoke && (!ready || frames == 0) { 6 } else { 0 }
+    Host.report(ready, frames)
+    if !ready || frames == 0 { 6 } else { 0 }
 }

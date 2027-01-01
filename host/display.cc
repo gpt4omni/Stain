@@ -69,8 +69,13 @@ struct SwapchainCreatePrefix {
     VkSurfaceKHR surface;
     uint32_t min_images, format, color_space;
     stain::Extent image_extent;
+    uint32_t layers, usage, sharing_mode, family_count;
+    const uint32_t* families;
+    uint32_t transform, alpha, present_mode;
 };
-static_assert(offsetof(SwapchainCreatePrefix, image_extent) == 44);
+static_assert(offsetof(SwapchainCreatePrefix, min_images) == 32 &&
+              offsetof(SwapchainCreatePrefix, image_extent) == 44 &&
+              offsetof(SwapchainCreatePrefix, present_mode) == 88);
 struct AcquireInfoPrefix {
     uint32_t type;
     const void* next;
@@ -125,6 +130,23 @@ enum class ResizeHint : uint8_t { Idle, Pending, Sent };
 // Never hold this lock across a driver call, event callback or frame sampling.
 std::mutex measured_chain;
 
+// Home often presents just once a second between interactions. Read the
+// frame counter sparsely while rendering. Once quiet, recheck on every
+// wake so the first new frame restores the active deadline immediately.
+struct MenuIdle {
+    Uint64 check_at{}, frames{};
+
+    void reset() { check_at = 0; }
+    bool quiet(Uint64 now) {
+        if (now < check_at) return false;
+        const auto current = stain_frames();
+        if (check_at && current && current == frames) return true;
+        frames = current;
+        check_at = now + 200'000'000;
+        return false;
+    }
+};
+
 struct Display {
     SDL_Window* window = nullptr;
     bool ready = false;
@@ -148,11 +170,11 @@ struct Display {
     std::atomic<ResizeHint> resize_hint{ResizeHint::Idle};
     std::vector<uint32_t> pending_images;
     stain::Extent swap_pixels{}, retry_pixels{}, retry_origin{};
-    Uint64 next_size_check = 0;
     std::atomic<float> refresh_rate{};
     stain::framerate::Background background;
     std::atomic<Uint64> zoom_until{};
     std::atomic<unsigned> zoom_attempt{};
+    stain::framerate::ZoomSchedule zoom;
     std::atomic<int> format{1}; // WINDOW_FORMAT_RGBA_8888
     const char* wsi = nullptr;
     const char* create_wsi = nullptr;
@@ -161,10 +183,15 @@ struct Display {
     void* connection = nullptr;
     int connection_fd = -1;
     int posted = -1;
-    Uint64 tick_start = 0;
+    uintptr_t drawable{};
+
+    // The SDL pump writes these while the renderer reads the window.
+    alignas(stain::display_cache_alignment) Uint64 tick_start = 0;
+    Uint64 next_size_check = 0, resume_by = 0;
+    MenuIdle menu;
+    stain::framerate::GameCadence cadence;
     bool waiting = false;
     pollfd sources[3]{};
-    uintptr_t drawable{};
 } screen;
 void (*on_event)(const SDL_Event&);
 
@@ -216,9 +243,19 @@ void update_cursor() {
     }
 }
 
+void update_background() {
+    screen.background.set(screen.ready && (screen.lost_focus || screen.visibility != Visibility::Visible));
+}
+
 void cursor_event(Uint32 type) {
+    const bool was_visible = screen.visibility == Visibility::Visible;
+    const bool was_focused = screen.focused;
     switch (type) {
-        case SDL_EVENT_WINDOW_FOCUS_GAINED: screen.focused = true; break;
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            // A queued gain can outlive an unmap. Recheck SDL on restore.
+            if (!was_visible) return;
+            screen.focused = true;
+            break;
         case SDL_EVENT_WINDOW_FOCUS_LOST: screen.focused = false; break;
         case SDL_EVENT_WINDOW_MOUSE_ENTER: screen.mouse_inside = true; break;
         case SDL_EVENT_WINDOW_MOUSE_LEAVE: screen.mouse_inside = false; break;
@@ -229,6 +266,7 @@ void cursor_event(Uint32 type) {
         case SDL_EVENT_WINDOW_MINIMIZED:
             if (screen.visibility != Visibility::Hidden)
                 screen.visibility = type == SDL_EVENT_WINDOW_HIDDEN ? Visibility::Hidden : Visibility::Minimized;
+            if (screen.focused) screen.lost_focus = true;
             screen.focused = screen.mouse_inside = false;
             break;
         case SDL_EVENT_WINDOW_MAXIMIZED:
@@ -245,11 +283,17 @@ void cursor_event(Uint32 type) {
         default: return;
     }
     if (!screen.focused) screen.zoom_until = 0;
-    // Wayland may have no focus until the first buffer maps. Arm the cap
-    // only on an actual loss. A remap can restore focus without a gain event.
+    // A newly mapped Wayland window may not have keyboard focus yet.
+    // Require a loss or an unmap before limiting the renderer.
     if (screen.focused) screen.lost_focus = false;
     else if (type == SDL_EVENT_WINDOW_FOCUS_LOST) screen.lost_focus = true;
-    screen.background.set(screen.ready && screen.lost_focus);
+    update_background();
+    // Early wakes normally poll without running the activity. Use one
+    // short tick on return so a key following the gain can join this batch
+    // before we check the camera and service guest messages.
+    if (screen.waiting && screen.ready && !screen.resume_by && screen.visibility == Visibility::Visible &&
+        (!was_visible || (!was_focused && screen.focused)))
+        screen.resume_by = SDL_GetTicksNS() + 125'000;
     update_cursor();
 }
 
@@ -437,11 +481,19 @@ auto driver_call(Call call, Args... args) {
 int create_swapchain(void* device, const void* info, const VkAllocationCallbacks* alloc, uint64_t* out) {
     int result = driver_call<profile::Stage::SwapchainCreate>(vkCreateSwapchainKHR, device, info, alloc, out);
     if (result == 0) {
-        if (profile::enabled()) profile::gpu_start();
+        auto bytes = static_cast<const std::byte*>(info);
+        if (profile::enabled()) {
+            profile::SwapchainRequest request;
+            std::memcpy(&request.min_images, bytes + offsetof(SwapchainCreatePrefix, min_images),
+                        sizeof request.min_images);
+            std::memcpy(&request.present_mode, bytes + offsetof(SwapchainCreatePrefix, present_mode),
+                        sizeof request.present_mode);
+            profile::set_swapchain(request);
+            profile::gpu_start();
+        }
         // The render thread may have built this request before a configure.
         // Only the image extent in the successful request describes its buffers.
         stain::Extent requested;
-        auto bytes = static_cast<const std::byte*>(info);
         std::memcpy(&requested, bytes + offsetof(SwapchainCreatePrefix, image_extent), sizeof requested);
         std::lock_guard lock(measured_chain);
         auto replaced = screen.swap_pixels;
@@ -559,12 +611,10 @@ void mark_acquire_notified() {
         screen.zoom_until.compare_exchange_strong(until, 0);
         return;
     }
-    static thread_local Uint64 previous{};
-    if (auto wait = stain::framerate::zoom_wait_ns(until, previous, now)) {
+    screen.zoom.pace(until, now, [](Uint64 wait) {
         SDL_DelayNS(wait);
-        now = SDL_GetTicksNS();
-    }
-    previous = now;
+        return SDL_GetTicksNS();
+    });
 }
 
 int present(void* queue, const void* info) {
@@ -749,17 +799,19 @@ EGLBoolean bind_window(EGLDisplay display, EGLSurface draw, EGLSurface read, EGL
 
 EGLSurface create_platform_window(EGLDisplay d, EGLConfig config, void* window, const EGLAttrib* attrs) {
     if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
-    screen.viewport.pending.using_egl();
     // Unlike eglCreateWindowSurface, the platform API takes a pointer to the XID.
     void* native = screen.platform == EGL_PLATFORM_X11_KHR
         ? &screen.drawable : reinterpret_cast<void*>(screen.drawable);
-    return track_window_surface(eglCreatePlatformWindowSurface(d, config, native, attrs));
+    return track_window_surface(screen.viewport.pending.create_egl([&] {
+        return eglCreatePlatformWindowSurface(d, config, native, attrs);
+    }));
 }
 
 EGLSurface create_window(EGLDisplay d, EGLConfig config, void* window, const EGLint* attrs) {
     if (window != &screen || !screen.drawable) return EGL_NO_SURFACE;
-    screen.viewport.pending.using_egl();
-    return track_window_surface(eglCreateWindowSurface(d, config, screen.drawable, attrs));
+    return track_window_surface(screen.viewport.pending.create_egl([&] {
+        return eglCreateWindowSurface(d, config, screen.drawable, attrs);
+    }));
 }
 
 EGLBoolean destroy_surface(EGLDisplay d, EGLSurface surface) {
@@ -910,15 +962,15 @@ void* stain_display(int* width, int* height) {
         const char* requested = SDL_getenv("STAIN_RESOLUTION");
         const std::string_view resolution = requested ? requested : "";
         const auto fixed = stain::fixed_resolution(resolution);
-        // A high-density ARM laptop may otherwise allocate a full panel
-        // of pixels on every fullscreen transition, even at 2x scaling.
 #if defined(__aarch64__)
-        const bool logical = !fixed.width && resolution != "native";
+        // Stretch sets its own buffer size. Keep the SDL window at logical
+        // density if the viewport or EGL wrapper is unavailable.
+        const bool logical = resolution != "native";
 #else
         const bool logical = resolution == "logical";
 #endif
         // A legacy Wayland override can force 1:1 physical pixels even for a
-        // low-density window. Respect desktop scaling in explicit logical mode.
+        // low-density window. Respect desktop scaling for logical windows.
         if (logical)
             SDL_SetHintWithPriority(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, "0", SDL_HINT_OVERRIDE);
         // SDL's libdecor path restores a cached size on the first floating
@@ -1046,8 +1098,13 @@ unsigned stain_display_revision() { return revision.load(); }
 void stain_display_client_ready(bool ready) {
     if (!screen.window) return;
     screen.ready = ready;
-    if (!ready) screen.zoom_until = 0;
-    screen.background.set(ready && screen.lost_focus);
+    screen.cadence.reset();
+    screen.menu.reset();
+    if (!ready) {
+        screen.zoom_until = 0;
+        screen.resume_by = 0;
+    }
+    update_background();
     update_cursor();
 }
 
@@ -1064,7 +1121,29 @@ bool stain_pump() {
     profile::Scope pump(profile::Stage::Pump);
     if (!screen.window) return false;
     // Include activity work in the tick budget. Early wakes share that budget.
-    if (screen.ready && !screen.waiting) screen.tick_start = SDL_GetTicksNS();
+    const bool tick = screen.ready && !screen.waiting;
+    if (tick) screen.tick_start = SDL_GetTicksNS();
+    // Snapshot this pump before dispatch. A drag or focus change can flush
+    // mouse motion from SDL's queue. Keep all events in order and leave
+    // anything posted by callbacks for the next pump.
+    // SDL owns queued text until the next pump. Dispatch synchronously
+    // without reentering SDL_PumpEvents, SDL_PollEvent or SDL_WaitEvent.
+    SDL_PumpEvents();
+    auto receive = [](SDL_Event* events, int count) {
+        return SDL_PeepEvents(events, count, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    };
+    SDL_Event local[16];
+    const int count = receive(local, std::size(local));
+    // Most ticks have no SDL events. Keep draining SDL every time, but
+    // reuse this tick's fresh clock for the 100 ms size fallback. Early
+    // wakes share an older tick_start and need their own time check.
+    auto& pending = screen.viewport.pending;
+    if (!count) {
+        const auto now = tick && !pending.deadline ? SDL_NS_TO_MS(screen.tick_start) : SDL_GetTicks();
+        if (now < screen.next_size_check && !pending.due(now)) return true;
+    }
+    // SDL made progress. Keep its socket eligible for the next input burst.
+    if (count > 0) screen.sources[0].revents &= ~POLLIN;
     const auto main_id = SDL_GetWindowID(screen.window);
     bool checked_size = false;
     bool checked_pointer = false;
@@ -1116,9 +1195,6 @@ bool stain_pump() {
         if (on_event) on_event(event);
     };
     auto dispatch = [&](SDL_Event& event) {
-        profile::add(profile::Stage::Pump);
-        // SDL made progress. Keep its socket eligible for the next input burst.
-        screen.sources[0].revents &= ~POLLIN;
         // Some keyboards report repeat as an adjacent up/down at the
         // same instant. Keep the repeat for text editing, but avoid ending
         // a gameplay hold. Never defer a release past this poll batch.
@@ -1175,17 +1251,6 @@ bool stain_pump() {
         } else if (event.type != SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) deliver(event);
         return true;
     };
-    // Snapshot this pump before dispatch. A drag or focus change can flush
-    // mouse motion from SDL's queue. Keep all events in order and leave
-    // anything posted by callbacks for the next pump.
-    // SDL owns queued text until the next pump. Dispatch synchronously
-    // without reentering SDL_PumpEvents, SDL_PollEvent or SDL_WaitEvent.
-    SDL_PumpEvents();
-    auto receive = [](SDL_Event* events, int count) {
-        return SDL_PeepEvents(events, count, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
-    };
-    SDL_Event local[16];
-    const int count = receive(local, std::size(local));
     std::unique_ptr<SDL_Event[]> overflow;
     int extra = 0;
     if (count == int(std::size(local))) {
@@ -1195,18 +1260,32 @@ bool stain_pump() {
             extra = receive(overflow.get(), remaining);
         }
     }
-    for (int i = 0; i < count; ++i)
-        if (!dispatch(local[i])) return false;
-    for (int i = 0; i < extra; ++i)
-        if (!dispatch(overflow[i])) return false;
+    // Count the prefix through quit once, including across an overflow.
+    unsigned dispatched = 0;
+    auto drain = [&](SDL_Event* events, int size) {
+        for (int i = 0; i < size; ++i) {
+            ++dispatched;
+            if (!dispatch(events[i])) return false;
+        }
+        return true;
+    };
+    const bool running = drain(local, count) && drain(overflow.get(), extra);
+    if (dispatched) profile::add(profile::Stage::Pump, dispatched);
+    if (!running) return false;
+    if (count > 0) {
+        screen.menu.reset();
+        screen.cadence.activity(screen.tick_start);
+    }
     if (have_release) deliver(release);
     // Also recover a final configure that produced no window event.
     if (!checked_size && SDL_GetTicks() >= screen.next_size_check) sync_pixels(main_id);
-    auto& pending = screen.viewport.pending;
-    if (pending.deadline) pending.poll(SDL_GetTicks(), [] {
-        wl_surface_commit(screen.viewport.destination());
-        wl_display_flush(static_cast<wl_display*>(screen.connection));
-    }, SDL_GetWindowFlags(screen.window));
+    if (pending.deadline) {
+        const auto now = SDL_GetTicks();
+        if (pending.due(now)) pending.poll(now, [] {
+            wl_surface_commit(screen.viewport.destination());
+            wl_display_flush(static_cast<wl_display*>(screen.connection));
+        }, SDL_GetWindowFlags(screen.window));
+    }
     publish_change();
     return true;
 }
@@ -1215,7 +1294,8 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
     profile::Scope wait(profile::Stage::Wait);
     const auto now = SDL_GetTicksNS();
     auto& fds = screen.sources;
-    if (!screen.waiting) {
+    const bool first_wait = !screen.waiting;
+    if (first_wait) {
         if (!screen.tick_start) screen.tick_start = now;
         screen.waiting = true;
         fds[0] = {screen.connection_fd, POLLIN, 0};
@@ -1224,13 +1304,29 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
     }
     // A pointer-only seat can be active without keyboard focus. A retained
     // pointer must not override an explicit background cap or minimization.
-    const bool idle = screen.background.active() || screen.visibility != Visibility::Visible ||
+    const bool capped = screen.background.active();
+    const bool idle = capped || screen.visibility != Visibility::Visible ||
                       (!screen.focused && !screen.mouse_inside);
     const auto target = stain::framerate::target();
-    const bool in_game = target > 500 &&
-        stain::join::state.load(std::memory_order_relaxed).phase == StainFrameState::Phase::Game;
-    const auto budget = stain::framerate::tick_ns(target, screen.ready, idle, in_game);
-    const auto deadline = screen.tick_start + budget;
+    using Phase = StainFrameState::Phase;
+    const auto state = stain::join::state.load(std::memory_order_relaxed);
+    const bool in_game = state.phase == Phase::Game;
+    auto budget = stain::framerate::tick_ns(target, screen.ready, idle, in_game);
+    // Only relax the fallback poll for messages that have no wake source.
+    // Keep SDL and looper wakes armed and restore the normal deadline in
+    // the same tick as input, including an early wake during a quiet tick.
+    const bool wakeable = screen.posted >= 0 && (!screen.connection || screen.connection_fd >= 0);
+    if (in_game && target >= 2400 && screen.ready && !idle && wakeable) {
+        budget = screen.cadence.budget(now, target, first_wait, stain_frames);
+    } else if (screen.cadence.sample) screen.cadence.reset();
+    if (screen.ready && !idle && wakeable &&
+        (state.phase == Phase::Menu || state.phase == Phase::Left || state.phase == Phase::Failed)) {
+        // A source can remain readable and be masked after an early wake.
+        // Only the first wait of a tick has all its sources armed.
+        if (screen.menu.quiet(now) && first_wait) budget = 2'000'000;
+    } else screen.menu.reset();
+    auto deadline = screen.tick_start + budget;
+    if (screen.resume_by) deadline = std::min(deadline, screen.resume_by);
     if (now < deadline) {
         // Only suppress sources that stayed ready through the last pump.
         // A guest can leave an fd readable indefinitely. Keep its separate
@@ -1239,7 +1335,14 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
         if (busy(fds[0])) fds[0].fd = -1;
         if (busy(fds[2]))
             fds[2].fd = fds[2].fd == looper_fd && frame_fd != looper_fd ? frame_fd : -1;
-        timespec left{0, static_cast<long>(deadline - now)};
+        // Extend only an uninterrupted idle wait with working wake sources.
+        // A readable source, even a stuck looper, keeps the regular deadline.
+        auto timeout = deadline;
+        if (capped && first_wait && wakeable) {
+            const auto fps = stain::framerate::background_target();
+            timeout = std::max(deadline, screen.tick_start + stain::framerate::background_tick_ns(fps));
+        }
+        timespec left{0, static_cast<long>(timeout - now)};
         if (ppoll(fds, 3, &left, nullptr) > 0) {
             // One wake may have multiple sources.
             profile::add(profile::Stage::Wait);
@@ -1261,7 +1364,7 @@ bool stain_display_wait(int looper_fd, int frame_fd) {
         // The host had already used the full tick budget before waiting.
         profile::record(profile::Stage::WaitOverrun, now - deadline);
     }
-    screen.tick_start = 0;
+    screen.tick_start = screen.resume_by = 0;
     screen.waiting = false;
     return true;
 }

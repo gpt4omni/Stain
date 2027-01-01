@@ -3,6 +3,7 @@
 #include "display.h"
 #include "join.h"
 #include "looper.h"
+#include "profile.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <latch>
 #include <numeric>
+#include <string>
 #include <string_view>
 #include <sys/eventfd.h>
 #include <thread>
@@ -23,6 +25,7 @@
 // The display bridge still handles successful presents, including focus
 // changes and waits. Replace only the driver and the frame meter.
 static std::atomic<unsigned> mock_presents{};
+unsigned long long stain_frames() { return mock_presents.load(std::memory_order_relaxed); }
 static thread_local std::latch* submitted;
 extern "C" int vkQueuePresentKHR(void*, const void*) { return 0; }
 void stain_present() {
@@ -46,9 +49,13 @@ int64_t ns(clockid_t clock = CLOCK_MONOTONIC) {
     return t.tv_sec * 1'000'000'000LL + t.tv_nsec;
 }
 
+int64_t percentile(const auto& sorted, int p) {
+    return sorted[(p * sorted.size() + 99) / 100 - 1];
+}
+
 void report(const char* name, auto& samples, int expected) {
     std::sort(samples.begin(), samples.end());
-    auto us = [&](int p) { return samples[(p * samples.size() + 99) / 100 - 1] / 1000.; };
+    auto us = [&](int p) { return percentile(samples, p) / 1000.; };
     std::printf("  %s %zu/%d p50 %.1f p95 %.1f p99 %.1f us", name, samples.size(),
                 expected, us(50), us(95), us(99));
 }
@@ -154,6 +161,63 @@ void compare(int hz, bool stress = false) {
     wake.print(stress ? "steady" : "on ready");
 }
 
+// Time one SDL snapshot and its callbacks, excluding queue construction.
+// Cover empty polls and both sides of the 16-event inline buffer boundary.
+void input() {
+    if (!stain_pump()) fail("initial input pump failed");
+    static int received;
+    stain_on_event([](const SDL_Event& event) {
+        if (event.type == SDL_EVENT_MOUSE_MOTION) ++received;
+    });
+    std::array<SDL_Event, 256> motion{};
+    for (int i = 0; i < int(motion.size()); ++i) {
+        auto& m = motion[i].motion;
+        m.type = SDL_EVENT_MOUSE_MOTION;
+        m.which = 1;
+        m.x = 640;
+        m.y = 360;
+        m.xrel = i % 2 ? -.5f : .5f;
+        m.yrel = i % 3 ? .25f : -.25f;
+    }
+    std::array<int64_t, 2048> samples;
+    std::printf("SDL dummy, %zu pumps per case, excluding enqueue time\n", samples.size());
+    for (bool counters : {false, true}) {
+        if (counters) {
+            // start() selects the UI thread's counters. Remove the empty
+            // output immediately, before warm-up, and never publish a trace.
+            char dir[] = "/tmp/stain-input-XXXXXX";
+            if (!mkdtemp(dir)) fail("cannot create profile directory");
+            auto path = std::string(dir) + "/trace";
+            if (!setenv("STAIN_TRACE_FILE", path.c_str(), 1)) {
+                stain::profile::start("1");
+                unsetenv("STAIN_TRACE_FILE");
+            }
+            if (!stain::profile::enabled()) {
+                rmdir(dir);
+                fail("cannot start UI profiling");
+            }
+            if (unlink(path.c_str()) || rmdir(dir)) fail("cannot remove temporary profile");
+        }
+        for (int count : {0, 1, 8, 16, 17, 64, 256}) {
+            for (int trial = -64; trial < int(samples.size()); ++trial) {
+                for (int i = 0; i < count; ++i)
+                    if (!SDL_PushEvent(&motion[i])) fail("motion rejected");
+                received = 0;
+                const auto start = ns();
+                if (!stain_pump()) fail("input pump failed");
+                const auto elapsed = ns() - start;
+                if (received != count) fail("wrong motion count");
+                if (trial >= 0) samples[trial] = elapsed;
+            }
+            std::sort(samples.begin(), samples.end());
+            std::printf("  counters %-3s  %3d motion events/pump  p50 %lld p95 %lld p99 %lld ns\n",
+                        counters ? "on" : "off", count, static_cast<long long>(percentile(samples, 50)),
+                        static_cast<long long>(percentile(samples, 95)), static_cast<long long>(percentile(samples, 99)));
+        }
+    }
+    stain_on_event(nullptr);
+}
+
 void window_event(SDL_EventType type) {
     SDL_Event event{};
     event.window.type = type;
@@ -190,6 +254,8 @@ void check() {
         fail("drift or catch-up in background schedule");
 }
 
+void idle();
+
 void background() {
     const unsigned target = stain::framerate::background_target();
     std::printf("background target %u (0 disables), mock Vulkan presents\n", target);
@@ -217,6 +283,12 @@ void background() {
     std::printf("  SDL thread %.1f us\n", (ns() - ui) / 1000.);
     window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
     trial("focused");
+    window_event(SDL_EVENT_WINDOW_MINIMIZED);
+    window_event(SDL_EVENT_WINDOW_FOCUS_GAINED); // Out-of-order gain while still minimized.
+    trial("minimized");
+    window_event(SDL_EVENT_WINDOW_RESTORED);
+    window_event(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    idle(); // Hidden without a separate focus loss.
     for (bool teardown : {false, true}) {
         window_event(SDL_EVENT_WINDOW_FOCUS_LOST);
         std::latch ready(1);
@@ -361,14 +433,16 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc > 2 || (argc == 2 && mode != "--rates" && mode != "--stress" && mode != "--dispatch" &&
-                    mode != "--pacing" && mode != "--background"))
-        fail("usage: stain-latency [--rates|--stress|--dispatch|--pacing|--background|--check]");
+                    mode != "--pacing" && mode != "--background" && mode != "--input"))
+        fail("usage: stain-latency [--rates|--stress|--dispatch|--pacing|--background|--input|--check]");
     if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "dummy", SDL_HINT_OVERRIDE) ||
         !stain_display(nullptr, nullptr) || !ALooper_prepare(0) || !AChoreographer_getInstance())
         fail("cannot initialize dummy display or Android timer");
     stain_on_event(receive);
     stain_display_client_ready(true);
-    if (mode == "--background") {
+    if (mode == "--input") {
+        input();
+    } else if (mode == "--background") {
         background();
     } else if (mode == "--pacing") {
         window_event(SDL_EVENT_WINDOW_SHOWN);

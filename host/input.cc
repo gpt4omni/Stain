@@ -13,7 +13,9 @@
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
+#include <optional>
 #include <string_view>
 
 namespace {
@@ -33,7 +35,7 @@ jlong uptime(Uint64 timestamp) {
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return ts.tv_sec * 1000000000LL + ts.tv_nsec - jlong(ticks);
     }();
-    return (origin + jlong(timestamp ? timestamp : SDL_GetTicksNS())) / 1000000;
+    return (origin + jlong(timestamp)) / 1000000;
 }
 
 // GameActivity exposes Android KeyEvent codes and Unicode. The engine's
@@ -134,6 +136,7 @@ SDL_Keymod key_modifier(const SDL_KeyboardEvent& e) {
     // Modifier metadata follows the layout, even though gameplay uses
     // physical keys. A remapped Caps Lock can be another left Ctrl.
     auto key = e.key ? e.key : SDL_SCANCODE_TO_KEYCODE(e.scancode);
+    if (key < SDLK_LCTRL || key > SDLK_RGUI) return 0;
     for (const auto& m : modifier_keys)
         if (key == m.key) return m.mask;
     return 0;
@@ -154,7 +157,7 @@ struct HeldKey {
     SDL_KeyboardID keyboard;
     jint repeats;
     SDL_Keymod modifier;
-    jlong down;
+    Uint64 down_ns;
 };
 struct Pointer {
     jint id;
@@ -167,8 +170,8 @@ struct Motion {
     jint buttons, count;
     // Retain window coordinates (mouse) or normalized positions (touch).
     // Every finger, including stationary ones, shares the event's transform.
-    std::array<Pointer, 8> points; // GameActivity's default pointer limit
     SDL_FPoint scale;
+    std::array<Pointer, 8> points; // GameActivity's default pointer limit
 
     SDL_FPoint position(int i) const {
         return {points[i].x * scale.x, points[i].y * scale.y};
@@ -188,13 +191,15 @@ struct Event {
 // Only the SDL event thread dispatches input and advances the camera.
 // Keep its held keys and pointer state out of each worker's TLS.
 HeldKey keys[SDL_SCANCODE_COUNT];
-Motion mouse, touch;
+// Keep the buttons, transform and first pointer on one line.
+alignas(64) Motion mouse, touch;
 
 // No JNI allocation per event. Only the callback's thread can read it.
 thread_local const Event* current;
-thread_local SDL_Keymod modifiers;
+
+SDL_Keymod modifiers;
 constexpr auto chord = SDL_KMOD_CTRL | SDL_KMOD_ALT | SDL_KMOD_GUI | SDL_KMOD_SHIFT | SDL_KMOD_MODE;
-thread_local bool mouse_direct, cursor_restored;
+bool mouse_direct, cursor_restored;
 struct Camera {
     // Accumulate the deltas already sent to the engine. A resize can
     // change the two scales independently, including at a fixed resolution.
@@ -204,34 +209,58 @@ struct Camera {
     SDL_WindowID window;
     bool centered;
 };
-thread_local Camera camera;
+constinit Camera camera{};
 
-// First person and Shift Lock share the same center-lock bit. Shift Lock
-// keeps it set across zooms. With a free pointer require an actual lock
-// shortly after a zoom-in, so regular scrolling leaves pacing alone.
+// The engine can enter first person even when SDL rejects relative mode.
+// Shift Lock uses the same center bit but can keep it set across zooms.
+bool native_centered;
 struct {
-    Uint64 until;
+    Uint64 edge_until, follow_until;
     unsigned attempt;
 } zoom;
 
-void arm_zoom(float dy) {
-    zoom = {};
-    if ((!camera.centered && dy < 0) || mouse.buttons || !stain_display_focused() ||
-        (modifiers & chord) || stain_ime_active()) return;
-    const auto game = stain::join::state.load(std::memory_order_relaxed);
-    if (game.phase != StainFrameState::Phase::Game) return;
-    if (camera.centered) stain_zoom_transition();
-    else zoom = {SDL_GetTicksNS() + 300'000'000, game.attempt};
+bool zoom_drag() { return mouse_direct && (mouse.buttons & 2); }
+
+bool zoom_allowed() {
+    return (!mouse.buttons || zoom_drag()) && !(modifiers & chord) &&
+           stain_display_focused() && !stain_ime_active();
 }
 
-void check_zoom() {
+void arm_zoom(float dy) {
+    const auto game = stain::join::state.load(std::memory_order_relaxed);
+    if (game.phase != StainFrameState::Phase::Game || !zoom_allowed()) {
+        zoom = {};
+        return;
+    }
+    if (zoom.attempt != game.attempt) zoom = {0, 0, game.attempt};
+    const auto now = SDL_GetTicksNS();
+    // A reversal can arrive before the first lock poll. Preserve the
+    // original entry deadline without extending it on free zoom-out.
+    if (native_centered || dy > 0) zoom.edge_until = now + 300'000'000;
+    // A right drag pins the pointer and deliberately defers native lock
+    // changes. The wheel still zooms, even across both first-person edges.
+    if (native_centered || zoom_drag() || (zoom.follow_until && now <= zoom.follow_until))
+        stain_zoom_transition();
+}
+
+void check_zoom(bool centered) {
+    native_centered = centered;
     const auto pending = zoom;
     zoom = {};
-    if (!pending.until || mouse.buttons || (modifiers & chord) ||
-        SDL_GetTicksNS() > pending.until || !stain_display_focused() || stain_ime_active()) return;
+    if (!pending.edge_until || !zoom_allowed()) return;
+    const auto now = SDL_GetTicksNS();
     const auto game = stain::join::state.load(std::memory_order_relaxed);
-    if (game.phase == StainFrameState::Phase::Game && game.attempt == pending.attempt)
-        stain_zoom_transition();
+    // A held zoom key can reach the boundary long after the initial press.
+    const bool held = keys[centered ? SDL_SCANCODE_I : SDL_SCANCODE_O].route == HeldKey::Direct;
+    if ((!held && now > pending.edge_until) || game.phase != StainFrameState::Phase::Game ||
+        game.attempt != pending.attempt) return;
+    // Start a full fade at the actual edge. On exit the pointer can be
+    // free several wheel steps before the avatar is fully visible. Give
+    // those steps one second from unlock, never from the last free scroll.
+    zoom.attempt = game.attempt;
+    if (centered) zoom.edge_until = pending.edge_until;
+    else zoom.follow_until = now + 1'000'000'000;
+    stain_zoom_transition();
 }
 
 void* native(const char* name, const char* signature) {
@@ -249,8 +278,18 @@ using MotionCallback = jboolean (*)(JNIEnv*, jobject, jlong, jobject,
 struct Target {
     jobject activity;
     jlong handle;
-    jlong time;
+    Uint64 timestamp;
     const StainDirectInput* direct;
+    mutable std::optional<Uint64> sampled{};
+
+    // Keep key holds on the SDL clock. Only GameActivity needs Android
+    // uptime. An unstamped SDL event shares one sample across callbacks.
+    Uint64 ticks() const {
+        if (timestamp) return timestamp;
+        if (!sampled) sampled = SDL_GetTicksNS();
+        return *sampled;
+    }
+    jlong time() const { return uptime(ticks()); }
 
     // A gesture that began before engine initialization finishes on its
     // original path, including the last button release.
@@ -265,6 +304,12 @@ struct Target {
             direct->key(stain_env(), direct->graphics, down, code.scan, code.android, JNI_FALSE);
             return;
         }
+        android_key(k, code, down, unicode, canceled);
+    }
+
+    // Keep the JNI fallback and its temporary Event out of direct dispatch.
+    [[gnu::noinline]] void android_key(const HeldKey& k, KeyCode code, bool down,
+                                      jint unicode, bool canceled) const {
         static auto press = reinterpret_cast<KeyCallback>(
             native("onKeyDownNative", key_signature));
         static auto release = reinterpret_cast<KeyCallback>(
@@ -272,22 +317,22 @@ struct Target {
         static jobject object = stain_object("android/view/KeyEvent");
         auto callback = down ? press : release;
         if (!callback) return;
-        Event e{object, Keyboard, 1, down ? Down : Up, meta_state(modifiers), time, k.down,
+        Event e{object, Keyboard, 1, down ? Down : Up, meta_state(modifiers), time(), uptime(k.down_ns),
                 code.android, code.scan, down ? k.repeats : 0, unicode, canceled ? 0x20 : 0};
         current = &e;
         callback(stain_env(), activity, handle, object);
         current = nullptr;
     }
 
-    void motion(const Motion& state, jint action, jint button = 0,
-                float dx = 0, float dy = 0, float sx = 0, float sy = 0) const {
+    [[gnu::noinline]] void motion(const Motion& state, jint action, jint button = 0,
+                                  float dx = 0, float dy = 0, float sx = 0, float sy = 0) const {
         static auto callback = reinterpret_cast<MotionCallback>(
             native("onTouchEventNative", motion_signature));
         static jobject object = stain_object("android/view/MotionEvent");
         if (!callback) return;
         bool is_mouse = &state == &mouse;
         Event e{object, is_mouse ? Mouse : Touchscreen, is_mouse ? 2 : 3,
-                action, meta_state(modifiers), time, state.down};
+                action, meta_state(modifiers), time(), state.down};
         e.motion = &state;
         e.action_button = button;
         e.dx = dx;
@@ -296,7 +341,7 @@ struct Target {
         e.vscroll = sy;
         current = &e;
         callback(stain_env(), activity, handle, object, state.count, 0,
-                 e.device, e.source, action, time, e.down, 0, e.meta,
+                 e.device, e.source, action, e.time, e.down, 0, e.meta,
                  button, state.buttons, 0, 0, 1.f, 1.f);
         current = nullptr;
     }
@@ -440,7 +485,9 @@ void keyboard(const Target& target, const SDL_KeyboardEvent& e, bool ime_consume
         if (ime_consumed) route = HeldKey::Consumed;
         else if (target.direct) route = target.direct->key ? HeldKey::Direct : HeldKey::Fallback;
         if (route == HeldKey::Direct && start_pan(*target.direct, e)) route = HeldKey::Pan;
-        key = {route, e.which, 0, key_modifier(e), target.time};
+        key = {route, e.which, 0, key_modifier(e), target.ticks()};
+        if (route == HeldKey::Direct && (e.scancode == SDL_SCANCODE_I || e.scancode == SDL_SCANCODE_O))
+            arm_zoom(e.scancode == SDL_SCANCODE_I ? 1.f : -1.f);
     } else if (down) {
         // Gameplay needs a single press even if GameActivity handles it.
         // Bootstrap and the text editor still receive desktop repeats.
@@ -571,7 +618,7 @@ void cancel_buttons(const Target& target, SDL_MouseButtonFlags held = 0) {
     if (!mouse.buttons) mouse.down = 0;
 }
 
-void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
+[[gnu::noinline]] void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     if (e.which == SDL_TOUCH_MOUSEID) return;
     if (!e.button || e.button >= std::size(button_bits)) return;
     const jint button = button_bits[e.button];
@@ -581,7 +628,7 @@ void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     if (down == bool(mouse.buttons & button)) return;
     bool first = !mouse.buttons;
     if (first) {
-        mouse.down = target.time;
+        mouse.down = target.time();
         mouse_direct = direct != nullptr;
     }
     if (down) mouse.buttons |= button;
@@ -606,7 +653,7 @@ void mouse_button(const Target& target, const SDL_MouseButtonEvent& e) {
     }
 }
 
-void finger(const Target& target, const SDL_TouchFingerEvent& e) {
+[[gnu::noinline]] void finger(const Target& target, const SDL_TouchFingerEvent& e) {
     if (e.touchID == SDL_MOUSE_TOUCHID) return;
     auto& points = touch.points;
     int i = 0;
@@ -625,7 +672,7 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
         auto end = points.begin() + touch.count;
         while (std::any_of(points.begin(), end, [id](const Pointer& p) { return p.id == id; })) ++id;
         points[i] = {id, 0, 0, 0, e.touchID, e.fingerID};
-        if (!touch.count) touch.down = target.time;
+        if (!touch.count) touch.down = target.time();
         ++touch.count;
     }
     auto& p = points[i];
@@ -644,20 +691,22 @@ void finger(const Target& target, const SDL_TouchFingerEvent& e) {
 
 void stain_input_camera(bool locked_center, const StainDirectInput* direct) {
     if (panning()) advance_pan(direct, SDL_GetTicksNS(), false);
+    // A native lock can outlive a rejected capture. Retry it or any unlock
+    // deferred by a drag on the next poll.
+    if (locked_center == bool(camera.window) && locked_center == native_centered) return;
     // The native also reports some right drags as center locks. Preserve
     // the drag's anchor until button-up and then follow the next poll.
     // Keep GameActivity gestures absolute until their final release.
     if ((mouse.buttons & 2) || (mouse.buttons && !mouse_direct)) return;
-    const bool centered = camera.centered;
-    if (locked_center && !camera.window) capture_camera(SDL_GetKeyboardFocus(), true);
-    if (!locked_center) release_camera(true);
-    if (!centered && camera.centered) check_zoom();
+    if (locked_center != native_centered) check_zoom(locked_center);
+    if (locked_center) capture_camera(SDL_GetKeyboardFocus(), true);
+    else release_camera(true);
 }
 
 void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
                         const StainDirectInput* direct, bool ime_consumed) {
     stain::profile::Scope input_time(stain::profile::Stage::Input);
-    Target target{activity, handle, uptime(event.common.timestamp), direct};
+    Target target{activity, handle, event.common.timestamp, direct};
     if (ime_consumed && panning()) stop_panning();
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
@@ -668,9 +717,12 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
         keyboard(target, event.key, ime_consumed);
         break;
     case SDL_EVENT_KEYBOARD_REMOVED:
+        // One removal can release both direct and GameActivity keys.
+        target.ticks();
         if (event.kdevice.which) cancel_keys(target, event.kdevice.which);
         break;
     case SDL_EVENT_MOUSE_REMOVED:
+        target.ticks();
         // SDL drops the device without sending button ups. Absolute presses
         // use an aggregate mouse ID, so check what other devices still hold.
         if (mouse.buttons) cancel_buttons(target, SDL_GetMouseState(nullptr, nullptr));
@@ -737,7 +789,11 @@ void stain_direct_input(const SDL_Event& event, jobject activity, jlong handle,
     case SDL_EVENT_WINDOW_HIDDEN:
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_DESTROYED:
+        // Timestamp every cancellation at the same edge, before leaving
+        // capture or running a direct callback that might take time.
+        target.ticks();
         zoom = {};
+        native_centered = false;
         release_camera(false);
         cancel_keys(target);
         cancel_buttons(target);
@@ -755,9 +811,23 @@ bool stain_input_call(jobject receiver, const char* name, const char* signature,
                       const jvalue* args, jvalue& result) {
     if (!current || receiver != current->object) return false;
     const auto& e = *current;
-    std::string_view method(name), sig(signature);
+    std::string_view method(name);
     result = {};
-    if (method == "getAction") result.i = e.action;
+    if (e.motion && method == "getAxisValue") {
+        if (!args) return false;
+        const auto& m = *e.motion;
+        const int index = std::strcmp(signature, "(II)F") == 0 ? args[1].i : 0;
+        if (index < 0 || index >= m.count) return false;
+        switch (args[0].i) {
+        case 0: result.f = m.position(index).x; break;
+        case 1: result.f = m.position(index).y; break;
+        case 2: result.f = m.points[index].pressure; break;
+        case 9: result.f = e.vscroll; break;
+        case 10: result.f = e.hscroll; break;
+        case 27: result.f = e.dx; break;
+        case 28: result.f = e.dy; break;
+        }
+    } else if (method == "getAction") result.i = e.action;
     else if (method == "getEventTime") result.j = e.time;
     else if (method == "getDownTime") result.j = e.down;
     else if (method == "getSource") result.i = e.source;
@@ -782,10 +852,7 @@ bool stain_input_call(jobject receiver, const char* name, const char* signature,
                  method == "getEdgeFlags") result.i = 0;
         else if (method == "getXPrecision" || method == "getYPrecision") result.f = 1.f;
         else {
-            bool axis = method == "getAxisValue";
-            int index = 0;
-            if (args && axis && sig == "(II)F") index = args[1].i;
-            if (args && !axis && sig.starts_with("(I)")) index = args[0].i;
+            const int index = args && std::strncmp(signature, "(I)", 3) == 0 ? args[0].i : 0;
             if (index < 0 || index >= m.count) return false;
             const auto& p = m.points[index];
             if (method == "getPointerId") result.i = p.id;
@@ -793,17 +860,7 @@ bool stain_input_call(jobject receiver, const char* name, const char* signature,
             else if (method == "getX" || method == "getRawX") result.f = m.position(index).x;
             else if (method == "getY" || method == "getRawY") result.f = m.position(index).y;
             else if (method == "getPressure") result.f = p.pressure;
-            else if (axis && args) {
-                switch (args[0].i) {
-                case 0: result.f = m.position(index).x; break;
-                case 1: result.f = m.position(index).y; break;
-                case 2: result.f = p.pressure; break;
-                case 9: result.f = e.vscroll; break;
-                case 10: result.f = e.hscroll; break;
-                case 27: result.f = e.dx; break;
-                case 28: result.f = e.dy; break;
-                }
-            } else return false;
+            else return false;
         }
     }
     return true;

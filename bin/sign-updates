@@ -1,0 +1,123 @@
+#!/usr/bin/python3 -I
+"""Sign the Stain AppImage and native release index for the two published tags."""
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+UPDATES = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/updates.py"))
+MANIFEST = UPDATES["MANIFEST"]
+SIGNATURE = MANIFEST + ".sig"
+MAX_METADATA = 16384
+
+
+def stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+
+
+def describe(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= UPDATES["MAX_DOWNLOAD"]:
+            raise ValueError(f"Expected a nonempty regular package within the download limit at {path}")
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+    return {"size": info.st_size, "sha256": digest}, stamp(info)
+
+
+def unchanged(output, stage):
+    # OpenPGP signatures carry signing times. Keep the original pair when
+    # re-running a release, but only after verifying both the new and old signatures.
+    for name in (MANIFEST, SIGNATURE):
+        try:
+            info = (output / name).lstat()
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_METADATA:
+            return False
+    if (output / MANIFEST).read_bytes() != (stage / MANIFEST).read_bytes():
+        return False
+    previous = stage / "previous"
+    previous.mkdir()
+    for name in (MANIFEST, SIGNATURE):
+        (previous / name).write_bytes((output / name).read_bytes())
+    try:
+        UPDATES["verify"](previous)
+    except UPDATES["UpdateError"]:
+        return False
+    return True
+
+
+def sign(output, arm):
+    version = UPDATES["VERSION"]
+    build = UPDATES["ARM_BUILD"]
+    UPDATES["version_tuple"](version)
+    if type(build) is not int or not 1 <= build <= 999999:
+        raise ValueError("Invalid ARM64 build number")
+    if (output.name, arm.name) != (f"v{version}", f"v{version}-arm64.{build}"):
+        raise ValueError(f"Expected release directories v{version} and v{version}-arm64.{build}")
+    key = os.environ.get("STAIN_FLATPAK_SIGN", "")
+    home = os.environ.get("STAIN_FLATPAK_GNUPGHOME", "")
+    if not re.fullmatch(r"[0-9A-Fa-f]{40}(?:[0-9A-Fa-f]{24})?", key) or not home or not Path(home).is_dir():
+        raise ValueError("Set STAIN_FLATPAK_SIGN to a full fingerprint and STAIN_FLATPAK_GNUPGHOME to its signing directory")
+    files = (output / f"Stain-{version}-x86_64.AppImage",
+             output / f"Stain-{version}-x86_64-native.tar.gz",
+             arm / f"Stain-{version}-aarch64.AppImage")
+    assets, stamps = {}, {}
+    for path in files:
+        assets[path.name], stamps[path] = describe(path)
+    document = {"schema": 1, "product": UPDATES["APP_ID"], "version": version,
+                "arm_build": build, "assets": assets}
+    with tempfile.TemporaryDirectory(dir=output, prefix=".sign-updates-") as work:
+        stage = Path(work)
+        manifest = stage / MANIFEST
+        signature = stage / SIGNATURE
+        manifest.write_text(json.dumps(document, sort_keys=True, indent=2) + "\n", encoding="ascii")
+        subprocess.run(["/usr/bin/gpg", "--no-options", "--batch", "--homedir", Path(home).resolve(),
+                        "--local-user", key, "--output", signature, "--detach-sign", manifest],
+                       check=True, stdin=subprocess.DEVNULL)
+        if any(not 0 < p.stat().st_size <= MAX_METADATA for p in (manifest, signature)):
+            raise ValueError("Release metadata exceeds the updater's download limit")
+        UPDATES["verify"](stage)
+        for path in files:
+            if stamp(path.lstat()) != stamps[path]:
+                raise ValueError(f"Package changed while signing {path}")
+        if unchanged(output, stage):
+            return
+        for name in (MANIFEST, SIGNATURE):
+            target = output / name
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise ValueError(f"Expected a regular file at {target}")
+        for path in (manifest, signature):
+            path.chmod(0o644)
+            path.replace(output / path.name)
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("Usage: bin/sign-updates X86_64_RELEASE_DIR ARM64_RELEASE_DIR")
+    output, arm = (Path(arg).absolute() for arg in sys.argv[1:])
+    lock = os.open(output, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sign(output, arm)
+    finally:
+        os.close(lock)
+    for name in (MANIFEST, SIGNATURE):
+        print(output / name)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, subprocess.SubprocessError, UPDATES["UpdateError"]) as error:
+        raise SystemExit(f"Cannot sign Stain updates. {error}") from error

@@ -13,7 +13,7 @@ import stat
 import sys
 
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 USAGE = "Usage: stain diagnostics [--json]"
 DESKTOPS = {
     "gnome": "GNOME", "kde": "KDE", "plasma": "KDE", "xfce": "Xfce", "mate": "MATE",
@@ -32,6 +32,10 @@ PROFILE_FIELDS = {
     "median_p99_ms": "median p99 {} ms", "max_ms": "max {} ms",
     "long_gaps_per_minute": "{} gaps/min over 100 ms",
     "median_rss_mib": "median RSS {} MiB", "sampled_peak_rss_mib": "sampled peak RSS {} MiB",
+    "median_rss_anon_mib": "median anonymous {} MiB", "median_rss_file_mib": "median file-backed {} MiB",
+    "median_rss_shmem_mib": "median shared memory {} MiB",
+    "render_width": "render width {} px", "render_height": "render height {} px",
+    "applied_scale_pct": "applied scale {}%",
     "cpu_cores": "{} CPU cores",
 }
 RECORD_BYTES = 65536
@@ -159,10 +163,23 @@ def profile_summary(data):
         gaps = run.long_gaps_per_minute if run.gap_wall == run.wall else None
         metrics = {
             "seconds": (run.wall / 1000, 3), "fps": (run.fps, 2), "median_low_1pct_fps": (low, 2),
-            "median_p99_ms": (run.typical("p99_ms"), 3), "max_ms": (run.worst or None, 3),
+            "median_p99_ms": (run.typical("p99_ms") if not run.dropped else None, 3),
+            "max_ms": (run.worst or None, 3),
             "long_gaps_per_minute": (gaps, 2), "median_rss_mib": (run.median_rss, 1),
             "sampled_peak_rss_mib": (max(run.game_rss, default=None), 1), "cpu_cores": (run.cores, 2),
         }
+        if parts := run.median_rss_parts:
+            for name, value in zip(("anon", "file", "shmem"), parts):
+                metrics[f"median_rss_{name}_mib"] = (value, 1)
+        # Avoid claiming a single render size when the player resized or
+        # checkpoints disagreed. Only include measured dimensions.
+        resize = run.work.get("display_resize")
+        if len(run.sizes) == 1 and not (resize and resize.calls):
+            (width, height), = run.sizes
+            if all(type(n) is int and 0 < n <= 65535 for n in (width, height)):
+                metrics.update(render_width=(width, 0), render_height=(height, 0))
+        if len(run.geometry) == 1 and None not in run.geometry:
+            metrics["applied_scale_pct"] = (next(iter(run.geometry))[-1], 0)
         return backend, {key: round(value, digits) for key, (value, digits) in metrics.items()
                          if number(value) is not None}
     except (OSError, ImportError, ValueError, ArithmeticError, TypeError, KeyError, AttributeError, RecursionError):

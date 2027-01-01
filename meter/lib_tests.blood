@@ -79,6 +79,14 @@ priv fn check_ranks(samples: [u32], sorted: [u32]) {
     let s = summary(samples, 1200.0)
     let n = sorted.len()
     assert s.frames == n
+    let elapsed: u64 = 0
+    let within: u64 = 0
+    for us in sorted {
+        elapsed += us.to_u64()
+        if us <= 833 { within += 1 }
+    }
+    assert s.elapsed_us == elapsed && s.fps == n.to_f64() * 1000000.0 / elapsed.to_f64()
+    assert s.budget_us == 833 && s.within_budget_pct == within.to_f64() * 100.0 / n.to_f64()
     assert s.p50_us == sorted[(n - 1) / 2]
     assert s.p99_us == sorted[n - 1 - n / 100]
     assert s.max_us == sorted[n - 1]
@@ -93,7 +101,7 @@ priv fn check_ranks(samples: [u32], sorted: [u32]) {
 test "mixed and ordered windows agree with sorted ranks at tail boundaries" {
     let high = std.u32.MAX
     check_ranks([0, high, high - 1, high - 1], [high - 1, high - 1, high])
-    let counts: Vec<u64> = [1, 2, 99, 100, 101, 199, 200, 201, 1024]
+    let counts: Vec<u64> = [1, 2, 31, 32, 33, 99, 100, 101, 199, 200, 201, 1023, 1024, 1025]
     for count in counts {
         let samples: Vec<u32> = [0]
         let sorted: Vec<u32> = []
@@ -128,4 +136,18 @@ test "a 2000 FPS window and bursts use elapsed time and preserve the slowest ele
     assert s.p50_us == 250 && s.p99_us == 1000 && s.max_us == 2500
     assert s.low_1pct_fps == 11000000.0 / 26000.0
     assert s.within_budget_pct == 101200.0 / 1024.0
+}
+
+test "multi-window summaries preserve unsigned ranks after empty slots" {
+    let samples: Vec<u32> = []
+    let sorted: Vec<u32> = []
+    for _ in 0..1024 { samples.push(0) }
+    for i in 0..2049 {
+        // Twenty saturated stalls and values straddling the signed boundary.
+        let us = if i % 103 == 0 { std.u32.MAX } else { (2147483646 + i % 5).to_u32() }
+        samples.push(us)
+        sorted.push(us)
+    }
+    sorted.sort()
+    check_ranks(samples, sorted)
 }

@@ -93,7 +93,7 @@ class FlatpakVerifier(unittest.TestCase):
 
     def test_cancelled_check_cleans_runtime(self):
         apk = Path("game file.apk")
-        with patch.object(pkg.subprocess, "run", side_effect=SystemExit(143)) as run:
+        with patch("subprocess.run", side_effect=SystemExit(143)) as run:
             with self.assertRaises(SystemExit):
                 pkg.bundled_identity(apk)
         executable, *args = run.call_args.args[0]
@@ -103,11 +103,11 @@ class FlatpakVerifier(unittest.TestCase):
 
     def test_split_reuses_runtime_but_is_checked_separately(self):
         # A second base response must be rejected when a split is expected.
-        with patch.object(pkg.subprocess, "run") as run:
+        with patch("subprocess.run") as run:
             run.return_value.returncode = 0
             run.return_value.stdout = f"{','.join(pkg.SIGNERS)}\n{pkg.PACKAGE}\n1\n1.0\n\n".encode()
             with self.assertRaisesRegex(pkg.Error, "wrong split"):
-                pkg.verify_build(self.dest.parent)
+                self.enterContext(pkg.verified_build(self.dest.parent))
         base, split = [call.args[0] for call in run.call_args_list]
         self.assertEqual([base[-1].name, split[-1].name], [pkg.BASE, pkg.SPLIT])
         self.assertEqual(base[0], split[0])
@@ -116,14 +116,14 @@ class FlatpakVerifier(unittest.TestCase):
     def test_truncated_archive_never_executes(self):
         archive = self.dest / "runtime.tar.xz"
         archive.write_bytes(archive.read_bytes()[:-1])
-        with patch.object(pkg.subprocess, "run") as run:
+        with patch("subprocess.run") as run:
             with self.assertRaisesRegex(pkg.Error, "damaged"):
                 pkg.bundled_identity(Path("base.apk"))
             run.assert_not_called()
 
     def test_no_executable_scratch_fails_closed(self):
         noexec = SimpleNamespace(f_flag=os.ST_NOEXEC)
-        with patch.object(os, "statvfs", return_value=noexec), patch.object(pkg.subprocess, "run") as run:
+        with patch.object(os, "statvfs", return_value=noexec), patch("subprocess.run") as run:
             with self.assertRaisesRegex(pkg.Error, "executable temporary space"):
                 pkg.bundled_identity(Path("base.apk"))
             run.assert_not_called()

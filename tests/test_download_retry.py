@@ -25,7 +25,7 @@ class DownloadRetry(unittest.TestCase):
     def setUp(self):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.apk = Path(self.enterContext(tempfile.TemporaryDirectory())) / pkg.BASE
-        self.open = self.enterContext(patch.object(pkg.urllib.request, "build_opener")).return_value.open
+        self.open = self.enterContext(patch("urllib.request.build_opener")).return_value.open
         self.sleep = self.enterContext(patch("time.sleep"))
 
     def test_restarts_after_unavailable_and_truncated_responses(self):

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -19,7 +20,7 @@
 
 namespace {
 _jobject activity, key, motion;
-int objects;
+int objects, tick_reads;
 constexpr jlong handle = 0x123456789L;
 StainWindowSize window{1280, 720, 2.f, 2.f};
 SDL_Window* const main_window = reinterpret_cast<SDL_Window*>(&window);
@@ -73,6 +74,7 @@ struct Sample {
     float x, y, dx, dy, sx, sy, pressure;
 } sample;
 int motions, motion_meta;
+void (*inspect_motion)(jobject){};
 jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint history,
                     jint device, jint source, jint action, jlong time, jlong down, jint flags,
                     jint meta, jint button, jint buttons, jint classification, jint edges,
@@ -99,6 +101,7 @@ jboolean on_motion(JNIEnv*, jobject obj, jlong code, jobject e, jint count, jint
         get(e, "getToolType", "(I)I").i, time, down,
         axis(0), axis(1), axis(27), axis(28), axis(10), axis(9), axis(2)};
     motion_meta = meta;
+    if (inspect_motion) inspect_motion(e);
     ++motions;
     return true;
 }
@@ -455,8 +458,16 @@ void camera() {
     send(motion, SDL_EVENT_MOUSE_MOTION, &api);
     CHECK(sample.x == 1278 && sample.y == 40);
 
+    // The same request must retry after a failed capture, and after a
+    // held right button deferred an unlock.
+    reject_capture = true;
+    stain_input_camera(true);
+    CHECK(!relative);
+    reject_capture = false;
     stain_input_camera(true);
     send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    stain_input_camera(false);
+    CHECK(relative);
     send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
     CHECK(relative && warps == 1 && sample.x == 640 && sample.y == 360);
     stain_input_camera(false);
@@ -710,6 +721,55 @@ void camera() {
 // Keep the nanosecond clock independent of SDL key repeat and frame rate.
 Uint64 ticks = 10000000000;
 bool editing;
+void zero_timestamp_drag() {
+    // One SDL edge can emit two GameActivity callbacks. Even without a
+    // timestamp, do not sample a different uptime after the first callback.
+    SDL_Event e{};
+    e.button.button = SDL_BUTTON_LEFT;
+    e.button.x = 7;
+    e.button.y = 12;
+    e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+    const auto press = ticks;
+    static jlong down;
+    static int checked;
+    inspect_motion = [](jobject object) {
+        if (!checked) {
+            down = sample.time;
+            // The event can only be inspected by the dispatch thread.
+            std::thread([object] {
+                jvalue value{};
+                CHECK(!stain_input_call(object, "getAction", "()I", nullptr, value));
+            }).join();
+        }
+        const int actions[] = {0, 11, 2, 12, 1};
+        const int elapsed[] = {0, 0, 17, 43, 43};
+        CHECK(checked < 5 && sample.action == actions[checked]);
+        CHECK(sample.time == down + elapsed[checked] && sample.down == down);
+        CHECK(get(object, "getAxisValue", "(I)F", 0).f == sample.x);
+        CHECK(get(object, "getAxisValue", "(II)F", 85, 0).f == 0.f);
+        jvalue value{}, args[] = {{.i = 0}, {.i = sample.count}};
+        CHECK(!stain_input_call(object, "getAxisValue", "(II)F", args, value));
+        CHECK(!stain_input_call(object, "getAxisValue", "(I)F", nullptr, value));
+        ticks += 4'000'000;
+        ++checked;
+    };
+    stain_direct_input(e, &activity, handle, nullptr, false);
+    // The direct engine arrived mid-drag. This hold must stay on GameActivity.
+    StainDirectInput api{};
+    api.move = [](JNIEnv*, jclass, float, float, float, float) { CHECK(false); };
+    api.button = [](JNIEnv*, jclass, float, float, jboolean, jint) { CHECK(false); };
+    api.wheel = [](JNIEnv*, jclass, float, float, float) { CHECK(false); };
+    SDL_Event move{};
+    move.motion.x = 11;
+    move.motion.y = 17;
+    send(move, SDL_EVENT_MOUSE_MOTION, &api, false, press + 17'000'000);
+    e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    ticks = press + 43'000'000;
+    stain_direct_input(e, &activity, handle, &api, false);
+    inspect_motion = nullptr;
+    CHECK(checked == 5);
+}
+
 void arrow_camera(unsigned percent) {
     using Phase = StainFrameState::Phase;
     auto& state = stain::join::state;
@@ -960,7 +1020,7 @@ void zoom_edges() {
     wheel(1);
     lock(false);
     wheel(-1);
-    lock(true);
+    lock(true, 300); // A reversal must not extend the original 300 ms deadline.
     lock(false);
     CHECK(!transitions);
 
@@ -1003,8 +1063,10 @@ void zoom_edges() {
     wheel(NAN);
     CHECK(transitions == 3);
     wheel(.5f, true);
-    lock(false);
     CHECK(transitions == 4);
+    lock(false);
+    CHECK(transitions == 5);
+    lock(false, 1001);
 
     // A delayed or unrelated relock must not inherit a pending wheel.
     wheel(1);
@@ -1023,7 +1085,103 @@ void zoom_edges() {
     send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
     lock(true);
     lock(false);
-    CHECK(transitions == 4);
+    CHECK(transitions == 5);
+
+    // A fast reversal can precede the first lock report in one SDL batch
+    // or arrive between two polls. Protect both confirmed edges exactly once.
+    for (bool poll : {false, true}) {
+        const int before = transitions;
+        wheel(1);
+        if (poll) lock(false);
+        wheel(-1);
+        CHECK(transitions == before);
+        lock(true);
+        lock(true);
+        CHECK(transitions == before + 1);
+        lock(false);
+        lock(false);
+        CHECK(transitions == before + 2);
+        lock(false, 1001);
+    }
+
+    // Shift Lock can stay set indefinitely. Every centered wheel qualifies.
+    // When the lock finally drops, the first free steps still affect opacity.
+    const int before = transitions;
+    lock(true);
+    wheel(1);
+    lock(true, 2000);
+    wheel(-1);
+    CHECK(transitions == before + 2);
+    lock(false, 300);
+    CHECK(transitions == before + 3);
+    lock(false, 600);
+    wheel(-1);
+    lock(false, 400);
+    wheel(-.25f, true);
+    CHECK(transitions == before + 5);
+    lock(false);
+    wheel(-1); // Free scrolling cannot slide the follow-up deadline.
+    CHECK(transitions == before + 5);
+
+    // Relative mode can fail even though the engine has already locked.
+    reject_capture = true;
+    wheel(1);
+    lock(true);
+    lock(true);
+    CHECK(!relative && transitions == before + 6);
+    lock(true, 500);
+    wheel(-1);
+    lock(false);
+    reject_capture = false;
+    CHECK(!relative && transitions == before + 8);
+    state.store({Phase::Game, 0, 3});
+    wheel(-1);
+    CHECK(transitions == before + 8);
+
+    // A right drag defers lock reports. A wheel step inside it must still
+    // pace the fade, without transferring that zoom to the next gesture.
+    lock(true);
+    wheel(-1);
+    lock(false);
+    send(e, SDL_EVENT_WINDOW_FOCUS_LOST, &api);
+    wheel(-1);
+    SDL_Event button{};
+    button.button.windowID = 1;
+    button.button.button = SDL_BUTTON_RIGHT;
+    send(button, SDL_EVENT_MOUSE_BUTTON_DOWN, &api);
+    lock(true);
+    wheel(-1);
+    send(button, SDL_EVENT_MOUSE_BUTTON_UP, &api);
+    wheel(-1);
+    lock(false);
+    CHECK(transitions == before + 11);
+
+    auto zoom_key = [&](SDL_Scancode key, bool down, bool repeat = false) {
+        SDL_Event press{};
+        press.key.scancode = key;
+        press.key.repeat = repeat;
+        send(press, down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP, &api);
+    };
+    const int after_drag = transitions;
+    zoom_key(SDL_SCANCODE_I, true);
+    lock(true, 850);
+    zoom_key(SDL_SCANCODE_I, false);
+    CHECK(transitions == after_drag + 1);
+    zoom_key(SDL_SCANCODE_O, true);
+    zoom_key(SDL_SCANCODE_O, true, true);
+    lock(false, 350);
+    zoom_key(SDL_SCANCODE_O, false);
+    CHECK(transitions == after_drag + 3);
+    lock(false, 1001);
+    zoom_key(SDL_SCANCODE_I, true);
+    zoom_key(SDL_SCANCODE_I, false);
+    lock(true, 301); // A released key cannot keep a zoom pending.
+    editing = true;
+    zoom_key(SDL_SCANCODE_O, true);
+    zoom_key(SDL_SCANCODE_O, false);
+    editing = false;
+    lock(false);
+    CHECK(transitions == after_drag + 3);
     state.store({});
 }
 
@@ -1271,6 +1429,10 @@ void direct_events() {
     e.key.repeat = true;
     send(e, SDL_EVENT_KEY_DOWN, &api);
     CHECK(keys == 1 && pressed && !repeated);
+    const int repeat_reads = tick_reads;
+    e.common.timestamp = 0;
+    stain_direct_input(e, &activity, handle, &api, false);
+    CHECK(keys == 1 && pressed && !repeated && tick_reads == repeat_reads);
     send(e, SDL_EVENT_KEY_DOWN, &api, true);
     send(e, SDL_EVENT_KEY_UP, &api, true);
     CHECK(keys == 2 && !pressed && !repeated);
@@ -1294,13 +1456,24 @@ void direct_events() {
     e.motion.yrel = .25f;
     send(e, SDL_EVENT_MOUSE_MOTION, &api);
     CHECK(moves == 1);
+    // An 8 kHz burst, including unstamped events, must reach the callback
+    // synchronously even for identical samples. No Android clock is needed.
+    const int reads = tick_reads;
+    for (int i = 0; i < 8'000; ++i) {
+        e.motion.timestamp = i % 2 ? i * 125'000ull : 0;
+        stain_direct_input(e, &activity, handle, &api, false);
+        CHECK(moves == i + 2);
+    }
+    CHECK(tick_reads == reads);
     e = {};
     e.wheel.windowID = 1;
     e.wheel.mouse_x = 11;
     e.wheel.mouse_y = 22;
     for (auto direction : {SDL_MOUSEWHEEL_NORMAL, SDL_MOUSEWHEEL_FLIPPED}) {
         e.wheel.direction = direction;
-        for (float dy : {2.f, -.125f}) {
+        // Preserve high-resolution and multi-step zooms in either direction.
+        for (float dy : {2.f, -.125f, 1.f / 120.f, -3.5f}) {
+            e.wheel.x = -dy;
             e.wheel.y = dy;
             auto before = wheels;
             send(e, SDL_EVENT_MOUSE_WHEEL, &api);
@@ -1339,11 +1512,30 @@ void direct_events() {
     send(e, SDL_EVENT_MOUSE_BUTTON_DOWN);
     send(e, SDL_EVENT_MOUSE_BUTTON_UP, &api);
     CHECK(buttons == 6 && sample.action == 1 && !sample.buttons);
+
+    // An unstamped focus loss cancels keys before touches. Time spent in
+    // a direct key release must not shift the Android cancellation edge.
+    StainDirectInput delayed = api;
+    delayed.key = [](JNIEnv*, jclass, jboolean down, jint, jint, jboolean) {
+        if (!down) ticks += 4'000'000;
+    };
+    e = {};
+    e.key.scancode = SDL_SCANCODE_W;
+    send(e, SDL_EVENT_KEY_DOWN, &delayed);
+    e = {};
+    e.tfinger.touchID = e.tfinger.fingerID = 1;
+    send(e, SDL_EVENT_FINGER_DOWN, &delayed, false, ticks);
+    const auto down = sample.time;
+    ticks += 7'000'000;
+    e = {};
+    e.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    stain_direct_input(e, &activity, handle, &delayed, false);
+    CHECK(sample.source == 0x1002 && sample.action == 3 && sample.time == down + 7);
 }
 } // namespace
 
 void stain_zoom_transition() { ++transitions; }
-Uint64 SDL_GetTicksNS() { return ticks; }
+Uint64 SDL_GetTicksNS() { ++tick_reads; return ticks; }
 bool stain_ime_active() { return editing; }
 JNIEnv* stain_env() { return nullptr; }
 jobject stain_object(const char* cls) {
@@ -1400,5 +1592,6 @@ int main() {
     direct_events();
     arrow_speeds();
     zoom_edges();
+    zero_timestamp_drag();
     CHECK(objects == 2);
 }

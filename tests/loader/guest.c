@@ -5,12 +5,13 @@
 extern int AFixtureValue(void);
 extern int android_get_application_target_sdk_version(void);
 extern void* android_dlopen_ext(const char*, int, const void*);
+extern int AFixtureProvided(void);
 extern int optional_symbol(void) __attribute__((weak));
 
 static int initial;
 
 __attribute__((constructor)) static void init(void) {
-    initial = AFixtureValue();
+    initial = AFixtureValue() + AFixtureProvided();
 }
 
 int guest_result(void) {

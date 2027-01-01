@@ -48,10 +48,10 @@ class Diagnostics(unittest.TestCase):
 
     def test_no_recording_or_game_required_and_no_files_created(self):
         text = self.cli().stdout
-        self.assertIn("Stain 0.6.0", text)
+        self.assertIn("Stain 0.7.0", text)
         self.assertIn("unavailable", text)
         report = json.loads(self.cli("--json").stdout)
-        self.assertEqual(report["version"], "0.6.0")
+        self.assertEqual(report["version"], "0.7.0")
         self.assertEqual(report["system"]["desktop"], "GNOME")
         self.assertEqual(report["system"]["session"], "Wayland")
         self.assertIn("GTK 4", report["dependencies"])
@@ -129,8 +129,29 @@ class Diagnostics(unittest.TestCase):
         self.assertEqual(report["system"]["session"], "Wayland")
         self.assertEqual(report["recent_gameplay"], {
             "seconds": 3, "fps": 33.33, "median_rss_mib": 315, "median_p99_ms": 14, "max_ms": 48, "cpu_cores": 0.33,
-            "sampled_peak_rss_mib": 330,
+            "sampled_peak_rss_mib": 330, "render_width": 1280, "render_height": 720,
         })
+
+    def test_memory_parts_and_applied_resolution_come_from_gameplay(self):
+        def summary(*rows):
+            content = "".join(json.dumps(row) + "\n" for row in (sample(), *rows))
+            return diagnostics.profile_summary(content.encode())[1]
+
+        row = sample(rss_anon_mib=229, rss_file_mib=70, rss_shmem_mib=1, logical_width=960,
+                     logical_height=540, output_width=1920, output_height=1080, applied_scale_pct=75,
+                     render_width=1440, render_height=810)
+        values = summary(row, dict(row, rss_anon_mib=231, rss_mib=302))
+        self.assertEqual(values["median_rss_anon_mib"], 230)
+        self.assertEqual(values["median_rss_file_mib"], 70)
+        self.assertEqual(values["median_rss_shmem_mib"], 1)
+        self.assertEqual((values["render_width"], values["render_height"]), (1440, 810))
+        self.assertEqual(values["applied_scale_pct"], 75)
+        self.assertNotIn("render_width", summary(row, sample()))
+        self.assertNotIn("render_height", summary(dict(row, render_width=0)))
+        resize = {"display_resize": {"count": 1, "ns": 10, "max_ns": 10, "units": 0}}
+        self.assertNotIn("render_width", summary(dict(row, stages=resize)))
+        self.assertNotIn("median_rss_anon_mib", summary(row, sample()))
+        self.assertNotIn("applied_scale_pct", summary(row, sample()))
 
     def test_checkpoint_lows_and_long_gaps_require_comparable_coverage(self):
         profiles = self.root / "profiles"
@@ -152,6 +173,7 @@ class Diagnostics(unittest.TestCase):
         self.assertIn("median 1% low 29", self.cli().stdout)
         dropped = game(dict(idle, frame_overflow=1))
         self.assertNotIn("median_low_1pct_fps", dropped)
+        self.assertNotIn("median_p99_ms", dropped)
         self.assertEqual(dropped["long_gaps_per_minute"], 20)
         incomplete = game(sample(frame_count=100))
         self.assertNotIn("median_low_1pct_fps", incomplete)

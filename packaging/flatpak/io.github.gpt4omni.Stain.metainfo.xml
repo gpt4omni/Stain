@@ -16,6 +16,16 @@
   <url type="homepage">https://github.com/gpt4omni/Stain</url>
   <url type="bugtracker">https://github.com/gpt4omni/Stain/issues</url>
   <releases>
+    <release version="0.7.0" date="2026-12-31">
+      <description>
+        <p>The launcher opens faster and checks for updates through Flatpak.</p>
+        <ul>
+          <li>Open Settings on demand and spend less time checking cached game files.</li>
+          <li>Zoom back out from first person with improved frame pacing.</li>
+          <li>Reduce input and display overhead while the player is running.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-31">
       <description>
         <p>Choose a custom resolution on Wayland, stretch it to fill your screen and set a separate frame limit for background windows.</p>

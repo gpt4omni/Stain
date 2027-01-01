@@ -53,17 +53,20 @@ std::atomic<unsigned> callbacks;
 
 struct Mix {
     float left;
+    float step = 0;
     std::atomic<unsigned> frames{};
 };
 
 void check_mix(void* context, const SDL_AudioSpec* spec, float* buffer, int bytes) {
     CHECK(spec->channels == 2 && spec->freq == 48000);
     auto& mix = *static_cast<Mix*>(context);
+    const unsigned start = mix.frames;
     unsigned frames = 0;
     for (int i = 0; i < bytes / int(sizeof(float)); i += 2) {
         if (buffer[i] == 0 && buffer[i + 1] == 0) continue;
-        CHECK(std::abs(buffer[i] - mix.left) < 0.00001f);
-        CHECK(std::abs(buffer[i + 1] + 2 * mix.left) < 0.00001f);
+        const float left = mix.left + mix.step * (start + frames);
+        CHECK(std::abs(buffer[i] - left) < 0.00001f);
+        CHECK(std::abs(buffer[i + 1] + 2 * left) < 0.00001f);
         ++frames;
     }
     mix.frames += frames;
@@ -252,6 +255,52 @@ void test_queue_start(SLObjectItf object) {
     CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED));
 }
 
+// Compare an irregularly split stream with the same PCM submitted to SDL
+// in one piece. Distinct samples catch repeats and dropped or reordered frames.
+void test_queue_wrap(SLObjectItf object) {
+    auto play = interface<SLPlayItf>(object, "SL_IID_PLAY");
+    auto queue = interface<SLBufferQueueItf>(object, "SL_IID_BUFFERQUEUE");
+    SDL_AudioSpec input{}, output{};
+    CHECK(SDL_GetAudioStreamFormat(stream, &input, &output));
+    CHECK(input.freq == output.freq && input.channels == 2 && output.channels == 2);
+    auto* reference = SDL_CreateAudioStream(&input, &output);
+    constexpr U blocks = 67, samples = 17 * 2;
+    int16_t pcm[blocks * samples];
+    for (U i = 0; i < blocks * samples; ++i) pcm[i] = int16_t(i + 1);
+    CHECK(reference && SDL_PutAudioStreamData(reference, pcm, sizeof(pcm)));
+
+    struct Source { const int16_t* pcm; U queued, done; } source{pcm, 0, 0};
+    auto refill = [](SLBufferQueueItf q, void* data) {
+        auto& s = *static_cast<Source*>(data);
+        SLBufferQueueState state{};
+        CHECK(!(*q)->GetState(q, &state));
+        ++s.done;
+        CHECK(state.playIndex == s.done && state.count == s.queued - s.done);
+        if (s.queued < blocks) {
+            CHECK(!(*q)->Enqueue(q, s.pcm + samples * s.queued, samples * sizeof(int16_t)));
+            ++s.queued;
+        }
+    };
+    CHECK(!(*queue)->RegisterCallback(queue, refill, &source));
+    CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_PLAYING));
+    CHECK(SDL_PauseAudioStreamDevice(stream));
+    for (; source.queued < 3; ++source.queued)
+        CHECK(!(*queue)->Enqueue(queue, pcm + samples * source.queued, samples * sizeof(int16_t)));
+    uint8_t actual[97 * 2 * sizeof(float)], expected[sizeof(actual)];
+    const int bytes = 97 * SDL_AUDIO_FRAMESIZE(output);
+    for (;;) {
+        const int n = SDL_GetAudioStreamData(reference, expected, bytes);
+        CHECK(n >= 0 && SDL_GetAudioStreamData(stream, actual, bytes) == n);
+        if (!n) break;
+        CHECK(!std::memcmp(actual, expected, n));
+    }
+    U position{};
+    CHECK(source.done == blocks && !(*play)->GetPosition(play, &position));
+    CHECK(position == blocks * samples / 2 * 1000 / input.freq);
+    CHECK(!(*play)->SetPlayState(play, SL_PLAYSTATE_STOPPED));
+    SDL_DestroyAudioStream(reference);
+}
+
 void test_device(int block, int depth, int capacity_frames) {
     stain::audio::Device device;
     CHECK(!device.open(0, 2, 128, 2));
@@ -267,13 +316,14 @@ void test_device(int block, int depth, int capacity_frames) {
     constexpr unsigned frames = 2500;
     int16_t pcm[frames * 2];
     for (unsigned i = 0; i < frames; i++) {
-        pcm[i * 2] = 8192;
-        pcm[i * 2 + 1] = -16384;
+        pcm[i * 2] = 8192 + i;
+        pcm[i * 2 + 1] = -2 * pcm[i * 2];
     }
     CHECK(!device.write(nullptr, sizeof(pcm)));
     CHECK(!device.write(pcm, -1));
     CHECK(!device.write(pcm, 2));
     Mix mixed{0.25f * stain::audio::volume() / 100.f};
+    mixed.step = mixed.left / 8192.f;
     auto playback = SDL_GetAudioStreamDevice(stream);
     CHECK(SDL_GetAudioDeviceGain(playback) == 0.f);
     CHECK(SDL_SetAudioPostmixCallback(playback, check_mix, &mixed));
@@ -463,6 +513,13 @@ int main() {
     CHECK(SDL_GetAudioDeviceGain(open_sl) == 0.5f);
     destroy_during_refill(player);
 
+    queue.numBuffers = 3;
+    CHECK(!new_player());
+    CHECK(!(*player)->Realize(player, false));
+    test_queue_wrap(player);
+    (*player)->Destroy(player);
+
+    queue.numBuffers = 1;
     pcm.samplesPerSec = SL_SAMPLINGRATE_8;
     CHECK(!new_player());
     CHECK(!(*player)->Realize(player, false));

@@ -8,6 +8,7 @@
 namespace {
 struct {
     int pumps, rate_changes, ticks, polls, checkpoints, announcements, reports;
+    int clock_reads, ready_reads, frame_reads;
 } calls;
 }
 
@@ -32,13 +33,13 @@ void stain_loop_checkpoint(bool finish) noexcept {
     assert(finish == (calls.checkpoints == 2));
     ++calls.checkpoints;
 }
-uint64_t stain_loop_now_ns() noexcept { return 1000 + 100 * calls.pumps; }
-bool stain_loop_ready() noexcept { return true; }
+uint64_t stain_loop_now_ns() noexcept { ++calls.clock_reads; return 1000 + 100 * calls.pumps; }
+bool stain_loop_ready() noexcept { ++calls.ready_reads; return true; }
 void stain_loop_announce(uint64_t elapsed) noexcept {
     assert(elapsed == 600);
     ++calls.announcements;
 }
-uint64_t stain_loop_frames() noexcept { return calls.ticks; }
+uint64_t stain_loop_frames() noexcept { ++calls.frame_reads; return calls.ticks; }
 void stain_loop_report(bool ready, uint64_t frames) noexcept {
     assert(ready && frames == 2);
     ++calls.reports;
@@ -52,5 +53,7 @@ int main() {
         assert(!stain_last_trap_code() && status == 0);
         assert(calls.rate_changes == 1 && calls.ticks == 2 && calls.polls == 1);
         assert(calls.checkpoints == 3 && calls.announcements == smoke && calls.reports == smoke);
+        assert(calls.clock_reads == (smoke ? 5 : 0));
+        assert(calls.ready_reads == (smoke ? 2 : 0) && calls.frame_reads == smoke);
     }
 }

@@ -14,7 +14,7 @@ priv fn package_suffix(cpu: std.os.CpuArch) -> str {
 priv fn help(cpu: std.os.CpuArch) -> str {
     let platform = if cpu is .Aarch64 { "ARM64" } else { "x86-64" }
     """
-Stain 0.6.0 · Roblox for Linux $platform
+Stain 0.7.0 · Roblox for Linux $platform
   stain                         Show Open and Settings
   stain play [options]          Open Roblox directly
   stain rejoin [options]        Rejoin the last saved public server
@@ -26,6 +26,7 @@ Stain 0.6.0 · Roblox for Linux $platform
   stain report                  Print the latest meter sample as JSON
   stain report game             Print the latest loaded game's frame sample as JSON
   stain assets [zip]            Check every asset and time first and cached reads
+  stain update [--check]        Update Stain or just check for a new version
   stain sync                    Check APKPure for a signed $platform update
   stain import BASE [SPLIT]     Verify and import local official APKs
   stain doctor                  Check local installation
@@ -165,9 +166,10 @@ priv fn valid_options(args: Vec<str>) -> bool {
     true
 }
 
-// These standalone tools parse their own arguments and do not need an installed game.
+// These standalone tools do not need an installed game.
 priv fn helper_script(command: str) -> str {
     match command {
+        "update" => "updates.py",
         "flags" => "fastflags.py",
         "shaders" => "shaders.py",
         "diagnostics" => "diagnostics.py",
@@ -182,6 +184,7 @@ priv fn valid(args: Vec<str>) -> bool {
     match args[0] {
         "launcher" | "sync" | "doctor" | "help" | "--help" => n == 1,
         "analyze" => n <= 3,
+        "update" => n == 1 || (n == 2 && args[1] == "--check"),
         "report" => n == 1 || (n == 2 && args[1] == "game"),
         "import" => n == 2 || n == 3,
         "assets" => n == 1 || (n == 2 && args[1] == "zip"),
@@ -202,6 +205,11 @@ priv fn selected(root: str) -> str needs { std.sys.Fs } {
         actual.push("$file ${info.len} ${info.modified.ns} ${info.inode}\n")
     }
     if actual == expected { dir } else { "" }
+}
+
+priv fn update_due(stamp: str, now: i64) -> bool {
+    let last = std.num.parse_i64(stamp) ?? return true
+    last < 0 || last > now || now - last >= 86400000000000
 }
 
 // Avoid an install or update for an empty history. The runtime validates the
@@ -239,7 +247,8 @@ priv fn report_notice(code: i64, path: str, packages: str, runtime: str) -> str 
 
 priv fn updater(path: str, root: str, args: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/python3")
-    std.sys.arg(mut cmd, "-IB")
+    // The updater only uses the standard library. Skip Python site startup.
+    std.sys.arg(mut cmd, "-IBS")
     std.sys.arg(mut cmd, path)
     std.sys.arg(mut cmd, args[0])
     std.sys.arg(mut cmd, "--root")
@@ -325,12 +334,23 @@ priv fn launch(dir: str, root: str, build: str, args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("Expected a profile directory at $profile.")
         return 1
     }
-    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
-        std.sys.IoError { kind: .WouldBlock, .. } => {
-            std.sys.Stdio.eprintln("Stain is already using this profile. Close it before launching again.")
-            return 1
-        },
-        e => fail e,
+    // An automatic update may be finishing its atomic install just as
+    // Open replaces the launcher. Only wait on actual player contention.
+    let retries: u32 = if smoke { 0 } else { 5 }
+    loop {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if retries == 0 {
+                    std.sys.Stdio.eprintln("Stain is already using this profile. Close it before launching again.")
+                    return 1
+                }
+                retries -= 1
+                std.sys.Clock.sleep(std.time.Duration { ns: 20000000 })
+                continue
+            },
+            e => fail e,
+        }
+        break
     }
     // Keep the lock through exec. On failure the deferred close releases it.
     env = env.set("STAIN_PROFILE_FD", "${fd.borrow().raw_fd()}")?
@@ -438,33 +458,35 @@ priv fn run(args: Vec<str>) -> u8
         std.sys.Stdio.write_out(report)?
         return 0
     }
-    let active = selected(packages)
     if command == "doctor" {
+        let active = selected(packages)
         let runtime = std.sys.Fs.exists("$dir/stain-runtime")?
         let installed = !active.is_empty()
         let tools = std.sys.Fs.exists(helper)?
         std.sys.Stdio.write_out("Runtime: $runtime\nInstaller: $tools\nGame: $installed\nBuild: $active\n")?
         return if installed && runtime && tools { 0 } else { 1 }
     }
-    std.sys.Fs.make_dir_all(root)?
     let now = std.sys.Clock.wall().ns
     let stamp = "$root/last-check$suffix"
     let manual = command == "sync" || command == "import"
-    let last = std.num.parse_i64(std.sys.Fs.read_text(stamp) ?? "") ?? 0
-    let due = last < 0 || last > now || now - last >= 86400000000000
-    if manual || active.is_empty() || (command != "assets" && due) {
+    let due = manual || (command != "assets" && update_due(std.sys.Fs.read_text(stamp) ?? "", now))
+    // Check the receipt once on a warm launch. An updater can switch builds,
+    // so always resolve and validate its result, even on automatic fallback.
+    let build = if due { "" } else { selected(packages) }
+    if build.is_empty() {
+        std.sys.Fs.make_dir_all(root)?
         let ok = if manual { updater(helper, packages, args) } else { updater(helper, packages, ["sync"]) }
+        if !ok && manual { return 1 }
+        build = selected(packages)
+        if build.is_empty() {
+            if ok { std.sys.Stdio.eprintln("Game files missing. Run stain sync or stain import.") }
+            return 1
+        }
         if ok {
             std.sys.write_text(stamp, "$now")?
         } else {
-            if manual || selected(packages).is_empty() { return 1 }
             std.sys.Stdio.eprintln("Update check failed. Using the last verified installation.")
         }
-    }
-    let build = selected(packages)
-    if build.is_empty() {
-        std.sys.Stdio.eprintln("Game files missing. Run stain sync or stain import.")
-        return 1
     }
     if manual { return 0 }
     launch(dir, root, build, args)?
