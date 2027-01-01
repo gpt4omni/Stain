@@ -1,0 +1,10 @@
+test,attempt,pair,version,start_s,gap_ms,full_intervals,zero_intervals,ticks_in_full_intervals
+baseplate,2,1,0.7.0,45.366,4704.326,,,
+baseplate,4,2,0.6.0,45.286,4706.117,,,
+baseplate,8,4,0.7.0,90.324,101.619,,,
+baseplate,10,5,0.7.0,90.302,101.889,,,
+tower,1,1,0.7.0,45.345,4707.721,4,4,31314
+tower,1,1,0.7.0,90.346,102.062,,,
+tower,2,1,0.6.0,45.465,4711.385,4,4,31386
+memory,1,1,0.5.2,45.366,4700.756,,,
+baseplate_profile,6,2,0.7.0,45.391,4703.917,4,4,31281

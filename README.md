@@ -139,7 +139,13 @@ troubleshooting.
 In 12 launches per version, 0.7.0 drew the launcher in **240 ms** at the
 median, down from **274 ms** in 0.6.0. It creates the settings pages when
 you first open them. Repeated asset lookups took **33% less time** in
-our local test. [See the measurements and test setup](docs/benchmarks-0.7.md).
+our local test.
+
+Stain 0.7.0 averaged **3,168 FPS** in 1 Player Baseplate (−1.8% vs 0.6.0).
+In Tower of Hell, with detailed profiling enabled on both versions, it
+averaged **1,287 FPS** (+0.2%). Both tests counted frames submitted to
+Wayland at 1280×720 and included time lost to pauses.
+[See the launch pairs, 1% lows, memory use and test setup](docs/benchmarks-0.7.md).
 
 ### Earlier benchmarks
 

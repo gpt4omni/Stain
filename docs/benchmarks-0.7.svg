@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="992" height="861" viewBox="0 0 992 861" role="img" aria-labelledby="title desc">
+<title id="title">Stain 0.6.0 and 0.7.0 gameplay benchmarks by launch pair</title>
+<desc id="desc">1 Player Baseplate · standard, average 3,228 to 3,168 FPS, a change of −1.8%. Tower of Hell · profiling on, average 1,285 to 1,287 FPS, a change of +0.2%. 1 Player Baseplate · profiling on, average 3,272 to 3,150 FPS, a change of −3.7%. Positive changes indicate higher throughput in 0.7.0.</desc>
+<rect width="992" height="861" rx="16" fill="#0b0b0e"/>
+<g font-family="DejaVu Sans,Arial,sans-serif">
+<path transform="translate(26,12) scale(.435)" fill="#e00020" d="M43 30H117L49 58L101 67V78L86 98H12L77 71L26 63V51Z"/>
+<text x="90" y="49" font-size="30" fill="#f5f4f5" font-weight="700" text-anchor="start" letter-spacing="0">Stain 0.7.0 vs 0.6.0</text>
+<text x="956" y="47" font-size="18" fill="#b8b6c1" font-weight="700" text-anchor="end" letter-spacing="0">28 launches   /   Linux x86-64</text>
+<text x="36" y="84" font-size="19" fill="#b8b6c1" font-weight="400" text-anchor="start" letter-spacing="0">Game frames submitted per second at 1280 × 720, including pauses.</text>
+<path d="M36 106L956 106" stroke="#37363e" stroke-width="1" fill="none"/>
+<text x="36" y="139" font-size="14" fill="#b8b6c1" font-weight="700" text-anchor="start" letter-spacing="1">PAIR</text>
+<text x="165" y="139" font-size="15" fill="#b8b6c1" font-weight="700" text-anchor="end" letter-spacing="0">0.6.0 FPS</text>
+<text x="285" y="139" font-size="15" fill="#b8b6c1" font-weight="700" text-anchor="end" letter-spacing="0">0.7.0 FPS</text>
+<text x="405" y="139" font-size="15" fill="#b8b6c1" font-weight="700" text-anchor="end" letter-spacing="0">CHANGE</text>
+<text x="632" y="130" font-size="16" fill="#b8b6c1" font-weight="700" text-anchor="middle" letter-spacing="0">FPS relative to 0.6</text>
+<text x="477.0" y="157" font-size="14" fill="#9493a1" font-weight="700" text-anchor="middle" letter-spacing="0">−10%</text>
+<text x="632.0" y="157" font-size="14" fill="#9493a1" font-weight="700" text-anchor="middle" letter-spacing="0">0%</text>
+<text x="787.0" y="157" font-size="14" fill="#9493a1" font-weight="700" text-anchor="middle" letter-spacing="0">+10%</text>
+<text x="956" y="133" font-size="15" fill="#b8b6c1" font-weight="700" text-anchor="end" letter-spacing="0">OTHER CPU</text>
+<text x="956" y="155" font-size="14" fill="#9493a1" font-weight="700" text-anchor="end" letter-spacing="0">0.6 → 0.7</text>
+<rect x="25" y="172" width="942" height="40" rx="6" fill="#1d1c22"/>
+<text x="36" y="198" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="start" letter-spacing="0">1 Player Baseplate · standard</text>
+<text x="956" y="198" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">Average FPS    3,228  →  3,168  ·  −1.8%</text>
+<path d="M477.0 216L477.0 391" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M554.5 216L554.5 391" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M632.0 216L632.0 391" stroke="#777680" stroke-width="1" fill="none"/>
+<path d="M709.5 216L709.5 391" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M787.0 216L787.0 391" stroke="#28282f" stroke-width="1" fill="none"/>
+<text x="36" y="233" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">01</text>
+<text x="165" y="233" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,063</text>
+<text x="285" y="233" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">2,768</text>
+<text x="405" y="233" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−9.6%</text>
+<text x="956" y="233" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">2.31 → 2.14</text>
+<path d="M632.0 227L482.78 227" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="482.78" cy="227" r="5" fill="#ff425a"><title>Pair 1 · −9.6%</title></circle>
+<text x="36" y="263" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">02</text>
+<text x="165" y="263" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">2,923</text>
+<text x="285" y="263" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">2,948</text>
+<text x="405" y="263" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">+0.8%</text>
+<text x="956" y="263" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.45 → 3.16</text>
+<path d="M632.0 257L645.01 257" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="645.01" cy="257" r="5" fill="#ff425a"><title>Pair 2 · +0.8%</title></circle>
+<text x="36" y="293" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">03</text>
+<text x="165" y="293" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,399</text>
+<text x="285" y="293" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,340</text>
+<text x="405" y="293" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−1.7%</text>
+<text x="956" y="293" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">0.71 → 1.31</text>
+<path d="M632.0 287L605.35 287" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="605.35" cy="287" r="5" fill="#ff425a"><title>Pair 3 · −1.7%</title></circle>
+<text x="36" y="323" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">04</text>
+<text x="165" y="323" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,383</text>
+<text x="285" y="323" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,342</text>
+<text x="405" y="323" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−1.2%</text>
+<text x="956" y="323" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">0.88 → 0.97</text>
+<path d="M632.0 317L613.31 317" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="613.31" cy="317" r="5" fill="#ff425a"><title>Pair 4 · −1.2%</title></circle>
+<text x="36" y="353" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">05</text>
+<text x="165" y="353" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,200</text>
+<text x="285" y="353" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,347</text>
+<text x="405" y="353" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">+4.6%</text>
+<text x="956" y="353" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.33 → 1.54</text>
+<path d="M632.0 347L703.13 347" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="703.13" cy="347" r="5" fill="#ff425a"><title>Pair 5 · +4.6%</title></circle>
+<text x="36" y="383" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">06</text>
+<text x="165" y="383" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,400</text>
+<text x="285" y="383" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,265</text>
+<text x="405" y="383" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−4.0%</text>
+<text x="956" y="383" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.04 → 1.63</text>
+<path d="M632.0 377L570.59 377" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="570.59" cy="377" r="5" fill="#ff425a"><title>Pair 6 · −4.0%</title></circle>
+<rect x="25" y="414" width="942" height="40" rx="6" fill="#1d1c22"/>
+<text x="36" y="440" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="start" letter-spacing="0">Tower of Hell · profiling on</text>
+<text x="956" y="440" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">Average FPS    1,285  →  1,287  ·  +0.2%</text>
+<path d="M477.0 458L477.0 573" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M554.5 458L554.5 573" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M632.0 458L632.0 573" stroke="#777680" stroke-width="1" fill="none"/>
+<path d="M709.5 458L709.5 573" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M787.0 458L787.0 573" stroke="#28282f" stroke-width="1" fill="none"/>
+<text x="36" y="475" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">01</text>
+<text x="165" y="475" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1,194</text>
+<text x="285" y="475" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">1,193</text>
+<text x="405" y="475" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−0.05%</text>
+<text x="956" y="475" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.74 → 2.69</text>
+<path d="M632.0 469L631.3 469" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="631.3" cy="469" r="5" fill="#ff425a"><title>Pair 1 · −0.05%</title></circle>
+<text x="36" y="505" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">02</text>
+<text x="165" y="505" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1,327</text>
+<text x="285" y="505" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">1,362</text>
+<text x="405" y="505" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">+2.6%</text>
+<text x="956" y="505" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.65 → 0.80</text>
+<path d="M632.0 499L672.86 499" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="672.86" cy="499" r="5" fill="#ff425a"><title>Pair 2 · +2.6%</title></circle>
+<text x="36" y="535" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">03</text>
+<text x="165" y="535" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1,331</text>
+<text x="285" y="535" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">1,326</text>
+<text x="405" y="535" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−0.4%</text>
+<text x="956" y="535" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.34 → 1.46</text>
+<path d="M632.0 529L626.24 529" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="626.24" cy="529" r="5" fill="#ff425a"><title>Pair 3 · −0.4%</title></circle>
+<text x="36" y="565" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">04</text>
+<text x="165" y="565" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1,287</text>
+<text x="285" y="565" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">1,266</text>
+<text x="405" y="565" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−1.7%</text>
+<text x="956" y="565" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.54 → 2.03</text>
+<path d="M632.0 559L606.13 559" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="606.13" cy="559" r="5" fill="#ff425a"><title>Pair 4 · −1.7%</title></circle>
+<rect x="25" y="596" width="942" height="40" rx="6" fill="#1d1c22"/>
+<text x="36" y="622" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="start" letter-spacing="0">1 Player Baseplate · profiling on</text>
+<text x="956" y="622" font-size="18" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">Average FPS    3,272  →  3,150  ·  −3.7%</text>
+<path d="M477.0 640L477.0 755" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M554.5 640L554.5 755" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M632.0 640L632.0 755" stroke="#777680" stroke-width="1" fill="none"/>
+<path d="M709.5 640L709.5 755" stroke="#28282f" stroke-width="1" fill="none"/>
+<path d="M787.0 640L787.0 755" stroke="#28282f" stroke-width="1" fill="none"/>
+<text x="36" y="657" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">01</text>
+<text x="165" y="657" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,018</text>
+<text x="285" y="657" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">2,913</text>
+<text x="405" y="657" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−3.5%</text>
+<text x="956" y="657" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3.85 → 3.88</text>
+<path d="M632.0 651L578.28 651" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="578.28" cy="651" r="5" fill="#ff425a"><title>Pair 1 · −3.5%</title></circle>
+<text x="36" y="687" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">02</text>
+<text x="165" y="687" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,343</text>
+<text x="285" y="687" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,015</text>
+<text x="405" y="687" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−9.8%</text>
+<text x="956" y="687" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">0.78 → 1.11</text>
+<path d="M632.0 681L480.04 681" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="480.04" cy="681" r="5" fill="#ff425a"><title>Pair 2 · −9.8%</title></circle>
+<text x="36" y="717" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">03</text>
+<text x="165" y="717" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,355</text>
+<text x="285" y="717" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,309</text>
+<text x="405" y="717" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−1.4%</text>
+<text x="956" y="717" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.39 → 2.10</text>
+<path d="M632.0 711L610.84 711" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="610.84" cy="711" r="5" fill="#ff425a"><title>Pair 3 · −1.4%</title></circle>
+<text x="36" y="747" font-size="16" fill="#9493a1" font-weight="400" text-anchor="start" letter-spacing="0">04</text>
+<text x="165" y="747" font-size="17" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">3,371</text>
+<text x="285" y="747" font-size="17" fill="#f5f4f5" font-weight="700" text-anchor="end" letter-spacing="0">3,363</text>
+<text x="405" y="747" font-size="17" fill="#f5f4f5" font-weight="400" text-anchor="end" letter-spacing="0">−0.3%</text>
+<text x="956" y="747" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="end" letter-spacing="0">1.11 → 1.27</text>
+<path d="M632.0 741L627.98 741" stroke="#ff425a" stroke-width="3.5" fill="none"/>
+<circle cx="627.98" cy="741" r="5" fill="#ff425a"><title>Pair 4 · −0.3%</title></circle>
+<path d="M36 778L956 778" stroke="#37363e" stroke-width="1" fill="none"/>
+<text x="36" y="808" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="start" letter-spacing="0">Each pair compares consecutive completed runs. Changes use 0.6 as the baseline.</text>
+<text x="36" y="833" font-size="16" fill="#b8b6c1" font-weight="400" text-anchor="start" letter-spacing="0">Other CPU is the average number of logical cores used outside the player. Target 4,000 FPS.</text>
+</g>
+</svg>

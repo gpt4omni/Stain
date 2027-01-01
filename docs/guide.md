@@ -104,6 +104,8 @@ automatically** to check on demand with **Check and install**. The setting
 applies to both formats in the same user account. Direct launches such as
 `stain play` skip the Stain check. The Roblox package check runs separately.
 
+<img src="stain-updates.png" width="560" alt="Stain’s download menu showing the installed version, Install automatically and Check and install">
+
 Stain verifies the release manifest with `gpgv` from GnuPG, then checks the
 download's size and SHA-256 digest. Keep your AppImage in a writable directory.
 An update replaces the file **at its existing path**, so the filename can
