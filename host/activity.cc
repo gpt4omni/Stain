@@ -107,14 +107,25 @@ bool bind_lifecycle() {
            bind(app.destroy_surface, "onSurfaceDestroyedNative");
 }
 
-// The names used here contain only ASCII letters and '/'.
-template <class Fn> Fn exported(void* handle, const char* cls, const char* method, bool required = true) {
-    std::string symbol = std::string("Java_") + cls + "_" + method;
-    for (char& c : symbol)
-        if (c == '/') c = '_';
-    auto fn = reinterpret_cast<Fn>(stain_symbol(handle, symbol.c_str()));
-    if (!fn && required) std::fprintf(stderr, "stain: missing JNI entry point %s\n", symbol.c_str());
+// These fixed JNI names fit on the stack. Keep the full name even if a
+// future class or method exceeds the common buffer size.
+void* resolve(void* handle, std::string_view cls, std::string_view method, bool required) {
+    char local[128];
+    std::string longer;
+    const auto bytes = sizeof("Java__") + cls.size() + method.size();
+    if (bytes > sizeof local) longer.resize(bytes);
+    char* symbol = longer.empty() ? local : longer.data();
+    auto next = std::copy_n("Java_", 5, symbol);
+    next = std::replace_copy(cls.begin(), cls.end(), next, '/', '_');
+    *next++ = '_';
+    *std::copy(method.begin(), method.end(), next) = '\0';
+    auto fn = stain_symbol(handle, symbol);
+    if (!fn && required) std::fprintf(stderr, "stain: missing JNI entry point %s\n", symbol);
     return fn;
+}
+
+template <class Fn> Fn exported(void* handle, const char* cls, const char* method, bool required = true) {
+    return reinterpret_cast<Fn>(resolve(handle, cls, method, required));
 }
 
 bool succeeded(const char* method) {

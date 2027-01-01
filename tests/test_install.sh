@@ -17,7 +17,8 @@ printf 'helper\n' > build/packages.py
 printf 'open\n' > build/launcher.py
 printf 'analyze\n' > build/analyze.py
 printf 'webview\n' > build/webview.py
-helpers=(fastflags.py flags_ui.py shaders.py diagnostics.py)
+updaters=(updates.py updates_ui.py update_portal.py installer.py)
+helpers=(fastflags.py flags_ui.py shaders.py diagnostics.py "${updaters[@]}")
 for file in "${helpers[@]}"; do printf 'helper %s\n' "$file" > "build/$file"; done
 cp packaging/stain.svg build/launcher.svg
 
@@ -71,9 +72,8 @@ touch -d '@10' "$app/stain-runtime"
 bin/install --no-build
 [[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
 
-# A 0.5.2 installation has the web viewer, but none of the advanced helpers.
 previous_layout() {
-    python3 - "$app/.stain-install.json" "${helpers[@]}" <<'PY'
+    python3 - "$app/.stain-install.json" "$@" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
 receipt = json.loads(path.read_text())
@@ -83,7 +83,17 @@ for file in sys.argv[2:]:
 path.write_text(json.dumps(receipt))
 PY
 }
-previous_layout
+# Upgrade a 0.6.0 receipt without overwriting unrelated update helpers.
+previous_layout "${updaters[@]}"
+echo existing > "$app/installer.py"
+expect_refusal
+[[ $(cat "$app/installer.py") == existing ]]
+rm "$app/installer.py"
+bin/install --no-build
+for file in "${updaters[@]}"; do cmp "$app/$file" "build/$file"; done
+
+# A 0.5.2 installation has the web viewer, but none of the advanced helpers.
+previous_layout "${helpers[@]}"
 ln -s missing "$app/fastflags.py"
 expect_refusal
 [[ -L "$app/fastflags.py" ]]
@@ -91,7 +101,7 @@ rm "$app/fastflags.py"
 bin/install --no-build
 for file in "${helpers[@]}"; do cmp "$app/$file" "build/$file"; done
 [[ $(stat -c %Y "$app/stain-runtime") == 10 ]]
-previous_layout
+previous_layout "${helpers[@]}"
 
 # A 0.5.1 receipt predates webview.py. Even a matching copy at that path
 # belongs to someone else until the installer adds it to the receipt.
@@ -118,7 +128,7 @@ grep -q custom "$app/webview.py"
 cp build/webview.py "$app/webview.py"
 
 # Simulate an older receipt. Even an identical unowned shortcut is a conflict.
-previous_layout
+previous_layout "${helpers[@]}"
 python3 - "$app/.stain-install.json" <<'PY'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])

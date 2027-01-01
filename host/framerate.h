@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -42,7 +43,7 @@ constexpr bool skip_egl_wait(unsigned fps, float hz) {
 }
 
 // At very high frame rates the avatar fade can stall at a first-person
-// boundary. A wheel zoom that enters or uses center lock opens this window.
+// boundary. The input adapter requests a short window for a qualifying zoom.
 constexpr std::uint64_t zoom_duration_ns = 550'000'000;
 constexpr std::uint64_t zoom_period_ns = 1'000'000'000 / 240;
 constexpr std::uint64_t zoom_deadline(unsigned fps, std::uint64_t now) {
@@ -53,6 +54,36 @@ constexpr std::uint64_t zoom_wait_ns(std::uint64_t until, std::uint64_t previous
     if (now >= until) return 0;
     const auto due = std::max(previous, until - zoom_duration_ns) + zoom_period_ns;
     return due > now ? std::min(due, until) - now : 0;
+}
+
+// One deadline sequence per display, even if the renderer hands off a
+// swapchain between threads. Reserve before sleeping, without holding a
+// driver or meter lock. The last sleeper can account for scheduler overrun
+// only if no other presenter has already reserved a later return.
+class ZoomSchedule {
+    std::atomic<std::uint64_t> previous{};
+public:
+    template<class Delay>
+    void pace(std::uint64_t until, std::uint64_t now, Delay delay) {
+        if (now >= until) return;
+        auto prior = previous.load(std::memory_order_relaxed);
+        std::uint64_t due;
+        do {
+            due = now + zoom_wait_ns(until, prior, now);
+            // A newer zoom can reserve beyond this presenter's old cutoff.
+            // Honor our cutoff without moving the shared timeline backward.
+            if (due < prior) break;
+        } while (!previous.compare_exchange_weak(prior, due, std::memory_order_relaxed));
+        if (due == now) return;
+        const auto resumed = delay(due - now);
+        if (resumed > due) previous.compare_exchange_strong(due, resumed, std::memory_order_relaxed);
+    }
+};
+
+// A low explicit cap needs fewer periodic activity checks. Keep four
+// per requested frame below 60 FPS. Input and frame timers wake earlier.
+constexpr unsigned background_tick_ns(unsigned fps) {
+    return fps && fps < 60 ? 250'000'000 / fps : 4'000'000;
 }
 
 // The renderer can queue main-thread work without a wake. Check four
@@ -66,4 +97,47 @@ constexpr unsigned tick_ns(unsigned fps, bool ready, bool background, bool in_ga
     if (fps >= 2000) return 125'000;
     return 250'000'000 / fps;
 }
+
+// The presenter can outrun the activity loop. Spend fewer wakeups on
+// unsolicited work only after two high-throughput samples without input.
+// There are no extra locks or clocks. The SDL thread owns this history.
+struct GameCadence {
+    std::uint64_t sample{}, frames{}, input_until{}, retry_at{};
+    unsigned rate{};
+    enum class Mode { Sampling, Trial, Relaxed };
+    Mode mode{};
+
+    void reset() { *this = {}; }
+    void activity(std::uint64_t now) {
+        // Input can speed up checks without retrying a failed slowdown.
+        if (now >= retry_at) reset();
+        input_until = now + 96'000'000;
+    }
+
+    template<class Counter>
+    unsigned budget(std::uint64_t now, unsigned target, bool first_wait, Counter count) {
+        // Following input, poll up to four times per requested frame.
+        if (now < input_until) return 250'000'000 / target;
+        constexpr auto normal = 125'000u;
+        if (!first_wait || now < retry_at) return normal;
+        const auto elapsed = now - sample;
+        if (!sample || elapsed >= 64'000'000) {
+            const auto total = count();
+            const auto current = sample && elapsed <= 96'000'000 ?
+                unsigned((total - frames) * 1'000'000'000 / elapsed) : 0;
+            // A renderer waiting on activity messages can look independent
+            // until we slow down. Back off retries if the first slower
+            // sample loses throughput. A later dip can be a scene change.
+            const bool steady = current >= 2250 && rate >= 2250 && current * 10 >= rate * 9;
+            if (!steady) {
+                if (mode == Mode::Trial && elapsed <= 96'000'000) retry_at = now + 4'000'000'000;
+                mode = Mode::Sampling;
+            } else mode = mode == Mode::Sampling ? Mode::Trial : Mode::Relaxed;
+            rate = current;
+            frames = total;
+            sample = now;
+        }
+        return mode == Mode::Sampling ? normal : 500'000u;
+    }
+};
 } // namespace stain::framerate

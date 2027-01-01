@@ -7,9 +7,11 @@
 #include <zip.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -72,24 +74,26 @@ struct Mapping {
 };
 
 struct Entry {
+    std::string_view name;
+    Entry* next = nullptr;
     // Only payload metadata survives indexing. The depot bounds individual
     // sizes and APK offsets to 512 MiB. Keep the cumulative cache offset wide.
     struct {
         uint32_t data, size, compressed, crc, method;
     } zip;
-    std::once_flag once;
-    size_t cache_offset;
-    std::unique_ptr<uint8_t[]> owned;
-    const uint8_t* data = nullptr;
-    std::unique_ptr<uint8_t[]> alternate;
-    std::once_flag alternate_once;
     std::atomic<bool> ready{};
     bool convertible;
     bool primary_bc1 = false;
+    const uint8_t* data = nullptr;
+    size_t cache_offset;
+    std::unique_ptr<uint8_t[]> owned;
+    std::unique_ptr<uint8_t[]> alternate;
+    std::once_flag alternate_once;
+    std::mutex load_mutex;
 
-    Entry(const depot_Entry& z, size_t offset, bool eligible)
-        : zip{uint32_t(z.data), uint32_t(z.size), uint32_t(z.compressed), z.crc, z.method},
-          cache_offset(offset), convertible(eligible) {}
+    Entry(std::string_view key, const depot_Entry& z, size_t offset, bool eligible)
+        : name(key), zip{uint32_t(z.data), uint32_t(z.size), uint32_t(z.compressed), z.crc, z.method},
+          convertible(eligible), cache_offset(offset) {}
 
     std::unique_ptr<uint8_t[]> convert(const uint8_t* raw) const {
         profile::Scope scope(Stage::Convert);
@@ -150,8 +154,9 @@ struct Entry {
         // On a cache miss no raw view has escaped yet. Keep just the
         // converted image until a reader actually needs the original.
         if (fallback && convertible) {
-            if (auto bc1 = convert(buf.get())) {
-                buf = std::move(bc1);
+            profile::Scope scope(Stage::Convert);
+            if (stain::etc1_to_bc1_in_place({buf.get(), zip.size})) {
+                profile::add(Stage::Convert, zip.size);
                 primary_bc1 = true;
             } else {
                 convertible = false;
@@ -182,9 +187,21 @@ struct Entry {
 
 struct AAssetManager {
     Mapping apk, cache;
-    std::unordered_map<std::string_view, Entry> entries;
+    // The records contain nonmovable locks. Keep them at stable addresses
+    // in archive order and index only the asset names.
+    std::deque<Entry> entries;
+    std::vector<Entry*> slots;
     std::mutex directory_mutex;
     std::unordered_map<std::string, std::string> directories;
+
+    // Follow the chain to the exact key or its empty link. Only init
+    // writes these links, before the manager is published to readers.
+    Entry*& slot(std::string_view name) {
+        auto hash = std::hash<std::string_view>{}(name);
+        auto** link = &slots[hash & (slots.size() - 1)];
+        while (*link && (*link)->name != name) link = &(*link)->next;
+        return *link;
+    }
 
     bool init(const char* path) {
         profile::Scope scope(Stage::AssetIndex);
@@ -192,10 +209,7 @@ struct AAssetManager {
         auto start = stain_directory(apk.data, apk.size);
         auto end = stain_directory_end(apk.data, apk.size);
         if (!start || end <= start || end + 22 > apk.size) return false;
-        // The EOCD count includes non-assets. Reserve enough buckets
-        // to avoid a resize while validating the directory.
         auto count = apk.data[end + 10] + (apk.data[end + 11] << 8);
-        entries.reserve(count);
         size_t offset = 0;
         for (auto pos = start; pos < end;) {
             if (!count--) return false;
@@ -207,14 +221,18 @@ struct AAssetManager {
             name.remove_prefix(prefix.size());
             const bool texture = name.starts_with("android/textures/") &&
                                  (name.ends_with(".ktx") || name.ends_with(".tex"));
-            if (name.find('\0') != name.npos ||
-                !entries.try_emplace(name, z, offset, texture).second)
-                return false;
+            if (name.find('\0') != name.npos) return false;
+            entries.emplace_back(name, z, offset, texture);
             if (z.method == 8) offset += z.size;
         }
         if (count || entries.empty()) return false;
-        // Keep lookup chains short without retaining buckets for non-assets.
-        entries.rehash(2 * entries.size());
+        // The EOCD count includes non-assets. Allocate once for actual files.
+        slots.resize(std::bit_ceil(2 * entries.size()));
+        for (auto& entry : entries) {
+            auto& bucket = slot(entry.name);
+            if (bucket) return false;
+            bucket = &entry;
+        }
         if (offset) {
             std::string filename(path);
             filename.resize(filename.rfind('/') + 1);
@@ -239,8 +257,8 @@ struct AAssetManager {
 
         std::vector<std::string_view> files;
         size_t size = 0;
-        for (const auto& [key, entry] : entries) {
-            auto name = key;
+        for (const auto& entry : entries) {
+            auto name = entry.name;
             if (!name.starts_with(path)) continue;
             name.remove_prefix(path.size());
             if (name.find('/') != name.npos) continue;
@@ -267,14 +285,14 @@ struct AAssetManager {
     };
 
     View view(std::string_view name, Access access = Access::Guest) {
-        auto it = entries.find(name);
-        if (it == entries.end()) {
+        auto* found = slot(name);
+        if (!found) {
             profile::add(Stage::AssetMiss);
             return {};
         }
-        auto& entry = it->second;
+        auto& entry = *found;
         const bool fallback = access == Access::Guest && stain_etc1_fallback;
-        // Repeated lookups can skip the once callback machinery. Publish
+        // Only the first payload readers need the per-entry lock. Publish
         // the complete result, including a failed decode, to later readers.
         if (!entry.ready.load(std::memory_order_acquire)) {
             // stat and access need only the validated directory record.
@@ -284,10 +302,11 @@ struct AAssetManager {
                 profile::add(Stage::AssetHit);
                 return {&entry, nullptr};
             }
-            std::call_once(entry.once, [&] {
+            std::lock_guard lock(entry.load_mutex);
+            if (!entry.ready.load(std::memory_order_relaxed)) {
                 entry.load(apk, cache, access == Access::ZipOnly, fallback);
                 entry.ready.store(true, std::memory_order_release);
-            });
+            }
         }
         auto data = entry.data;
         if (data && access != Access::Metadata) data = entry.bytes(apk, fallback);
@@ -442,14 +461,10 @@ bool stain_asset_view(const char* name, const void** data, size_t* bytes) {
 int stain_assets_benchmark(bool zip_only) {
     if (!manager) return 1;
     auto access = zip_only ? Access::ZipOnly : Access::Original;
-    // Only the benchmark needs archive order. Every key points into the
-    // same central-directory mapping, so the name address orders records.
+    // The index retains archive order.
     std::vector<std::string_view> names;
     names.reserve(manager->entries.size());
-    for (const auto& [name, entry] : manager->entries) names.push_back(name);
-    std::sort(names.begin(), names.end(), [](auto a, auto b) {
-        return std::less<const char*>{}(a.data(), b.data());
-    });
+    for (const auto& entry : manager->entries) names.push_back(entry.name);
     auto pass = [access, &names] {
         for (auto name : names) {
             if (!manager->view(name, access).entry) return false;
@@ -471,7 +486,7 @@ int stain_assets_benchmark(bool zip_only) {
     for (int i = 0; i < 64; ++i) if (!pass()) return 1;
     auto end = Clock::now();
     size_t bytes = 0, mapped = 0;
-    for (auto& [name, entry] : manager->entries) {
+    for (const auto& entry : manager->entries) {
         bytes += entry.zip.size;
         if (!entry.owned) mapped += entry.zip.size;
     }

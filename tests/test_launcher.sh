@@ -18,10 +18,15 @@ cp "${1:-$repo/build/stain}" "$tmp/build/stain"
 cd "$tmp"
 cat >build/packages.py <<'TEST'
 import os, sys
-assert sys.flags.isolated and sys.dont_write_bytecode
+assert sys.flags.isolated and sys.dont_write_bytecode and sys.flags.no_site
+root = os.environ["XDG_DATA_HOME"] + "/stain"
+with open(root + "/attempts", "a") as attempts:
+    print(sys.argv[1], file=attempts)
 if "EXPECTED_SYNC" not in os.environ:
     raise SystemExit(13)
 assert sys.argv[1:] == ["sync", "--root", os.environ["XDG_DATA_HOME"] + "/stain/packages"]
+if os.environ["EXPECTED_SYNC"] == "invalidate":
+    os.unlink(sys.argv[3] + "/current/verified.txt")
 print("updated")
 TEST
 printf 'raise AssertionError("unexpected webview")\n' > build/webview.py
@@ -53,6 +58,19 @@ print(json.dumps([pathlib.Path(__file__).name, *sys.argv[1:]]))
 TEST
 cp build/fastflags.py build/shaders.py
 cp build/fastflags.py build/diagnostics.py
+cp build/fastflags.py build/updates_ui.py
+cp build/fastflags.py build/update_portal.py
+cp bin/install build/installer.py
+cat >build/updates.py <<'TEST'
+import os, sys
+assert sys.flags.isolated and sys.dont_write_bytecode
+assert os.environ["STAIN_FPS_TARGET"] == "600"
+assert os.environ["XDG_DATA_HOME"] == os.environ["HOME"] + "/data with spaces"
+assert sys.argv[1:] in ([], ["--check"])
+print("check" if sys.argv[1:] else "update")
+if os.environ.get("MOCK_UPDATE_ERROR") == "1":
+    raise SystemExit(17)
+TEST
 cat >build/stain-runtime <<'TEST'
 #!/bin/bash
 set -eu
@@ -106,7 +124,7 @@ cd "$HOME/.local/bin"
 [[ -L stain ]]
 root="$XDG_DATA_HOME/stain"
 help=$(./stain --help)
-for term in "Stain 0.6.0" "stain report game" "reports persist after exit" "stain rejoin" "stain flags" \
+for term in "Stain 0.7.0" "stain report game" "reports persist after exit" "stain rejoin" "stain flags" \
     "stain shaders" "experimental Gamescope effects" "stain diagnostics [--json]" \
     "--scale N" "--resolution logical|native|WIDTHxHEIGHT" "--arrows camera|game" "--arrow-speed N" "default 200%" \
     "--background-fps off|N" "--volume N"; do
@@ -114,7 +132,12 @@ for term in "Stain 0.6.0" "stain report game" "reports persist after exit" "stai
 done
 [[ $(./stain) == launcher && $(./stain launcher) == launcher ]]
 [[ $(./stain analyze before after) == "before after" ]]
-# Standalone helpers own their syntax and exit status. Running them needs no game install.
+# Standalone helpers retain their exit status and need no game installation.
+unset MOCK_UPDATE_ERROR
+[[ $help == *"stain update [--check]"* ]]
+[[ $(./stain update) == update && $(./stain update --check) == check ]]
+if MOCK_UPDATE_ERROR=1 ./stain update --check >output; then exit 1; else [[ $? == 17 ]]; fi
+if ./stain update --check --check >output 2>message; then exit 1; else [[ $? == 2 && ! -s output ]]; fi
 [[ $(./stain flags) == '["fastflags.py"]' ]]
 [[ $(./stain flags --help) == '["fastflags.py", "--help"]' ]]
 [[ $(./stain flags import -- '-my flags.json') == '["fastflags.py", "import", "--", "-my flags.json"]' ]]
@@ -158,7 +181,8 @@ packages="$root/packages"
 dir="$packages/builds/123"
 mkdir -p "$dir"
 ln -s builds/123 "$packages/current"
-date +%s%N | tr -d '\n' >"$root/last-check"
+stamp="$root/last-check"
+date +%s%N | tr -d '\n' >"$stamp"
 echo example >"$dir/base.apk"
 echo example >"$dir/libroblox.so"
 if ./stain doctor >/dev/null; then exit 1; fi
@@ -171,6 +195,26 @@ with open("verified.txt", "w") as receipt:
         print(f, st.st_size, st.st_mtime_ns, st.st_ino, file=receipt)
 PY
 ./stain doctor >/dev/null
+[[ $(EXPECTED_SYNC=1 ./stain sync) == updated ]]
+# A fresh receipt needs no helper. Assets can use it even when a check is due.
+rm "$root/attempts"
+[[ $(./stain play) == started ]]
+printf 0 >"$stamp"
+./stain assets
+[[ ! -e "$root/attempts" ]]
+# Automatic fallback must keep the old check time and retry next launch.
+./stain play >output 2>message
+grep -q 'Using the last verified installation' message
+[[ $(cat output) == started && $(cat "$stamp") == 0 ]]
+[[ $(EXPECTED_SYNC=1 ./stain play) == $'updated\nstarted' ]]
+[[ $(cat "$root/attempts") == $'sync\nsync' && $(cat "$stamp") != 0 ]]
+# Even a successful helper must leave a valid build before recording success.
+cp "$dir/verified.txt" receipt
+printf 0 >"$stamp"
+if EXPECTED_SYNC=invalidate ./stain play >output 2>message; then exit 1; fi
+[[ $(cat output) == updated && $(cat "$stamp") == 0 ]]
+grep -q 'Game files missing' message
+mv receipt "$dir/verified.txt"
 [[ $(EXPECTED_SYNC=1 ./stain sync) == updated ]]
 [[ $(./stain) == launcher ]]
 [[ $(EXPECTED_FPS=2000 EXPECTED_SCALE=25 ./stain play --scale 25 --fps 2000) == started ]]
@@ -221,6 +265,19 @@ EXPECTED_SCALE=50 EXPECTED_RESOLUTION=7680x4320 EXPECTED_VOLUME=0 \
 [[ $(cat "$root/smoke/frames.json") == '{"phase":"startup"}' ]]
 if ./stain report 2>message; then exit 1; else [[ $? == 1 ]]; fi
 grep -q 'No frame sample' message
+
+# A brief update commit can overlap Open. The launcher should see the
+# profile become available without requiring the user to click again.
+python3 -IB - "$root/player" <<'TEST'
+import fcntl, os, subprocess, sys, time
+
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
+fcntl.flock(fd, fcntl.LOCK_EX)
+with subprocess.Popen(["./stain", "play"], stdout=subprocess.DEVNULL) as child:
+    time.sleep(.035)
+    os.close(fd)
+    assert child.wait(timeout=5) == 0
+TEST
 
 # Keep a real launcher process alive after exec. A rejected second launch
 # must leave its reports intact, and the other profile remains available.
@@ -399,5 +456,7 @@ if ./stain doctor >/dev/null; then exit 1; fi
 ./stain report >output 2>message
 cmp output "$root/frames.json"
 [[ ! -s message ]]
+rm "$root/attempts"
 if ./stain play; then exit 1; fi
+[[ $(cat "$root/attempts") == sync ]]
 echo "Launcher checks passed"

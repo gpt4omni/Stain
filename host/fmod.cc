@@ -21,11 +21,11 @@ struct Stream {
 std::unordered_map<jobject, Stream> devices;
 
 bool init(jobject obj, const jvalue* args) {
-    auto device = std::make_shared<Device>();
-    std::shared_ptr<Device> previous;
+    std::shared_ptr<Device> device, previous;
     {
         std::lock_guard lock(devices_mutex);
         if (!configured) return false;
+        device = std::make_shared<Device>();
         auto& stream = devices[obj];
         previous = std::move(stream.active);
         stream.opening = device.get();
@@ -63,7 +63,9 @@ void close(jobject obj) {
 }
 
 void write(JNIEnv* env, jobject obj, jbyteArray array, jint size) {
-    if (!array || size <= 0 || size > env->GetArrayLength(array)) return;
+    if (!array || size <= 0) return;
+    // Resolve the mixer before entering the VM. Closed streams can skip
+    // the lookup, and a replacement cannot inherit this block mid-call.
     std::shared_ptr<Device> device;
     {
         std::lock_guard lock(devices_mutex);
@@ -71,6 +73,7 @@ void write(JNIEnv* env, jobject obj, jbyteArray array, jint size) {
         if (it == devices.end() || !it->second.active) return;
         device = it->second.active;
     }
+    if (size > env->GetArrayLength(array)) return;
     // Neither the device map nor the VM registry may be locked while
     // waiting for the audio thread to consume the previous block.
     if (auto* bytes = env->GetByteArrayElements(array, nullptr)) {

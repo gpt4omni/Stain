@@ -1,9 +1,10 @@
 namespace meter
 
-pub fn bench_full_window(mut b: std.perf.Bencher) -> u64 {
+priv fn measure_window(mut b: std.perf.Bencher, stalled: bool) -> u64 {
     let intervals: Vec<u32> = []
     for i in 0..1024 {
-        intervals.push((7000 + (i * 3571) % 9000).to_u32())
+        let us = (7000 + (i * 3571) % 9000).to_u32()
+        intervals.push(if stalled && i == 415 { std.u32.MAX } else { us })
     }
     let checksum: u64 = 0
     while b.step() {
@@ -11,4 +12,12 @@ pub fn bench_full_window(mut b: std.perf.Bencher) -> u64 {
         checksum += s.p99_us.to_u64() + s.low_1pct_fps.to_u64() + s.within_budget_pct.to_u64()
     }
     checksum
+}
+
+pub fn bench_full_window(mut b: std.perf.Bencher) -> u64 {
+    measure_window(mut b, false)
+}
+
+pub fn bench_stalled_window(mut b: std.perf.Bencher) -> u64 {
+    measure_window(mut b, true)
 }

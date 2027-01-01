@@ -53,6 +53,17 @@ int main() {
         auto index = zip_file_add(zip, name, source, 0);
         assert(index >= 0 && zip_set_file_compression(zip, index, ZIP_CM_STORE, 0) == 0);
     }
+    // Many similar names exercise collisions, including misses of the same
+    // length. Give each a unique payload so aliases can't hide in the test.
+    auto indexed = [](unsigned i) { return "indexed/file-" + std::to_string(i) + ".bin"; };
+    uint8_t labels[128];
+    for (unsigned i = 0; i < std::size(labels); ++i) {
+        labels[i] = uint8_t(i);
+        auto source = zip_source_buffer(zip, &labels[i], 1, 0);
+        assert(source);
+        auto index = zip_file_add(zip, ("assets/" + indexed(i)).c_str(), source, 0);
+        assert(index >= 0 && zip_set_file_compression(zip, index, ZIP_CM_STORE, 0) == 0);
+    }
     // A page-spanning KTX1 image exposes accidental changes inside a mapped
     // or heap-backed view even when its header is on an untouched page.
     constexpr uint32_t edge = 256, image_bytes = edge * edge / 2;
@@ -83,6 +94,18 @@ int main() {
     {
         std::fstream archive(apk, std::ios::in | std::ios::out | std::ios::binary);
         std::string bytes(std::istreambuf_iterator<char>{archive}, {});
+        // Mutate both copies of a name so the ZIP headers still match.
+        // A duplicate key must reject the whole archive before publication.
+        auto duplicate = bytes;
+        const auto from = "assets/" + indexed(10), to = "assets/" + indexed(11);
+        auto local = duplicate.find(from), central = duplicate.rfind(from);
+        assert(local < central && central != duplicate.npos);
+        duplicate.replace(local, from.size(), to);
+        duplicate.replace(central, from.size(), to);
+        const auto invalid = root / "duplicate.apk";
+        assert(std::ofstream(invalid, std::ios::binary).write(duplicate.data(), duplicate.size()));
+        assert(!stain_assets_init(invalid.c_str()));
+
         auto last = bytes.rfind("PK\x01\x02");
         assert(last != bytes.npos && std::string_view(bytes).substr(last + 46).starts_with(
             "assets/content/damaged.ktx"));
@@ -92,6 +115,15 @@ int main() {
     // The cache contains only the first deflated file. All others must inflate.
     std::ofstream(root / "deflated.bin").write(reinterpret_cast<const char*>(texture), sizeof(texture));
     assert(stain_assets_init(apk.c_str()));
+    for (unsigned i = 0; i < std::size(labels); ++i) {
+        auto key = indexed(i);
+        size_t size = 0;
+        const void* value = nullptr;
+        assert(stain_asset_view(key.c_str(), &value, &size));
+        assert(size == 1 && *static_cast<const uint8_t*>(value) == labels[i]);
+        key.back() = 'x';
+        assert(!stain_asset_view(key.c_str(), &value, &size));
+    }
     assert(setenv("STAIN_PACKAGE", root.c_str(), 1) == 0);
     auto original = fs::current_path();
     fs::current_path(files);

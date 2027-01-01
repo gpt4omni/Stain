@@ -155,8 +155,22 @@ void check_fmod(jobject activity) {
     env->CallVoidMethod(device, write, jbyteArray{}, 8);
     env->CallVoidMethod(device, method(device, "write", "([BII)V"), data, 8, 0);
     auto second = env->NewObject(cls, env->GetMethodID(cls, "<init>", "()V"));
-    env->CallVoidMethod(second, write, data, 8);
-    assert(!writes);
+
+    // Replace the active mixer during the VM lookup. An inactive mixer
+    // must skip the lookup and an old block must not reach the new stream.
+    struct Probe : JNIEnv { jobject device; jmethodID init; unsigned lookups = 0; };
+    auto table = *env->functions;
+    table.GetArrayLength = [](JNIEnv* caller, jarray array) {
+        auto& probe = *static_cast<Probe*>(caller);
+        ++probe.lookups;
+        assert(env->CallBooleanMethod(probe.device, probe.init, 2, 48000, 256, 2));
+        return env->GetArrayLength(array);
+    };
+    Probe probe{{&table}, device, init};
+    probe.CallVoidMethod(second, write, data, 8);
+    assert(!probe.lookups);
+    probe.CallVoidMethod(device, write, data, 8);
+    assert(probe.lookups == 1 && !writes);
     env->CallVoidMethod(device, write, data, 8);
     assert(writes == 1);
     env->CallVoidMethod(device, close_device);

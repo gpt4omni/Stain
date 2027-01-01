@@ -132,7 +132,7 @@ int PullPeriod::queue_target(int bytes, int bytes_per_second, int frame_bytes, U
 // SDL calls back under its own stream lock. Never take the writer mutex
 // here. Coalesce pulls so an idle device accumulates at most one wakeup.
 void Device::wake() {
-    if (initialized && !pending.test_and_set()) sem_post(&ready);
+    if (initialized && !pending.test() && !pending.test_and_set()) sem_post(&ready);
 }
 
 // The writer normally sleeps for a full device period. Block directly
@@ -185,7 +185,8 @@ bool Device::open(int rate, int channels, int frames, int count) {
             const int target = device.batch_pulls
                 ? device.pulls.queue_target(total, device.maximum, device.frame_bytes, SDL_GetTicksNS())
                 : 2 * std::min(total, device.maximum);
-            device.target_bytes.store(target, std::memory_order_relaxed);
+            if (target != device.target_bytes.load(std::memory_order_relaxed))
+                device.target_bytes.store(target, std::memory_order_relaxed);
         }
         device.wake();
     };
@@ -226,7 +227,12 @@ bool Device::write(const void* samples, int bytes) {
     int previous = 0;
     while (bytes > 0) {
         if (closed) return false;
-        const int queued = SDL_GetAudioStreamQueued(stream);
+        // We are the sole writer. Every pull signals under the SDL stream
+        // lock, so without a pending wake we can reuse the last write's
+        // depth. Invalidate it before a wait can consume that signal.
+        const int queued = cached_queue >= 0 && !pending.test()
+            ? cached_queue : SDL_GetAudioStreamQueued(stream);
+        cached_queue = -1;
         if (queued < 0) return false;
         // Grow for larger pulls and return to the normal queue depth
         // when they stop. Keep the one-second cap even for large requests.
@@ -243,6 +249,7 @@ bool Device::write(const void* samples, int bytes) {
         }
         const int n = std::min(bytes, capacity - queued);
         if (!SDL_PutAudioStreamData(stream, data, n)) return false;
+        cached_queue = queued + n;
         deadline = {};
         data += n;
         bytes -= n;

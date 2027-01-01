@@ -1,26 +1,18 @@
 #!/usr/bin/env python3
 """Fetch or import a Roblox Android build. No login, client data or runtime hooks."""
 
-import argparse
 import contextlib
 import errno
 import fcntl
-import hashlib
-import http.client
+from functools import cache
 import os
 from pathlib import Path
 import re
 import shutil
-import socket
-import ssl
 import stat
-import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 import zipfile
 import zlib
 
@@ -70,21 +62,25 @@ class InstallBusy(Error):
 
 
 def check_url(url):
+    import urllib.parse
+
     parts = urllib.parse.urlsplit(url)
     if parts.scheme != "https" or parts.netloc not in HOSTS:
         raise MirrorError("APKPure returned an unexpected download location. Import an APK instead.")
 
 
-class Redirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        check_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
 @contextlib.contextmanager
 def fetch(url, headers=None):
+    # Local imports never need the HTTP or TLS stack.
+    import urllib.request
+
+    class Redirects(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            check_url(newurl)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
     check_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.6.0 (Linux; x86_64)", **(headers or {})})
+    req = urllib.request.Request(url, headers={"User-Agent": "Stain/0.7.0 (Linux; x86_64)", **(headers or {})})
     # A stalled update check also holds up launches of an installed build.
     # Allow slower reads on the large APK itself.
     listing = url == INDEX
@@ -170,6 +166,9 @@ def latest(data):
 
 
 def dropped_connection(reason):
+    import http.client
+    import ssl
+
     # TLS EOF is an interrupted stream. Certificate and protocol failures stay final.
     if isinstance(reason, ssl.SSLError):
         return isinstance(reason, ssl.SSLEOFError)
@@ -179,6 +178,9 @@ def dropped_connection(reason):
 
 def retry_delay(exc, attempt):
     """Bound the wait. Respect longer server cooldowns by leaving retry to the user."""
+    import socket
+    import urllib.error
+
     delay = 1 << attempt
     if isinstance(exc, urllib.error.HTTPError):
         exc.close()
@@ -199,6 +201,8 @@ def retry_delay(exc, attempt):
 
 
 def retry_download(operation):
+    import http.client
+
     for attempt in range(3):
         try:
             return operation()
@@ -248,7 +252,7 @@ def transfer(source, destination, limit=MAX_APK, *, local=False):
 def sdk_tool(name):
     sdk = Path(os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT") or Path.home() / "Android/Sdk")
     versions = sorted((sdk / "build-tools").glob("*"), reverse=True)
-    exe = next((d / name for d in versions if os.access(d / name, os.X_OK)), shutil.which(name))
+    exe = next((d / name for d in versions if os.access(d / name, os.X_OK)), None) or shutil.which(name)
     if not exe:
         raise MissingTools(f"Install Android SDK Build Tools and set ANDROID_HOME to find {name}.")
     return exe
@@ -273,6 +277,8 @@ def require_verifier():
 
 
 def android_tool(name, *args):
+    import subprocess
+
     result = subprocess.run([sdk_tool(name), *args], env=sdk_environment(), capture_output=True, text=True,
                             errors="replace", timeout=90)
     if result.returncode:
@@ -335,6 +341,8 @@ def verification_runtime():
 
 
 def bundled_identity(apk, runtime=None):
+    import subprocess
+
     # The release bundles supply a private Java runtime and Android apksig.
     # Never resolve a verifier from the game's data directory or PATH.
     env = dict(os.environ, LC_ALL="C.UTF-8")
@@ -369,7 +377,9 @@ def verify(apk, split=False, *, runtime=None):
     return int(code), name, digests
 
 
-def verify_build(directory):
+@contextlib.contextmanager
+def verified_build(directory):
+    """Authenticate both APKs and keep the base open for the engine and asset passes."""
     # Unpack once even when the base and the x86_64 split need separate checks.
     with verification_runtime() as runtime:
         code, name, keys = verify(directory / BASE, runtime=runtime)
@@ -380,16 +390,24 @@ def verify_build(directory):
                 raise VerificationError("Base and split must share the same version and signing certificates.")
         elif split.readlink() != Path(BASE):
             raise Error(f"Unexpected split link in {directory}.")
-    with zipfile.ZipFile(directory / BASE) as base:
-        if not any(p.startswith("assets/") for p in base.namelist()):
+    with zipfile.ZipFile(directory / BASE) as archive:
+        if not any(info.filename.startswith("assets/") for info in archive.infolist()):
             raise Error("The base APK has no Roblox assets.")
-    return code, name
+        yield code, name, archive
 
 
-def engine(directory, *, check_only=False, destination=None):
+def engine(directory, base, *, check_only=False, destination=None):
     # Only the engine needs to exist outside the signed APK for the linker.
-    with zipfile.ZipFile(directory / SPLIT) as apk:
-        entries = [e for e in apk.infolist() if e.filename == f"lib/x86_64/{ENGINE}"]
+    split = directory / SPLIT
+    if split.is_symlink():
+        if split.readlink() != Path(BASE):
+            raise Error(f"Unexpected split link in {directory}.")
+        source = contextlib.nullcontext(base)
+    else:
+        source = zipfile.ZipFile(split)
+    with source as apk:
+        library = f"lib/x86_64/{ENGINE}"
+        entries = [e for e in apk.infolist() if e.filename == library]
         if len(entries) != 1:
             raise Error("Missing or duplicate lib/x86_64/libroblox.so. Provide the matching x86_64 split.")
         if entries[0].file_size > MAX_APK:
@@ -401,6 +419,8 @@ def engine(directory, *, check_only=False, destination=None):
                 raise Error(f"{ENGINE} is not an x86_64 shared library.")
             src.seek(0)
             if check_only:
+                import hashlib
+
                 if hashlib.file_digest(src, "sha256").digest() != digest(directory / ENGINE):
                     raise Error(f"{directory / ENGINE} does not match the signed APK. Refusing to certify it.")
             else:
@@ -408,6 +428,8 @@ def engine(directory, *, check_only=False, destination=None):
 
 
 def digest(path):
+    import hashlib
+
     with path.open("rb") as src:
         return hashlib.file_digest(src, "sha256").digest()
 
@@ -423,7 +445,15 @@ def receipt(directory, names=(BASE, ENGINE)):
     return "".join(rows).encode("ascii")
 
 
-def certify_existing(directory, tmp, version, *, staged=None):
+def regular_file(path, size):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size == size
+
+
+def certify_existing(directory, workspace, version, *, staged=None, archive=None):
     """Check or repair an installed build. Return False if we need fresh APKs."""
     if directory.is_symlink() or not directory.is_dir():
         raise Error(f"Expected a local build directory at {directory}.")
@@ -440,24 +470,27 @@ def certify_existing(directory, tmp, version, *, staged=None):
     if staged is None:
         if BASE in missing or SPLIT in missing:
             return False
-        certified = (not missing and not dest.is_symlink() and dest.is_file()
-                     and dest.stat().st_size == len(before) and dest.read_bytes() == before)
+        certified = not missing and regular_file(dest, len(before)) and dest.read_bytes() == before
         # A mirror label can trigger a recheck, but only write the signed name.
         if certified and assets_ready(directory, version):
             return True
+
+    tmp = workspace()
+    if staged is None:
         print(f"Rechecking installed build {directory.name} against its signed APKs…", flush=True)
         if missing:
             original = split.stat()
-        code, version = verify_build(directory)
-        if str(code) != directory.name:
-            raise Error(f"Signed APK version {code} does not match {directory}.")
-        if missing:
-            engine(directory, destination=tmp)
-            current = split.stat()
-            if not os.path.samestat(original, current) or original.st_mtime_ns != current.st_mtime_ns:
-                raise Error(f"{split} changed during verification. Try again.")
-        elif not certified:
-            engine(directory, check_only=True)
+        with verified_build(directory) as (code, version, base):
+            if str(code) != directory.name:
+                raise Error(f"Signed APK version {code} does not match {directory}.")
+            if missing:
+                engine(directory, base, destination=tmp)
+                current = split.stat()
+                if not os.path.samestat(original, current) or original.st_mtime_ns != current.st_mtime_ns:
+                    raise Error(f"{split} changed during verification. Try again.")
+            elif not certified:
+                engine(directory, base, check_only=True)
+            prepare_assets(directory, tmp, version, base)
     else:
         # Verify every surviving file against the authenticated staged build
         # before restoring even one missing file.
@@ -465,7 +498,7 @@ def certify_existing(directory, tmp, version, *, staged=None):
             names += (SPLIT,)
         if any(digest(staged / name) != digest(directory / name) for name in names):
             raise Error(f"Different files already exist in {directory}. Keeping current.")
-    prepare_assets(directory, tmp, version, source=staged)
+        prepare_assets(directory, tmp, version, archive)
     source = staged or tmp
     if BASE in missing:
         before = receipt(source, (BASE,)) + before
@@ -508,13 +541,15 @@ def asset_layout(archive):
     compressed = []
     total = 0
     for info in archive.infolist():
-        if not info.filename.startswith("assets/") or info.is_dir():
+        path = info.filename
+        if not path.startswith("assets/") or info.is_dir():
             continue
-        parts = info.filename.split("/")[1:]
-        if not parts or any(part in {"", ".", ".."} for part in parts):
+        # Check every component, including the leaf, without building a list
+        # of parts for each entry. The assets/ prefix supplies the first slash.
+        if "//" in path or "/./" in path or "/../" in path or path.endswith(("/.", "/..")):
             raise Error("Invalid asset path.")
         # A known folder already has all its ancestors in the set.
-        folder = "/".join(parts[:-1])
+        folder = path.removeprefix("assets/").rpartition("/")[0]
         while folder not in folders:
             folders.add(folder)
             folder = folder.rpartition("/")[0]
@@ -528,21 +563,32 @@ def asset_layout(archive):
     return [Path(folder) for folder in sorted(folders)], compressed
 
 
+def asset_directories(directory, folders, *, create=False):
+    # Visit parents first. A single lstat checks both type and symlink status.
+    resources = directory / "resources"
+    for folder in folders:
+        target = resources / folder
+        try:
+            if not stat.S_ISDIR(target.lstat().st_mode):
+                return False
+        except FileNotFoundError:
+            if not create:
+                return False
+            target.mkdir()
+    return True
+
+
 def assets_ready(directory, version):
     meta = directory / "version.txt"
     expected = (version + "\n").encode("utf-8")
-    if (meta.is_symlink() or not meta.is_file() or meta.stat().st_size != len(expected)
-            or meta.read_bytes() != expected):
+    if not regular_file(meta, len(expected)) or meta.read_bytes() != expected:
         return False
     with zipfile.ZipFile(directory / BASE) as archive:
         folders, compressed = asset_layout(archive)
-    for folder in folders:
-        path = directory / "resources" / folder
-        if path.is_symlink() or not path.is_dir():
-            return False
+    if not asset_directories(directory, folders):
+        return False
     cache = directory / "deflated.bin"
-    if (cache.is_symlink() or not cache.is_file()
-            or cache.stat().st_size != sum(info.file_size for info in compressed)):
+    if not regular_file(cache, sum(info.file_size for info in compressed)):
         return False
     with cache.open("rb") as src:
         for info in compressed:
@@ -558,19 +604,16 @@ def assets_ready(directory, version):
     return True
 
 
-def prepare_assets(directory, tmp, version, *, source=None):
+def prepare_assets(directory, tmp, version, archive):
     """Build the small DEFLATE sidecar. Stored assets stay inside the original APK."""
     cache = tmp / "deflated.bin"
-    with zipfile.ZipFile((source or directory) / BASE) as archive, cache.open("xb") as out:
+    with cache.open("xb") as out:
         folders, compressed = asset_layout(archive)
         for info in compressed:
             with archive.open(info) as src:
                 shutil.copyfileobj(src, out, 1 << 20)
-    for folder in folders:
-        target = directory / "resources" / folder
-        if target.is_symlink() or (target.exists() and not target.is_dir()):
-            raise Error("Invalid asset directory.")
-        target.mkdir(exist_ok=True)
+    if not asset_directories(directory, folders, create=True):
+        raise Error("Invalid asset directory.")
     cache.replace(directory / "deflated.bin")
     meta = tmp / "version.txt"
     meta.write_text(version + "\n", encoding="utf-8")
@@ -579,7 +622,7 @@ def prepare_assets(directory, tmp, version, *, source=None):
 
 def install(root, files):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (root / ".update.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=root) as tmp:
+    with (root / ".update.lock").open("a") as lock, contextlib.ExitStack() as stack:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -595,8 +638,12 @@ def install(root, files):
             active = int(Path(target).name)
         elif current.exists():
             raise Error("Expected current to be a symlink. Check your Stain package directory.")
-        stage = Path(tmp) / "build"
-        stage.mkdir()
+
+        # Allocate at most one private workspace, and none on a cache hit.
+        @cache
+        def workspace():
+            return Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root)))
+
         expected = None
         if files:
             for src in files:
@@ -604,10 +651,6 @@ def install(root, files):
                     raise Error(f"Expected an APK file at {src}.")
             if len(files) == 2 and files[0].samefile(files[1]):
                 files = files[:1]
-            require_verifier()
-            for src, dst in zip(files, (BASE, SPLIT)):
-                with src.open("rb") as stream:
-                    transfer(stream, stage / dst, local=True)
         else:
             offered, label, url = latest_release()
             if offered < active:
@@ -615,13 +658,22 @@ def install(root, files):
             # A dangling current link still sets the version floor. Re-fetch
             # missing APKs, never overwrite a conflicting build.
             live = root / "builds" / str(active)
-            if offered == active and os.path.lexists(live) and certify_existing(live, Path(tmp), label):
+            if offered == active and os.path.lexists(live) and certify_existing(live, workspace, label):
                 print(f"Already using the newest listed x86_64 build ({active}).")
                 return
-            require_verifier()
+            expected = offered, label
+
+        require_verifier()
+        tmp = workspace()
+        stage = tmp / "build"
+        stage.mkdir()
+        if files:
+            for src, dst in zip(files, (BASE, SPLIT)):
+                with src.open("rb") as stream:
+                    transfer(stream, stage / dst, local=True)
+        else:
             print(f"Downloading Roblox {label} ({offered}) from APKPure…", flush=True)
             download_apk(url, stage / BASE)
-            expected = offered, label
 
         if len(files) != 2 or (
             (stage / BASE).stat().st_size == (stage / SPLIT).stat().st_size
@@ -630,21 +682,21 @@ def install(root, files):
             # A universal APK serves both roles. Keep its signed bytes intact.
             (stage / SPLIT).unlink(missing_ok=True)
             (stage / SPLIT).symlink_to(BASE)
-        code, name = verify_build(stage)
+        code, name, archive = stack.enter_context(verified_build(stage))
         if expected and (code, name) != expected:
             raise VerificationError("Signed APK does not match the mirror listing. Keeping current.")
         if code < active:
             raise Error(f"Refusing downgrade from {active} to {code}.")
-        engine(stage)
+        engine(stage, archive)
         dest = root / "builds" / str(code)
         dest.parent.mkdir(exist_ok=True)
         if dest.exists() or dest.is_symlink():
-            certify_existing(dest, Path(tmp), name, staged=stage)
+            certify_existing(dest, workspace, name, staged=stage, archive=archive)
         else:
-            prepare_assets(stage, Path(tmp), name)
+            prepare_assets(stage, tmp, name, archive)
             (stage / RECEIPT).write_bytes(receipt(stage))
             stage.rename(dest)
-        link = Path(tmp) / "current"
+        link = tmp / "current"
         link.symlink_to(dest.relative_to(root))
         link.replace(current)
         print(f"Verified Roblox {name} ({code}) at {dest}.")
@@ -653,6 +705,12 @@ def install(root, files):
 def failure(exc):
     if isinstance(exc, Error):
         return exc.category, str(exc)
+    import http.client
+    import socket
+    import ssl
+    import subprocess
+    import urllib.error
+
     if isinstance(exc, urllib.error.HTTPError):
         exc.close()
         return "mirror", f"APKPure returned HTTP {exc.code}. Try later or import an official APK."
@@ -671,7 +729,18 @@ def failure(exc):
     return "unknown", str(exc)
 
 
-def main():
+def arguments():
+    # The launcher supplies an absolute root and separates positional paths
+    # with "--". Keep argparse's help and diagnostics for other invocations.
+    args = sys.argv[1:]
+    if len(args) >= 3 and args[1] == "--root" and args[2].startswith("/"):
+        if args[0] == "sync" and len(args) == 3:
+            return Path(args[2]), []
+        if args[0] == "import" and len(args) in (5, 6) and args[3] == "--":
+            return Path(args[2]), [Path(p) for p in args[4:]]
+
+    import argparse
+
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     for cmd in ("sync", "import"):
@@ -682,10 +751,23 @@ def main():
             action.add_argument("split", type=Path, nargs="?")
     args = parser.parse_args()
     files = [] if args.action == "sync" else [p for p in (args.base, args.split) if p]
+    return args.root, files
+
+
+def install_errors():
+    # Resolve the exception classes only on failure. A verified cache hit
+    # never starts a verifier, and a local import never fetches a listing.
+    import http.client
+    import subprocess
+
+    return OSError, Error, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired, http.client.HTTPException
+
+
+def main():
+    root, files = arguments()
     try:
-        install(args.root.absolute(), files)
-    except (OSError, Error, ValueError, zipfile.BadZipFile, subprocess.TimeoutExpired,
-            http.client.HTTPException) as exc:
+        install(root.absolute(), files)
+    except install_errors() as exc:
         category, detail = failure(exc)
         print(f"Stain package update failed: {detail}", file=sys.stderr)
         print(f"STAIN_INSTALL_ERROR={category}", file=sys.stderr)

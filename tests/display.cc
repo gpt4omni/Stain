@@ -2,6 +2,7 @@
 #include "display.h"
 #include "extent.h"
 #include "framerate.h"
+#include "join.h"
 #include "platform.h"
 #include "profile.h"
 #include "viewport.h"
@@ -35,6 +36,7 @@
 
 static int frames;
 void stain_present() { ++frames; }
+unsigned long long stain_frames() { return frames; }
 
 // Exercise the queue result handling in the default, GPU-free test.
 static int queue_result;
@@ -43,7 +45,9 @@ extern "C" int vkQueuePresentKHR(void*, const void* info) {
     if (during_present) during_present(info);
     return queue_result;
 }
+static int create_result;
 extern "C" int vkCreateSwapchainKHR(void*, const void*, const VkAllocationCallbacks*, uint64_t* out) {
+    if (create_result) return create_result;
     static uint64_t next = 7;
     *out = next++;
     return 0;
@@ -175,11 +179,47 @@ static void test_profile_dispatch() {
     CHECK(row.find("\"graphics_pipelines\":{\"count\":1,") != row.npos);
     CHECK(row.find("\"acquire_image\":{\"count\":1,") != row.npos);
     CHECK(row.find("\"submit\":{\"count\":2,") != row.npos);
+    CHECK(row.find("\"vk_swapchain_present_mode\":null") != row.npos);
+    CHECK(row.find("\"vk_swapchain_min_images\":null") != row.npos);
+    // VkSwapchainCreateInfoKHR on the 64-bit ABI. Record only successful
+    // requests, and freeze each pair at the cut even if a replacement follows.
+    auto create = lookup<decltype(&vkCreateSwapchainKHR)>("vkCreateSwapchainKHR");
+    alignas(8) uint32_t info[26]{1000001000};
+    info[11] = 640;
+    info[12] = 360;
+    uint64_t chain{};
+    auto request = [&](uint32_t minimum, uint32_t mode, int result) {
+        create_result = result;
+        info[8] = minimum;
+        info[22] = mode;
+        CHECK(create(nullptr, info, nullptr, &chain) == result);
+        CHECK(info[8] == minimum && info[22] == mode);
+        create_result = 0;
+    };
+    auto check = [&](uint32_t minimum, uint32_t mode) {
+        stain::profile::publish({});
+        CHECK(std::getline(trace, row));
+        CHECK(row.find("\"vk_swapchain_present_mode\":" + std::to_string(mode) + ",") != row.npos);
+        CHECK(row.find("\"vk_swapchain_min_images\":" + std::to_string(minimum) + ",") != row.npos);
+    };
+    request(3, 0, 0);
+    request(4, 2, -2); // VK_ERROR_OUT_OF_DEVICE_MEMORY
+    CHECK(stain::profile::cut(true));
+    request(2, 1, 0);
+    check(3, 0);
+    CHECK(stain::profile::cut(true));
+    check(2, 1);
+    CHECK(stain::profile::cut(true));
+    check(2, 1);
     active = previous;
 }
 
 static void test_idle_viewport() {
     stain::VulkanResize resize;
+    const auto line = [](const auto& field) { return reinterpret_cast<uintptr_t>(&field) / 64; };
+    CHECK(line(resize.deadline) != line(resize.driver));
+    CHECK(line(resize.deadline) != line(resize.presented));
+    CHECK(line(resize.deadline) != line(resize.overlap));
     int commits = 0;
     auto commit = [&] { ++commits; };
     resize.open();
@@ -189,9 +229,11 @@ static void test_idle_viewport() {
     CHECK(resize.present([] { return 0; }) == 0);
     resize.resized(60);
     resize.resized(100);
+    CHECK(!resize.due(149) && resize.due(150));
     resize.poll(149, commit);
     CHECK(!commits);
     resize.poll(150, commit);
+    CHECK(!resize.due(160));
     resize.poll(160, commit);
     CHECK(commits == 1); // Only the latest destination, once.
     resize.resized(200);
@@ -229,9 +271,37 @@ static void test_idle_viewport() {
     resize.poll(950, commit);
     CHECK(commits == 4);
     resize.resized(1000);
-    resize.using_egl();
+    // A failed EGL probe leaves the last Vulkan buffer available. SDL
+    // must neither wait for the driver nor commit during its setup.
+    std::latch creating(1), finish(1);
+    std::thread probe([&] {
+        CHECK(!resize.create_egl([&] {
+            creating.count_down();
+            finish.wait();
+            return EGL_NO_SURFACE;
+        }));
+    });
+    creating.wait();
     resize.poll(1050, commit);
     CHECK(commits == 4);
+    finish.count_down();
+    probe.join();
+    resize.poll(1100, commit);
+    CHECK(commits == 5);
+    // An EGL window suppresses idle commits until Vulkan presents again.
+    int window;
+    resize.resized(1200);
+    CHECK(resize.create_egl([&]() -> EGLSurface { return &window; }) == &window);
+    resize.poll(1250, commit);
+    CHECK(commits == 5);
+    CHECK(resize.present([] { return -4; }) == -4);
+    resize.resized(1300);
+    resize.poll(1350, commit);
+    CHECK(commits == 5);
+    CHECK(resize.present([] { return 0; }) == 0);
+    resize.resized(1400);
+    resize.poll(1450, commit);
+    CHECK(commits == 6);
 
     // A continuous drag has no 50 ms quiet period. The idle client still
     // needs the latest viewport within 100 ms. An active renderer owns it.
@@ -249,6 +319,8 @@ static void test_idle_viewport() {
                 drag.resized(ms);
                 if (pending < 0) pending = ms;
             }
+            if (ms < 100) CHECK(!drag.due(ms));
+            if (ms == 100) CHECK(drag.due(ms)); // Burst limit precedes quiet deadline.
             drag.poll(ms, [&] {
                 CHECK(mode == Renderer::Idle && pending >= 0);
                 if (last < 0) CHECK(ms == 100);
@@ -1041,12 +1113,55 @@ extern "C" Uint64 __wrap_SDL_GetTicksNS() {
     return now ? now : __real_SDL_GetTicksNS();
 }
 extern "C" Uint64 __real_SDL_GetTicks();
-extern "C" Uint64 __wrap_SDL_GetTicks() { return __real_SDL_GetTicks() + extra_time; }
+static thread_local unsigned millisecond_reads;
+extern "C" Uint64 __wrap_SDL_GetTicks() {
+    ++millisecond_reads;
+    const auto now = fixed_time.load();
+    return (now ? SDL_NS_TO_MS(now) : __real_SDL_GetTicks()) + extra_time;
+}
 extern "C" bool __real_SDL_SetWindowFullscreen(SDL_Window*, bool);
 extern "C" bool __wrap_SDL_SetWindowFullscreen(SDL_Window* window, bool target) {
     if (!defer_fullscreen) return __real_SDL_SetWindowFullscreen(window, target);
     ++deferred_requests;
     return true;
+}
+
+static void test_quiet_pump() {
+    constexpr Uint64 start = SDL_MS_TO_NS(1000);
+    fixed_time = start;
+    int w = 640, h = 360;
+    CHECK(stain_display(&w, &h) && stain_pump());
+    stain_display_client_ready(true);
+    int count;
+    auto windows = SDL_GetWindows(&count);
+    CHECK(windows && count == 1);
+    auto silent_resize = [&](int width) {
+        CHECK(SDL_SetWindowSize(windows[0], width, h) && SDL_SyncWindow(windows[0]));
+        SDL_PumpEvents();
+        SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+    };
+    silent_resize(800);
+    const auto reads = millisecond_reads;
+    for (int i = 1; i < 800; ++i) {
+        fixed_time = start + i * 125'000;
+        CHECK(stain_pump() && stain_window_size().pixel_width == 640);
+    }
+    CHECK(millisecond_reads == reads);
+    fixed_time = start + SDL_MS_TO_NS(100);
+    CHECK(stain_pump() && stain_window_size().pixel_width == 800);
+
+    // An early wake crosses the fallback deadline within a single tick.
+    silent_resize(900);
+    fixed_time = start + SDL_MS_TO_NS(200) - 1;
+    CHECK(stain_pump() && stain_window_size().pixel_width == 800);
+    int ready = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(ready >= 0 && !stain_display_wait(ready));
+    ++fixed_time;
+    CHECK(stain_pump() && stain_window_size().pixel_width == 900);
+    close(ready);
+    SDL_free(windows);
+    stain_display_close();
+    fixed_time = 0;
 }
 
 static void test_fullscreen_key(SDL_WindowID id) {
@@ -1222,7 +1337,7 @@ static void test_drag_batch(SDL_WindowID id) {
     stain_on_event(nullptr);
 }
 
-static void test_background_wait() {
+static void test_background_wait(bool capped) {
     // The background limit is cached for the life of the process. Isolate
     // it before SDL or any worker starts, keeping the default tests uncapped.
     auto child = fork();
@@ -1232,7 +1347,7 @@ static void test_background_wait() {
         CHECK(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
         return;
     }
-    CHECK(!setenv("STAIN_BACKGROUND_FPS", "15", 1));
+    CHECK(!setenv("STAIN_BACKGROUND_FPS", capped ? "15" : "off", 1));
     CHECK(stain_display(nullptr, nullptr) && stain_pump());
     SDL_Event event{};
     event.type = SDL_EVENT_WINDOW_FOCUS_LOST;
@@ -1245,17 +1360,175 @@ static void test_background_wait() {
     stain_display_client_ready(true);
     fixed_time = 1'000'000'000;
     CHECK(stain_pump());
+    auto send = [&](SDL_EventType type) {
+        event.type = type;
+        CHECK(SDL_PushEvent(&event) && stain_pump());
+    };
     fixed_time += 1'000'000;
-    CHECK(!stain_display_wait(ready)); // Still inside the 4 ms background tick.
-    event.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
-    CHECK(SDL_PushEvent(&event) && stain_pump());
-    CHECK(stain_display_wait(ready, frame)); // Same instant, foreground tick due.
+    // A retained pointer keeps the regular budget only when uncapped.
+    CHECK(stain_display_wait(ready) == !capped);
+    send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    if (capped) CHECK(stain_display_wait(ready, frame));
+
+    for (auto loss : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_MINIMIZED, SDL_EVENT_WINDOW_HIDDEN}) {
+        send(SDL_EVENT_WINDOW_MOUSE_LEAVE);
+        send(loss);
+        // Minimization may omit FOCUS_LOST, and a delayed gain can follow.
+        if (loss != SDL_EVENT_WINDOW_FOCUS_LOST) send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        fixed_time += 3'999'999;
+        CHECK(!stain_display_wait(ready));
+        ++fixed_time;
+        CHECK(stain_display_wait(ready, frame));
+        // A wake after the regular deadline still runs an activity tick.
+        CHECK(stain_pump());
+        after_read = fixed_time + 4'000'000;
+        CHECK(stain_display_wait(ready));
+        CHECK(stain_pump());
+        ++fixed_time;
+        CHECK(!stain_display_wait(ready));
+        if (loss == SDL_EVENT_WINDOW_HIDDEN) send(SDL_EVENT_WINDOW_SHOWN);
+        if (loss == SDL_EVENT_WINDOW_MINIMIZED) send(SDL_EVENT_WINDOW_RESTORED);
+        send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+        // A short first tick lets the key following a gain join this batch.
+        fixed_time += 124'999;
+        CHECK(!stain_display_wait(ready, frame));
+        ++fixed_time;
+        CHECK(stain_display_wait(ready, frame));
+        CHECK(stain_pump());
+        ++fixed_time;
+        CHECK(!stain_display_wait(ready)); // The early tick is one-shot.
+        fixed_time += 1'000'000;
+        CHECK(stain_display_wait(ready, frame));
+    }
     stain_display_close();
     _exit(0);
 }
 
+static void test_menu_wait() {
+    using Phase = StainFrameState::Phase;
+    const auto previous = stain::join::state.exchange({Phase::Menu});
+    int ready = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+    int frame = dup(ready);
+    CHECK(ready >= 0 && frame >= 0);
+    auto send = [](Uint32 type) {
+        SDL_Event e{.type = type};
+        CHECK(SDL_PushEvent(&e) && stain_pump());
+    };
+    fixed_time = 1'000'000'000;
+    stain_display_client_ready(true);
+    stain_present();
+    send(SDL_EVENT_WINDOW_FOCUS_GAINED);
+    fixed_time += 1'000'000;
+    CHECK(stain_display_wait(ready)); // Active Home.
+    for (auto phase : {Phase::Menu, Phase::Left, Phase::Failed}) {
+        stain::join::state.store({phase});
+        fixed_time += 200'000'000;
+        CHECK(stain_pump());
+        fixed_time += 1'000'000;
+        CHECK(!stain_display_wait(ready)); // Quiet, but still wakes early.
+        // The looper stayed readable. A second ready fd would wake us
+        // early again if the masked looper still had a 2 ms deadline.
+        CHECK(stain_display_wait(ready, frame));
+        send(SDL_EVENT_MOUSE_WHEEL);
+        fixed_time += 1'000'000;
+        CHECK(stain_display_wait(ready)); // Wheel restored the next full tick too.
+    }
+    for (auto phase : {Phase::Menu, Phase::Joining, Phase::Game, Phase::Startup}) {
+        stain::join::state.store({Phase::Menu});
+        send(SDL_EVENT_MOUSE_MOTION);
+        fixed_time += 1'000'000;
+        CHECK(stain_display_wait(ready));
+        fixed_time += 200'000'000;
+        CHECK(stain_pump());
+        fixed_time += 1'000'000;
+        CHECK(!stain_display_wait(ready));
+        if (phase == Phase::Menu) stain_present();
+        else stain::join::state.store({phase});
+        CHECK(stain_display_wait(ready, frame));
+        CHECK(stain_pump());
+        fixed_time += 1'000'000;
+        CHECK(stain_display_wait(ready)); // No input needed to leave idle.
+    }
+    close(frame);
+    close(ready);
+    stain_display_client_ready(false);
+    stain::join::state.store(previous);
+    fixed_time = 0;
+}
+
+static void test_game_cadence() {
+    stain::framerate::GameCadence cadence;
+    uint64_t frames = 8, now = 1'000'000'000;
+    unsigned reads = 0;
+    auto wait = [&](unsigned ms, unsigned presents, bool first = true, unsigned target = 4000) {
+        now += uint64_t(ms) * 1'000'000;
+        frames += presents;
+        return cadence.budget(now, target, first, [&] { ++reads; return frames; });
+    };
+    CHECK(wait(0, 0) == 125'000);
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(63, 189) == 125'000 && reads == 2);
+    CHECK(wait(1, 3) == 500'000);
+    CHECK(wait(0, 0, false) == 125'000); // Early wake, possibly masked source.
+    CHECK(wait(64, 161) == 125'000); // Lost throughput.
+    cadence.activity(now);
+    CHECK(wait(0, 0, false) == 62'500);
+    CHECK(wait(96, 288) == 125'000);
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(64, 192) == 125'000); // Input did not erase the failed trial.
+    CHECK(wait(3'776, 11328) == 125'000); // Retry after four seconds.
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(64, 192) == 500'000);
+    CHECK(wait(64, 192) == 500'000); // Trial succeeded.
+    CHECK(wait(64, 128) == 125'000);
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(64, 192) == 500'000); // A later dip need not delay a new trial.
+    cadence.reset();
+    CHECK(wait(0, 0) == 125'000);
+    CHECK(wait(64, 143) == 125'000); // Below 2250.
+    CHECK(wait(64, 144) == 125'000);
+    CHECK(wait(64, 144) == 500'000);
+    CHECK(wait(97, 291) == 125'000); // Delayed tick invalidates the sample.
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(64, 192) == 500'000);
+    cadence.activity(now);
+    CHECK(wait(0, 0, false) == 62'500); // Input can wake inside a quiet tick.
+    CHECK(wait(95, 288, true, 3000) == 83'333);
+    CHECK(wait(1, 3) == 125'000);
+    CHECK(wait(64, 192) == 125'000);
+    CHECK(wait(64, 192) == 500'000);
+    cadence.reset();
+    CHECK(wait(0, 0) == 125'000);
+
+    // Two producers can both deliver 4,000 FPS at the normal cadence.
+    // One needs a tick to start its next frame, the other runs freely.
+    for (bool needs_tick : {true, false}) {
+        cadence.reset();
+        uint64_t next = 250'000, total = 0, quiet = 0;
+        for (uint64_t elapsed = 0; elapsed < 768'000'000;) {
+            if (!needs_tick) total = elapsed / 250'000;
+            else if (elapsed >= next) {
+                ++total;
+                next = elapsed + 250'000;
+            }
+            const auto ns = cadence.budget(now + elapsed, 4000, true, [&] { return total; });
+            CHECK(ns == 125'000 || ns == 500'000);
+            if (ns == 500'000) quiet += ns;
+            elapsed += ns;
+        }
+        CHECK(quiet == (needs_tick ? 64'000'000 : 640'000'000));
+    }
+}
+
 static void test_wait() {
     using stain::framerate::tick_ns;
+    using stain::framerate::background_tick_ns;
+    static_assert(background_tick_ns(0) == 4'000'000);
+    static_assert(background_tick_ns(15) == 16'666'666);
+    static_assert(background_tick_ns(30) == 8'333'333);
+    static_assert(background_tick_ns(45) == 5'555'555);
+    static_assert(background_tick_ns(60) == 4'000'000);
+    static_assert(background_tick_ns(240) == 4'000'000);
     static_assert(tick_ns(0, true, false, true) == 1'000'000);
     static_assert(tick_ns(240, true, false, true) == 1'000'000);
     static_assert(tick_ns(400, true, false, true) == 625'000);
@@ -1346,6 +1619,81 @@ static void test_wait() {
     stain_on_event(nullptr);
 }
 
+static void test_burst_wakes(SDL_WindowID id) {
+    static std::vector<SDL_Event> burst;
+    auto key = [id](bool down) {
+        auto& e = burst.emplace_back().key;
+        e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        e.windowID = id;
+        e.timestamp = SDL_MS_TO_NS(10);
+        e.scancode = SDL_SCANCODE_W;
+        e.down = down;
+    };
+    auto move = [id](int count) {
+        while (count--) {
+            auto& e = burst.emplace_back().motion;
+            e.type = SDL_EVENT_MOUSE_MOTION;
+            e.windowID = id;
+            e.which = 1 + (burst.size() / 32);
+            // At an edge, two different signed deltas can share one position.
+            e.x = e.y = 0;
+            e.xrel = burst.size() * (burst.size() % 2 ? -.5f : .5f);
+            e.yrel = burst.size() % 3 ? .25f : -.25f;
+        }
+    };
+    key(true);
+    move(14);
+    key(false);
+    move(1); // A motion across the inline buffer boundary separates the edges.
+    key(true); // Same timestamp, but not an adjacent repeat.
+    move(48);
+    key(false);
+    for (auto type : {SDL_EVENT_WINDOW_FOCUS_LOST, SDL_EVENT_WINDOW_FOCUS_GAINED}) {
+        auto& e = burst.emplace_back().window;
+        e.type = type;
+        e.windowID = id;
+        move(1);
+    }
+
+    static size_t received;
+    stain_on_event([](const SDL_Event& e) {
+        if (e.type != SDL_EVENT_MOUSE_MOTION && e.type != SDL_EVENT_KEY_DOWN && e.type != SDL_EVENT_KEY_UP &&
+            e.type != SDL_EVENT_WINDOW_FOCUS_LOST && e.type != SDL_EVENT_WINDOW_FOCUS_GAINED) return;
+        CHECK(received < burst.size());
+        const auto& expected = burst[received++];
+        CHECK(e.type == expected.type);
+        if (e.type == SDL_EVENT_MOUSE_MOTION) {
+            CHECK(e.motion.which == expected.motion.which);
+            CHECK(e.motion.xrel == expected.motion.xrel && e.motion.yrel == expected.motion.yrel);
+        } else if (e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) {
+            CHECK(e.key.scancode == SDL_SCANCODE_W && !e.key.repeat);
+        }
+    });
+    // The looper and frame descriptor remain readable. After both have
+    // woken once, only fresh SDL posts can wake again in this frozen tick.
+    fixed_time = __real_SDL_GetTicksNS() + 1;
+    stain_display_client_ready(true);
+    int ready = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    int frame = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    CHECK(ready >= 0 && frame >= 0 && stain_pump());
+    CHECK(!stain_display_wait(ready, frame));
+    CHECK(!stain_display_wait(ready, frame));
+    for (int i = 0; i < 2; ++i) {
+        received = 0;
+        std::thread([] {
+            for (auto e : burst) CHECK(SDL_PushEvent(&e));
+        }).join();
+        CHECK(!stain_display_wait(ready, frame) && !received);
+        CHECK(stain_pump() && received == burst.size());
+    }
+    CHECK(stain_display_wait(ready, frame)); // No leftover wake per motion.
+    close(ready);
+    close(frame);
+    stain_display_client_ready(false);
+    fixed_time = 0;
+    stain_on_event(nullptr);
+}
+
 static void test_decorations() {
     auto env = SDL_GetEnvironment();
     constexpr auto allow = SDL_HINT_VIDEO_WAYLAND_ALLOW_LIBDECOR;
@@ -1384,6 +1732,48 @@ static void test_zoom_pacing() {
     const auto extended = zoom_deadline(4000, end - 1);
     CHECK(zoom_wait_ns(extended, start, end) == zoom_period_ns - 1);
     CHECK(!zoom_wait_ns(extended, end, extended + 1));
+
+    // A worker handoff must share the same timeline. Simulate a second
+    // presenter entering while the first is asleep, then a late wake.
+    ZoomSchedule schedule;
+    auto now = start + 250'000;
+    unsigned waits = 0;
+    schedule.pace(end, now, [&](auto first) {
+        ++waits;
+        CHECK(now + first == start + zoom_period_ns);
+        schedule.pace(end, now, [&](auto second) {
+            ++waits;
+            CHECK(now + second == start + 2 * zoom_period_ns);
+            return now + second + 80'000;
+        });
+        return now + first + 20'000;
+    });
+    now = start + 2 * zoom_period_ns + 80'000 + 250'000;
+    schedule.pace(end, now, [&](auto wait) {
+        ++waits;
+        CHECK(wait == zoom_period_ns - 250'000);
+        return now + wait;
+    });
+    CHECK(waits == 3);
+    auto no_wait = [](auto) { CHECK(false); return uint64_t{}; };
+    schedule.pace(end, start + 8 * zoom_period_ns, no_wait); // slow frame
+    schedule.pace(end, end, no_wait);
+
+    // An old presenter sampled its deadline just before an extension.
+    // Finishing its shorter wait cannot replace the newer reservation.
+    ZoomSchedule renewed;
+    renewed.pace(extended, end - 1, [&](auto first) {
+        CHECK(first == zoom_period_ns);
+        renewed.pace(end, end - 2, [&](auto stale) {
+            CHECK(stale == 2);
+            return end;
+        });
+        renewed.pace(extended, end - 1, [&](auto next) {
+            CHECK(next == 2 * zoom_period_ns);
+            return end - 1 + next;
+        });
+        return end - 1 + first;
+    });
 }
 
 static void test_egl_pacing() {
@@ -1547,7 +1937,8 @@ static void test_resize_during_focus() {
 int main(int argc, char** argv) {
     if (argc == 1) {
         CHECK(!setenv("SDL_VIDEO_DRIVER", "dummy", 1));
-        test_background_wait();
+        test_background_wait(true);
+        test_background_wait(false);
     }
     test_profile_dispatch();
     test_idle_viewport();
@@ -1562,6 +1953,7 @@ int main(int argc, char** argv) {
     if (argc == 1) {
         test_decorations();
         test_fixed_fallback();
+        test_quiet_pump();
         test_resize_during_focus();
     }
     int x = 640, y = 360;
@@ -1594,6 +1986,9 @@ int main(int argc, char** argv) {
     CHECK(stain_pump());
     if (argc == 1) {
         test_wait();
+        test_game_cadence();
+        test_burst_wakes(main_id);
+        test_menu_wait();
         test_pump_snapshot();
         test_key_repeat(main_id);
         test_fullscreen_key(main_id);

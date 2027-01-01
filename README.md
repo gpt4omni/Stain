@@ -3,11 +3,11 @@
 </h1>
 <p align="center"><strong>Stupidly fast. Lightweight. Written in Blood.</strong></p>
 <p align="center">
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.flatpak"><strong>Download Flatpak</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.7.0/Stain-0.7.0-x86_64.flatpak"><strong>Download Flatpak</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.AppImage"><strong>Download AppImage</strong></a>
+  <a href="https://github.com/gpt4omni/Stain/releases/download/v0.7.0/Stain-0.7.0-x86_64.AppImage"><strong>Download AppImage</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.6.0">0.6.0 release notes</a>
+  <a href="https://github.com/gpt4omni/Stain/releases/tag/v0.7.0">0.7.0 release notes</a>
 </p>
 
 Stain brings the Android edition of Roblox to Linux. Set a frame rate,
@@ -24,7 +24,11 @@ connect the player to Linux. GTK 4 and Python provide the desktop controls.
   <img src="docs/split-settings.png" width="48%" alt="Display settings for a stretched 1280×960 base at 75% render scale">
 </p>
 
-**New in 0.6** · [True stretch](docs/guide.md#true-stretch) ·
+**New in 0.7** · [Signed launcher updates](docs/guide.md#update-stain) ·
+[Camera fade fix](docs/guide.md#camera-and-frame-rate) ·
+[Performance measurements](docs/benchmarks-0.7.md)
+
+[True stretch](docs/guide.md#true-stretch) ·
 [Rejoin](docs/guide.md#rejoin-a-public-server) ·
 [Custom shaders](docs/guide.md#optional-shaders) ·
 [FastFlags](docs/guide.md#fastflags)
@@ -55,37 +59,40 @@ automatically. See [first-install help](docs/guide.md#if-the-first-roblox-instal
 
 ### Flatpak · recommended
 
-Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.flatpak)
+Open the [Flatpak bundle](https://github.com/gpt4omni/Stain/releases/download/v0.7.0/Stain-0.7.0-x86_64.flatpak)
 in your software center and select **Install**. Or run these commands
 from your downloads folder with [Flatpak](https://flatpak.org/setup/) installed.
 
 ```sh
-flatpak install --user --bundle ./Stain-0.6.0-x86_64.flatpak
+flatpak install --user --bundle ./Stain-0.7.0-x86_64.flatpak
 flatpak run io.github.gpt4omni.Stain
 ```
 
 You can now open **Stain** from your app menu. Flatpak keeps its game files
-and settings separate from the AppImage and native installs.
+and settings separate from the AppImage and native installs. The 0.7
+bundle sets up a signed update source. You can also install from the
+[Flatpak reference](https://github.com/gpt4omni/Stain/releases/download/v0.7.0/io.github.gpt4omni.Stain.flatpakref).
 
 ### AppImage · portable
 
-Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.6.0/Stain-0.6.0-x86_64.AppImage),
+Download the [AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.7.0/Stain-0.7.0-x86_64.AppImage),
 make it executable and run it.
 
 ```sh
-chmod +x Stain-0.6.0-x86_64.AppImage
-./Stain-0.6.0-x86_64.AppImage
+chmod +x Stain-0.7.0-x86_64.AppImage
+./Stain-0.7.0-x86_64.AppImage
 ```
 
 Use a desktop with glibc 2.38+, Python 3.11+, PyGObject and GTK 4.
+Keep the file in a writable folder. Install GnuPG with `gpgv` for signed updates.
 For in-app web pages such as the server list, install [WebKitGTK](docs/guide.md#game-pages-and-servers).
-If FUSE is unavailable, run `./Stain-0.6.0-x86_64.AppImage --appimage-extract-and-run`.
+If FUSE is unavailable, run `./Stain-0.7.0-x86_64.AppImage --appimage-extract-and-run`.
 
 ### ARM64 and Fedora Asahi Remix · experimental
 
-[ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.6.0-arm64.1/Stain-0.6.0-aarch64.AppImage)
- · [Archive without FUSE](https://github.com/gpt4omni/Stain/releases/download/v0.6.0-arm64.1/Stain-0.6.0-aarch64.tar.gz)
- · [Setup and compatibility](https://github.com/gpt4omni/Stain/blob/v0.6.0-arm64.1/docs/arm64.md)
+[ARM64 AppImage](https://github.com/gpt4omni/Stain/releases/download/v0.7.0-arm64.1/Stain-0.7.0-aarch64.AppImage)
+ · [Archive without FUSE](https://github.com/gpt4omni/Stain/releases/download/v0.7.0-arm64.1/Stain-0.7.0-aarch64.tar.gz)
+ · [Setup and compatibility](https://github.com/gpt4omni/Stain/blob/v0.7.0-arm64.1/docs/arm64.md)
 
 The ARM64 build targets Linux with 4 KiB or 16 KiB pages, including Fedora
 Asahi Remix on supported Macs. Keep the AppImage in a permanent folder
@@ -93,13 +100,21 @@ and run these commands there to check your system and add Stain to your
 desktop app menu.
 
 ```sh
-chmod +x Stain-0.6.0-aarch64.AppImage
-./Stain-0.6.0-aarch64.AppImage doctor --system
-./Stain-0.6.0-aarch64.AppImage --install-desktop
+chmod +x Stain-0.7.0-aarch64.AppImage
+./Stain-0.7.0-aarch64.AppImage doctor --system
+./Stain-0.7.0-aarch64.AppImage --install-desktop
 ```
 
 We haven't verified this build on Apple Silicon. On Asahi, start windowed
 and leave **Settings → Display → Resolution** on **Logical** to limit HiDPI memory use.
+
+### Updates
+
+Moving from 0.6 or earlier? Install 0.7 once using the same package type.
+After that, open the download arrow in the top right of the launcher to
+check for updates. AppImages and native user installs check daily by
+default. You can turn **Install automatically** off there. Flatpak uses
+your desktop’s update service. [How updates work](docs/guide.md#update-stain).
 
 ## Play
 
@@ -108,7 +123,7 @@ and leave **Settings → Display → Resolution** on **Logical** to limit HiDPI 
 | Get more frames | Choose **Display → FPS target** up to 4,000, or use **In-game**. Set a separate **Background FPS** limit to save power when you switch windows. |
 | Fill my screen at 4∶3 | Choose **Display → Resolution → Stretch**, pick a preset or type a size, then press **F11** in the player. Requires Wayland with viewport support. |
 | Go back to the same server | Choose a public server under **Servers → View**. After it loads, use **Rejoin** in the launcher or **Ctrl+Shift+J** from Home. Ordinary Play doesn't supply a server ID. |
-| Turn faster | Hold **←** or **→**. The default turn rate is double 0.5's. Change **General → Arrow speed** or use **Game keys** for steering. |
+| Turn faster | Hold **←** or **→**. Change **General → Arrow speed** or use **Game keys** for steering. |
 | Adjust audio | Set **General → Volume**. Press **Ctrl+Shift+M** to mute or unmute for this session. |
 | Use a shader | On Wayland, choose **Shaders** for Vivid, Sharpen, CRT or a trusted `.fx` file. [Experimental](docs/guide.md#optional-shaders). Requires Gamescope and the native build or AppImage. |
 | Manage FastFlags | Open **Settings → FastFlags** to review, import and save allowlisted settings for the next launch. Roblox may ignore individual flags. |
@@ -121,13 +136,15 @@ troubleshooting.
 
 ## Performance
 
-On Roblox Home, 0.6.0 made **86% fewer camera checks** during scrolling.
-In a game it still checked on every tick. In eight Baseplate launches
-we saw higher median 1% lows and lower average FPS than 0.5.2.
-Background work varied enough that we can't attribute the FPS difference
-to Stain alone. [See the 0.6 test results and measurements](docs/benchmarks-0.6.md).
+In 12 launches per version, 0.7.0 drew the launcher in **240 ms** at the
+median, down from **274 ms** in 0.6.0. It creates the settings pages when
+you first open them. Repeated asset lookups took **33% less time** in
+our local test. [See the measurements and test setup](docs/benchmarks-0.7.md).
 
 ### Earlier benchmarks
+
+On Roblox Home, [0.6.0 made 86% fewer camera checks](docs/benchmarks-0.6.md)
+during scrolling. In a game it still checked on every tick.
 
 Compared with 0.4.0 across 24 local runs, Stain 0.5.0 cut median RAM use
 by **24 MiB** in 1 Player Baseplate and **29 MiB** in Tower of Hell. It averaged
@@ -153,7 +170,7 @@ and run one of the following commands.
 ```sh
 flatpak run io.github.gpt4omni.Stain analyze
 # Or, for the AppImage
-./Stain-0.6.0-x86_64.AppImage analyze
+./Stain-0.7.0-x86_64.AppImage analyze
 ```
 
 The report includes FPS, 1% lows, gaps longer than 100 ms, gameplay RAM,

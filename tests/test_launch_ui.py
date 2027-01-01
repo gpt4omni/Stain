@@ -317,14 +317,54 @@ def exercise_window():
             yield from widgets(child)
             child = child.get_next_sibling()
 
+    def controls_for(window):
+        from gi.repository import Gtk
+
+        return {w.get_text(): w.get_mnemonic_widget() for w in widgets(window.get_child())
+                if isinstance(w, Gtk.Label) and w.get_mnemonic_widget()}
+
+    def shortcut(window, title):
+        from gi.repository import Gtk
+
+        button = next(w for w in widgets(window) if w.has_css_class("readout")
+                      and w.get_tooltip_text() == title)
+        assert button.get_mapped()
+        button.emit("clicked")
+
     def reopen():
         from gi.repository import Gtk
 
         app = Gtk.Application.get_default()
         old = app.get_active_window()
-        old.close()
-        app.activate()
-        GLib.idle_add(interact, weakref.ref(old))
+        try:
+            # Open needs neither the settings widgets nor a shader directory scan.
+            with patch.object(launcher, "needs_download", return_value=False), \
+                    patch.object(os, "execve") as launch:
+                old.get_default_widget().emit("clicked")
+                launch.assert_called_once()
+            scans.assert_not_called()
+            assert not any(isinstance(w, (Gtk.DropDown, Gtk.Spinner)) for w in widgets(old))
+
+            # A readout can be the first way into Settings. Reuse its page,
+            # refresh canceled values and release the entire window on close.
+            for title, name in (("Recording", "Performance data"), ("Render scale", "Render scale"),
+                                ("FPS target", "FPS target")):
+                shortcut(old, title)
+                controls = controls_for(old)
+                target = controls[name]
+                assert target.get_mapped()
+                assert old.get_focus() == target or old.get_focus().is_ancestor(target)
+                assert controls["Volume"].get_value() == 100
+                controls["Volume"].set_value(17)
+                controls["Cancel"].emit("clicked")
+            scans.assert_called_once()
+            scans.reset_mock()
+            old.close()
+            app.activate()
+            GLib.idle_add(interact, weakref.ref(old))
+        except Exception:
+            app.quit()
+            raise
 
     def interact(previous):
         from gi.repository import Gdk, Gtk
@@ -340,8 +380,9 @@ def exercise_window():
             feedback = next(w for w in widgets(window.get_child())
                             if w.get_accessible_role() == Gtk.AccessibleRole.ALERT)
             assert not feedback.get_visible()
-            controls = {w.get_text(): w.get_mnemonic_widget() for w in widgets(window.get_child())
-                        if isinstance(w, Gtk.Label) and w.get_mnemonic_widget()}
+            controls = controls_for(window)
+            scans.assert_not_called()
+            assert "Save" not in controls
             hero = next(w for w in widgets(window.get_child()) if isinstance(w, Gtk.Picture))
             assert hero.get_paintable() and hero.get_alternative_text() == "Stain"
 
@@ -363,6 +404,8 @@ def exercise_window():
             key = Gdk.KEY_Return, 36, Gdk.ModifierType(0)
             assert not keyboard.emit("key-pressed", *key)
             controls["Settings"].emit("clicked")
+            scans.assert_called_once()
+            controls = controls_for(window)
             assert keyboard.emit("key-pressed", *key)
             keyboard.emit("key-released", *key)
             assert not keyboard.emit("key-pressed", *key)
@@ -524,7 +567,15 @@ def exercise_window():
                 assert launcher.load_settings(launcher.settings_path()) == launcher.Settings(
                     75, 2000, "profile", "game", name, "1222x902", 30, 0)
                 current = artwork()
-                controls["Settings"].emit("clicked")
+                assert all(w.get_paintable() for w in widgets(window)
+                           if isinstance(w, Gtk.Picture) and w.get_mapped())
+                if name == "draft":
+                    shortcut(window, "Arrow keys")
+                    assert arrows.get_mapped()
+                    assert window.get_focus() == arrows or window.get_focus().is_ancestor(arrows)
+                else:
+                    controls["Settings"].emit("clicked")
+                scans.assert_called_once()
                 assert theme.get_selected() == THEMES.index(name)
                 assert (width.get_text(), height.get_text()) == ("1222", "902")
                 assert controls["Volume"].get_value() == 0
@@ -601,6 +652,7 @@ def exercise_window():
                 assert feedback.get_visible()
                 assert feedback.get_text() == launcher.INSTALL_ERRORS[b"network"]
                 assert log.closed
+                assert not any(isinstance(w, Gtk.Spinner) for w in widgets(window))
                 with patch.object(tempfile, "TemporaryFile", side_effect=OSError):
                     spawn.return_value.poll.side_effect = [1]
                     controls["Open"].emit("clicked")
@@ -642,8 +694,10 @@ def exercise_window():
             # Only a successful exec reaches the fake player's exit code.
             app.quit()
 
-    GLib.idle_add(reopen)
-    return launcher.main(str(program))
+    shaders = launcher.sibling("shaders")
+    with patch.object(shaders, "effects", wraps=shaders.effects) as scans:
+        GLib.idle_add(reopen)
+        return launcher.main(str(program))
 
 
 if __name__ == "__main__":

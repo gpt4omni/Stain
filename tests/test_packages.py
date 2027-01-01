@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 import zipfile
 
 from tools import packages as pkg
@@ -77,6 +78,22 @@ class Packages(unittest.TestCase):
             self.install()
             fetch.assert_called_once()
 
+    def test_launcher_arguments_and_diagnostics(self):
+        for command, paths in (("sync", []), ("import", ["--help"]), ("import", ["my base", "-split"])):
+            args = ["packages.py", command, "--root", str(self.root)]
+            if paths:
+                args.extend(["--", *paths])
+            with self.subTest(args=args), patch.object(pkg.sys, "argv", args), patch.object(pkg, "install") as install:
+                pkg.main()
+                install.assert_called_once_with(self.root, [Path(p) for p in paths])
+        for command, paths in (("sync", ["unexpected"]), ("import", ["--"]), ("import", ["--", "a", "b", "c"])):
+            args = ["packages.py", command, "--root", str(self.root), *paths]
+            with self.subTest(args=args), patch.object(pkg.sys, "argv", args), patch.object(pkg, "install") as install:
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                    pkg.main()
+                self.assertEqual(stopped.exception.code, 2)
+                install.assert_not_called()
+
     def test_missing_native_tool_stops_before_large_transfer(self):
         self.require_verifier.side_effect = pkg.MissingTools("Java not installed")
         with patch.object(pkg, "fetch", return_value=io.BytesIO(listing())) as fetch:
@@ -100,7 +117,7 @@ class Packages(unittest.TestCase):
                              ["assets/z/fonts/a", "assets/root", "assets/z/fonts/d"])
 
     def test_asset_layout_validates_every_path_in_known_folders(self):
-        for suffix in ("..", ".", "/bad", "../bad"):
+        for suffix in ("..", ".", "/bad", "./bad", "../bad", "nested//bad", "nested/.."):
             with self.subTest(suffix=suffix), zipfile.ZipFile(io.BytesIO(), "w") as archive:
                 archive.writestr("assets/content/ui/good", b"example")
                 archive.writestr("assets/content/ui/" + suffix, b"invalid")
@@ -118,7 +135,7 @@ class Packages(unittest.TestCase):
                 pkg.check_url(url)
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
-    @patch.object(pkg.urllib.request, "build_opener")
+    @patch("urllib.request.build_opener")
     @patch("time.sleep")
     def test_short_http_bodies_preserve_current_build(self, sleep, opener, check):
         self.install(self.base, self.split)
@@ -143,7 +160,7 @@ class Packages(unittest.TestCase):
         self.assertEqual(list((self.root / "builds").iterdir()), [self.root / "builds/42"])
         self.assert_receipt()
 
-    @patch.object(pkg.urllib.request, "build_opener")
+    @patch("urllib.request.build_opener")
     def test_http_listing_without_content_length(self, opener):
         response = http_body(listing())
         opener.return_value.open.return_value = response
@@ -168,7 +185,7 @@ class Packages(unittest.TestCase):
             with patch.object(pkg, "android_tool", side_effect=[sig, info]), self.assertRaises(pkg.Error):
                 pkg.verify(self.base)
 
-    @patch.object(pkg.subprocess, "run")
+    @patch("subprocess.run")
     def test_bundled_verifier(self, run):
         # The output has a final, empty split field for a universal APK.
         pins = ",".join(sorted(pkg.SIGNERS))
@@ -218,6 +235,45 @@ class Packages(unittest.TestCase):
         self.assertFalse((self.root / "builds/43").exists())
 
     @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_universal_import_and_repair_parse_the_archive_once(self, check):
+        with zipfile.ZipFile(self.base, "a") as archive:
+            archive.writestr("lib/x86_64/libroblox.so", HEADER)
+            archive.writestr("assets/content/font", b"sample", zipfile.ZIP_DEFLATED)
+        with patch("zipfile.ZipFile", wraps=zipfile.ZipFile) as opened:
+            self.install(self.base)
+            opened.assert_called_once()
+            (self.current / pkg.ENGINE).unlink()
+            opened.reset_mock()
+            self.sync_installed()
+            opened.assert_called_once()
+        self.assertEqual((self.current / "deflated.bin").read_bytes(), b"sample")
+        self.assert_receipt()
+        self.assertEqual(check.call_count, 2)
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_reject_missing_assets_before_publication(self, check):
+        with self.assertRaisesRegex(pkg.Error, "no Roblox assets"):
+            self.install(self.split)
+        self.assertFalse(self.current.is_symlink())
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
+    def test_valid_bytes_through_symlinks_do_not_count_as_cache_hits(self, check):
+        self.install(self.base, self.split)
+        for name in (pkg.RECEIPT, "version.txt", "deflated.bin"):
+            with self.subTest(name=name):
+                path = self.current / name
+                outside = self.folder / name
+                original = path.read_bytes()
+                path.rename(outside)
+                path.symlink_to(outside)
+                check.reset_mock()
+                self.sync_installed()
+                self.assertEqual(check.call_count, 2)
+                self.assertFalse(path.is_symlink())
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(outside.read_bytes(), original)
+
+    @patch.object(pkg, "verify", return_value=(42, "2.3.4", pkg.SIGNERS))
     def test_combined_and_sync(self, check):
         with zipfile.ZipFile(self.base, "a") as z:
             z.writestr("lib/x86_64/libroblox.so", HEADER)
@@ -227,7 +283,8 @@ class Packages(unittest.TestCase):
         self.assertEqual((self.current / pkg.BASE).read_bytes(), self.base.read_bytes())
         self.assert_receipt()
         check.reset_mock()
-        self.sync_installed()
+        with patch("tempfile.TemporaryDirectory", side_effect=AssertionError("created staging area on cache hit")):
+            self.sync_installed()
         check.assert_not_called()
         self.install(self.base)
         self.assert_receipt()
@@ -405,7 +462,7 @@ class Packages(unittest.TestCase):
     @patch("time.sleep")
     def test_http_error_closes_response(self, sleep):
         body = io.BytesIO(b"busy")
-        error = pkg.urllib.error.HTTPError(pkg.INDEX, 503, "Unavailable", {}, body)
+        error = HTTPError(pkg.INDEX, 503, "Unavailable", {}, body)
         self.addCleanup(error.close)
         with patch.object(pkg.sys, "argv", ["packages.py", "sync", "--root", str(self.root)]), \
                 patch.object(pkg, "fetch", side_effect=error), contextlib.redirect_stdout(io.StringIO()):

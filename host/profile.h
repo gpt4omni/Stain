@@ -41,7 +41,7 @@ inline void record(Stage stage, uint64_t elapsed_ns) noexcept {
 // second. Count every call, but time one in 64 nonblocking worker polls.
 // Poll ns and max_ns cover timed_count calls only, without extrapolation.
 inline Stage poll_stage(int timeout_ms, bool worker = true) noexcept {
-    if (!enabled()) return Stage::Count;
+    if (!enabled()) [[likely]] return Stage::Count;
     thread_local unsigned sequence;
     if (!worker || timeout_ms || (sequence++ & 63) == 0) return Stage::Poll;
     detail::untimed_polls.fetch_add(1, std::memory_order_relaxed);
@@ -53,13 +53,17 @@ class Scope {
     Stage stage;
     Clock::time_point start;
 public:
-    explicit Scope(Stage id) noexcept : stage(id != Stage::Count && enabled() ? id : Stage::Count) {
-        if (stage != Stage::Count) start = Clock::now();
+    explicit Scope(Stage id) noexcept : stage(Stage::Count) {
+        if (id != Stage::Count && enabled()) [[unlikely]] {
+            stage = id;
+            start = Clock::now();
+        }
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
-    ~Scope() {
-        if (stage != Stage::Count)
+    // Keep disabled scopes in registers even across calls that can unwind.
+    [[gnu::always_inline]] ~Scope() {
+        if (stage != Stage::Count) [[unlikely]]
             record(stage, std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
     }
 };
@@ -85,18 +89,26 @@ void start(const char* build_code);
 // The UI thread selects the native window backend and publishes the report.
 enum class Backend { Unknown, Wayland, X11 };
 void set_display(Backend);
+// The latest successful VkSwapchainCreateInfoKHR request. A zero minimum
+// means no request has been observed yet. Present mode zero is valid.
+struct SwapchainRequest {
+    uint32_t min_images, present_mode;
+};
+void set_swapchain(SwapchainRequest) noexcept;
 // The frame meter serializes these three operations under its sampling lock.
 // Samples are rounded microseconds. Percentiles and frame_tail_1pct_us use
 // the retained frame_count. Maxima and threshold counts include overflow.
 void interval(uint32_t us, std::chrono::steady_clock::time_point completion = {}) noexcept;
 void buffer_mismatch() noexcept;
+// Only the UI thread that called start() can cut a batch.
 // An overdue periodic cut can return false on contention. No counters
 // advance in that case and deadline() remains due for the next UI tick.
 bool cut(bool finish) noexcept;
 // Only the UI thread publishes, outside the sampling lock. Profile rows
-// include CPU deltas for the process (user_ms, system_ms) and its main thread
-// (ui_user_ms, ui_system_ms). The latter are null without two valid main-thread
-// measurements. CPU times exclude the waiting time included in stage spans.
+// include CPU and involuntary switch deltas for the process and main thread.
+// The latter are null without two valid main-thread measurements. CPU times
+// exclude the waiting time included in stage spans. The main thread samples
+// its policy here. The presenter samples its own at the first measured gap.
 std::chrono::steady_clock::time_point deadline() noexcept;
 void publish(const Snapshot&);
 } // namespace stain::profile

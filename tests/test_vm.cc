@@ -16,6 +16,7 @@
 
 using std::string_view;
 constexpr auto fixture = "test/Fixture";
+static jobject failed_constructor;
 
 jvalue stain_call(JNIEnv* e, jobject obj, const char* owner, const char* method,
                   const char* sig, const jvalue* args) {
@@ -27,6 +28,11 @@ jvalue stain_call(JNIEnv* e, jobject obj, const char* owner, const char* method,
         return {.i = 19};
     }
     if (name == "<init>") {
+        if (args[0].i == -1) {
+            failed_constructor = obj;
+            e->ThrowNew(cls, "fixture");
+            return {.j = 0};
+        }
         e->SetIntField(obj, e->GetFieldID(cls, "initial", "I"), args[0].i);
         return {.j = 0};
     }
@@ -76,6 +82,48 @@ static void check_dispatch(JNIEnv* e, jclass c) {
     auto many = e->GetMethodID(c, "many", "(IIIIIIIIIIIIIIIII)I");
     CHECK(e->CallIntMethod(obj, many, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
                            10, 11, 12, 13, 14, 15, 16) == 16);
+}
+
+static void check_allocations(JNIEnv* e, jclass c) {
+    auto init = e->GetMethodID(c, "<init>", "(I)V");
+    auto data = e->GetFieldID(c, "payload", "[B");
+    auto value = e->GetFieldID(c, "initial", "I");
+    auto raw = e->AllocObject(c);
+    CHECK(e->GetObjectClass(raw) == c);
+    e->DeleteLocalRef(raw);
+    CHECK(e->GetObjectRefType(raw) == JNIInvalidRefType && !e->GetObjectClass(raw));
+
+    CHECK(e->PushLocalFrame(3) == JNI_OK);
+    auto object = e->NewObject(c, init, 37);
+    auto bytes = e->NewByteArray(4096);
+    e->SetObjectField(object, data, bytes);
+    auto global = e->NewGlobalRef(object);
+    jvalue args[]{{.i = 42}};
+    auto local = e->NewObjectA(c, init, args);
+    CHECK(e->GetIntField(local, value) == 42);
+    e->PopLocalFrame(nullptr);
+    CHECK(e->GetObjectRefType(local) == JNIInvalidRefType);
+    CHECK(e->GetIntField(global, value) == 37 && e->GetArrayLength(bytes) == 4096);
+    e->DeleteGlobalRef(global);
+    CHECK(e->GetObjectRefType(object) == JNIInvalidRefType);
+    CHECK(e->GetObjectRefType(bytes) == JNIInvalidRefType);
+
+    args[0].i = -1;
+    CHECK(!e->NewObjectA(c, init, args) && e->ExceptionCheck());
+    CHECK(failed_constructor && e->GetObjectRefType(failed_constructor) == JNIInvalidRefType);
+    e->ExceptionClear();
+    failed_constructor = nullptr;
+    CHECK(!e->NewObject(c, init, -1) && e->ExceptionCheck());
+    CHECK(failed_constructor && e->GetObjectRefType(failed_constructor) == JNIInvalidRefType);
+    e->ExceptionClear();
+
+    auto singleton = stain_object(fixture);
+    e->DeleteLocalRef(singleton);
+    CHECK(e->GetObjectClass(singleton) == c);
+    auto mixer = e->FindClass("org/fmod/AudioDevice");
+    auto device = e->AllocObject(mixer);
+    e->DeleteLocalRef(device);
+    CHECK(e->GetObjectClass(device) == mixer);
 }
 
 static void check_handle_storage(JNIEnv* e) {
@@ -637,6 +685,7 @@ int main() {
     auto e = stain_env();
     auto c = e->FindClass(fixture);
     check_dispatch(e, c);
+    check_allocations(e, c);
     check_data(e);
     check_array_lifetime(e);
     check_stored_arrays(e, c);

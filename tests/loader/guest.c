@@ -3,12 +3,13 @@
 #include <string.h>
 
 extern int AFixtureValue(void);
+extern int AFixtureProvided(void);
 extern int optional_symbol(void) __attribute__((weak));
 
 static int initial;
 
 __attribute__((constructor)) static void init(void) {
-    initial = AFixtureValue();
+    initial = AFixtureValue() + AFixtureProvided();
 }
 
 int guest_result(void) {

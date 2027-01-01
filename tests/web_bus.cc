@@ -183,6 +183,12 @@ int main() {
     assert(requests.empty() && !dismissals);
     std::thread([] { deliver(open_cb, message); }).join();
     assert(requests.size() == 1 && requests.back() == "https://example.invalid/servers?a=1&b=2");
+    // Exercise the single-byte path right up to the byte limit. The same
+    // number of UTF-16 units can still encode too many UTF-8 bytes.
+    std::string ascii = R"({"target":"https://example.invalid/servers"})";
+    ascii.insert(0, 128 * 1024 - ascii.size(), ' ');
+    deliver(open_cb, ascii.c_str());
+    assert(requests.size() == 2 && requests.back() == "https://example.invalid/servers");
     deliver(close_cb, "{}");
     assert(dismissals == 1 && reports == 0);
     report_closed(env);
@@ -200,7 +206,10 @@ int main() {
     rejected(R"({"target":"https://example.invalid\u0000suffix"})");
     rejected(R"({"target":"https://example.invalid"} trailing)");
     rejected((R"({"target":"https://example.invalid/)" + std::string(16384, 'x') + R"("})").c_str());
-    rejected((std::string(128 * 1024, ' ') + message).c_str());
+    rejected((" " + ascii).c_str());
+    std::string wide = R"({"title":"🌕","target":"https://example.invalid/"})";
+    wide.insert(0, 128 * 1024 + 2 - wide.size(), ' ');
+    rejected(wide.c_str());
     fail_report = true;
     report_closed(env);
     assert(reports == 2 && !env->ExceptionCheck());

@@ -161,8 +161,10 @@ void enqueue(std::optional<Page> page) {
     if (!enabled) return;
     // A dismiss can arrive before the first poll. Preserve the opening
     // request's close acknowledgement using the bus's empty URL convention.
-    if (!page && queued) page.emplace();
-    queued = std::move(page);
+    // Reconstruct the page so a short replacement or a dismiss releases
+    // the prior URL's allocation even while waiting for the child to exit.
+    if (page) queued.emplace(std::move(*page));
+    else if (queued) queued.emplace();
     changed.store(true, std::memory_order_release);
     pending.store(true, std::memory_order_release);
 }

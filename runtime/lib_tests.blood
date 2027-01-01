@@ -77,25 +77,25 @@ priv fn play(calls: [Call], smoke: bool, status: i32) {
 }
 
 test "immediate close still finalizes" {
-    play([.Now(10), .Pump(false), .Checkpoint(true), .Frames(0), .Ready(false)], false, 0)
+    play([.Pump(false), .Checkpoint(true)], false, 0)
 }
 
 test "normal ticks update refresh only on a change" {
     play([
-        .Now(10), .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(true),
+        .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(true),
         .Pump(true), .Refresh(120.0), .Set(120.0), .Tick, .Checkpoint(false), .Wait(true),
         .Pump(true), .Refresh(120.0), .Tick, .Checkpoint(false), .Wait(true),
-        .Pump(false), .Checkpoint(true), .Frames(3), .Ready(true)
+        .Pump(false), .Checkpoint(true)
     ], false, 0)
 }
 
 test "early input drains without ticking or sampling" {
     play([
-        .Now(10), .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(false),
+        .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false), .Wait(false),
         .Pump(true), .Refresh(0.0), .Set(0.0), .Poll, .Wait(false),
         .Pump(true), .Refresh(0.0), .Poll, .Wait(true),
         .Pump(true), .Refresh(60.0), .Set(60.0), .Tick, .Checkpoint(false), .Wait(true),
-        .Pump(false), .Checkpoint(true), .Frames(2), .Ready(true)
+        .Pump(false), .Checkpoint(true)
     ], false, 0)
 }
 
@@ -105,7 +105,7 @@ test "smoke announces once and expires strictly after fifteen seconds" {
         .Checkpoint(false), .Now(200), .Wait(false),
         .Pump(true), .Refresh(60.0), .Poll, .Ready(true), .Now(227), .Announce(220),
         .Now(15_000_000_010), .Wait(true),
-        .Pump(true), .Refresh(60.0), .Tick, .Ready(true), .Checkpoint(false),
+        .Pump(true), .Refresh(60.0), .Tick, .Checkpoint(false),
         .Now(15_000_000_011), .Checkpoint(true), .Frames(2), .Ready(true),
         .Report { ready: true, frames: 2 }
     ], true, 0)

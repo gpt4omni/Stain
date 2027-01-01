@@ -26,6 +26,13 @@ test "package directory and command validation" {
 }
 
 test "standalone commands delegate arguments only to bundled helpers" {
+    assert helper_script("update") == "updates.py"
+    assert valid(["update"])
+    assert valid(["update", "--check"])
+    assert !valid(["update", "check"])
+    assert !valid(["update", "--root", "/tmp"])
+    assert !valid(["update", "--check", "--check"])
+    assert !valid(["updates.py"])
     assert helper_script("flags") == "fastflags.py"
     assert valid(["flags"])
     assert valid(["flags", "check", "-"])
@@ -243,5 +250,17 @@ test "frame targets and scale can be combined in either order" {
         for value in ["", "0", "29", "4001", "060", "-60", "+60", "60.0", "60 ", "18446744073709551691"] {
             assert !valid([command.clone(), "--fps", value.clone()])
         }
+    }
+}
+
+test "refresh exactly a day after success and distrust invalid check times" {
+    let day: i64 = 86400000000000
+    let checked: i64 = 1754000000000000000
+    assert !update_due("$checked", checked)
+    assert !update_due("$checked", checked + day - 1)
+    assert update_due("$checked", checked + day)
+    assert update_due("$checked", checked - 1)
+    for invalid in ["", "broken", "-1", "-9223372036854775808", "9223372036854775808"] {
+        assert update_due(invalid, checked)
     }
 }

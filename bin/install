@@ -18,7 +18,11 @@ EXECUTABLES = ("stain", "stain-runtime")
 LEGACY = (*EXECUTABLES, "packages.py")
 PRE_WEBVIEW = (*LEGACY, "launcher.py", "launcher.svg", "analyze.py")
 PRE_SETTINGS = (*PRE_WEBVIEW, "webview.py")
-PROGRAMS = (*PRE_SETTINGS, "fastflags.py", "flags_ui.py", "shaders.py", "diagnostics.py")
+PRE_UPDATES = (*PRE_SETTINGS, "fastflags.py", "flags_ui.py", "shaders.py", "diagnostics.py")
+PROGRAMS = (*PRE_UPDATES, "updates.py", "updates_ui.py", "update_portal.py", "installer.py")
+NATIVE_FILES = (*(f"build/{name}" for name in PROGRAMS),
+                "packaging/stain.svg", "packaging/stain.desktop", "packaging/stain-meter.desktop")
+MAX_NATIVE_TAR = 64 << 20
 RECEIPT = ".stain-install.json"
 
 
@@ -59,39 +63,41 @@ def install():
     lock = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        install_files(parser, prefix, data)
+        install_files(prefix, data)
     finally:
         os.close(lock)
+    print(f"Installed Stain at {prefix / 'bin/stain'}")
 
 
-def install_files(parser, prefix, data):
+def install_files(prefix, data, *, root=ROOT):
+    """Publish from a build tree or staged archive while holding the prefix lock."""
     app = prefix / "lib/stain"
     link = prefix / "bin/stain"
     entries = [data / "applications" / name for name in ("stain.desktop", "stain-meter.desktop")]
     icon = data / "icons/hicolor/scalable/apps/stain.svg"
     if link.is_symlink():
         if link.readlink() != app / "stain":
-            parser.error(f"Refusing to replace an unrelated link at {link}")
+            raise ValueError(f"Refusing to replace an unrelated link at {link}")
     elif link.exists():
-        parser.error(f"Refusing to replace {link}")
+        raise ValueError(f"Refusing to replace {link}")
 
     # Only replace an installation whose files still match our last receipt.
     previous = {}
     if app.is_symlink() or app.exists():
         receipt = app / RECEIPT
-        layouts = [{*files, RECEIPT} for files in (LEGACY, PRE_WEBVIEW, PRE_SETTINGS, PROGRAMS)]
+        layouts = [{*files, RECEIPT} for files in (LEGACY, PRE_WEBVIEW, PRE_SETTINGS, PRE_UPDATES, PROGRAMS)]
         if (app.is_symlink() or not app.is_dir() or receipt.is_symlink()
                 or {p.name for p in app.iterdir()} not in layouts):
-            parser.error(f"Unrecognized installation at {app}")
+            raise ValueError(f"Unrecognized installation at {app}")
         previous = json.loads(receipt.read_text())
         if not isinstance(previous, dict):
-            parser.error(f"Invalid receipt at {receipt}")
+            raise ValueError(f"Invalid receipt at {receipt}")
     # Older receipts can lack newer helpers and shortcuts. Only add those
     # files if the corresponding paths are free.
     for path in [*(app / name for name in PROGRAMS), *entries, icon]:
         if path.is_symlink() or (path.exists() and
                 (not path.is_file() or previous.get(path.name) != digest(path))):
-            parser.error(f"Refusing to overwrite an unrelated or edited file at {path}")
+            raise ValueError(f"Refusing to overwrite an unrelated or edited file at {path}")
 
     with ExitStack() as stack:
         def stage(target):
@@ -103,14 +109,14 @@ def install_files(parser, prefix, data):
         bundle = stage(app)
         bundle.mkdir()
         for name in PROGRAMS:
-            shutil.copyfile(ROOT / "build" / name, bundle / name)
+            shutil.copyfile(root / "build" / name, bundle / name)
             (bundle / name).chmod(0o755 if name in EXECUTABLES else 0o644)
 
         svg = stage(icon)
-        shutil.copyfile(ROOT / "packaging/stain.svg", svg)
+        shutil.copyfile(root / "packaging/stain.svg", svg)
         desktops = {entry: stage(entry) for entry in entries}
         for entry, desktop in desktops.items():
-            template = (ROOT / "packaging" / entry.name).read_text()
+            template = (root / "packaging" / entry.name).read_text()
             desktop.write_text(template.replace('"@STAIN@"', desktop_command(app / "stain")))
         if shutil.which("desktop-file-validate"):
             subprocess.run(["desktop-file-validate", *desktops.values()], check=True)
@@ -144,7 +150,6 @@ def install_files(parser, prefix, data):
             else:
                 bundle.rename(app)
             rollback.pop_all()
-    print(f"Installed Stain at {link}")
 
 
 if __name__ == "__main__":

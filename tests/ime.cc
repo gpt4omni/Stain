@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 
 namespace {
 SDL_Surface* surface;
@@ -369,6 +370,29 @@ int main() {
         assert(position == expected && length == 8187);
     }
 
+    // Keep the UTF-16 cursor and end in sync when both sides of a
+    // supplementary scalar change, including edits away from the end.
+    focus("a\U0001F311\u00a2\u4f60");
+    key(SDL_SCANCODE_HOME);
+    key(SDL_SCANCODE_RIGHT);
+    assert(position == 1 && length == 5);
+    key(SDL_SCANCODE_DELETE);
+    assert(position == 1 && length == 3);
+    insert("\U0001F311\u20ac");
+    assert(position == 4 && length == 6);
+    key(SDL_SCANCODE_LEFT);
+    assert(position == 3 && length == 6);
+    key(SDL_SCANCODE_BACKSPACE);
+    assert(position == 1 && length == 4);
+    key(SDL_SCANCODE_END);
+    assert(position == 4 && length == 4);
+    key(SDL_SCANCODE_A);
+    insert("\U0001F311");
+    assert(position == 2 && length == 2);
+    key(SDL_SCANCODE_A);
+    key(SDL_SCANCODE_DELETE);
+    assert(position == 0 && length == 0);
+
     // A field that cannot fit must survive navigation and Enter. Allow
     // a replacement only after an explicit select-all.
     for (auto& s : {std::string(8193, 'x'), std::string("a\xf0\x9f")}) {
@@ -497,6 +521,28 @@ int main() {
     for (int i = 0; i < 10; ++i) stain_ime_present(true);
     assert(!text_active && starts == before + 2);
     stain_ime_blur();
+    stain_ime_present(false);
+    // An engine worker switching fields without a blur must never
+    // release gameplay keys, even in the middle of a replacement.
+    SDL_Event movement{};
+    movement.type = SDL_EVENT_KEY_DOWN;
+    movement.key.scancode = SDL_SCANCODE_W;
+    assert(!stain_ime_event(movement, env, nullptr, edit));
+    stain_ime_focus(env, 6, nullptr);
+    std::thread transfer([] {
+        for (int i = 0; i < 512; ++i) stain_ime_focus(stain_env(), i, nullptr);
+    });
+    for (int i = 0; i < 512; ++i) {
+        assert(stain_ime_active());
+        assert(stain_ime_event(movement, env, nullptr, edit));
+    }
+    transfer.join();
+    stain_ime_blur();
+    for (auto type : {SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_UP, SDL_EVENT_TEXT_INPUT, SDL_EVENT_TEXT_EDITING}) {
+        SDL_Event e{};
+        e.type = type;
+        assert(!stain_ime_event(e, env, nullptr, edit));
+    }
     stain_ime_present(false);
     stain_ime_shutdown();
 }

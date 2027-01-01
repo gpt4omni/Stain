@@ -245,6 +245,9 @@ struct ALooper {
     int wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     const bool ui = gettid() == getpid();
     bool allow_ids = false;
+    // A looper with no external sources cannot receive events until the
+    // first add or wake. Never clear the flag, even if that attempt fails.
+    std::atomic<bool> external_events{};
     std::mutex mutex;
     std::unordered_map<int, Registration> registrations;
     uint32_t generation = 0;
@@ -264,6 +267,9 @@ struct ALooper {
     }
 
     bool has_activity_source() {
+        // An intervening native poll can leave IDs queued even if their
+        // descriptors have since been drained.
+        if (!pending.empty()) return false;
         std::unique_lock lock(mutex, std::try_to_lock);
         if (!lock || registrations.size() != 1) return false;
         // GameActivity registers its command pipe as non-callback ID 1.
@@ -357,11 +363,13 @@ void ALooper_release(ALooper* l) {
 
 void ALooper_wake(ALooper* l) {
     if (!l) return;
+    l->external_events.store(true, std::memory_order_release);
     while (eventfd_write(l->wake, 1) < 0 && errno == EINTR) {}
 }
 
 int ALooper_addFd(ALooper* l, int fd, int ident, int events, ALooper_callbackFunc callback, void* data) {
     if (!l || fd < 0 || (!callback && (!l->allow_ids || ident < 0))) return -1;
+    l->external_events.store(true, std::memory_order_release);
     std::lock_guard lock(l->mutex);
     if (++l->generation == 0) ++l->generation;
     uint64_t key = uint64_t(l->generation) << 32 | uint32_t(fd);
@@ -413,9 +421,21 @@ static int poll_once(int timeout_ms, int* fd, int* events, void** data, bool pol
     auto* l = current;
     if (!l) return ALOOPER_POLL_ERROR;
     profile::Scope poll(profile::poll_stage(timeout_ms, !l->ui));
+    // The host probes its looper on every tick. Timed and blocking calls
+    // still need epoll so the first cross-thread wake can interrupt them.
+    if (!timeout_ms && !l->choreographer && !l->external_events.load(std::memory_order_acquire))
+        return ALOOPER_POLL_TIMEOUT;
 
     // Return one non-callback identifier at a time. Revalidate queued events
     // because callbacks may have removed an fd during this same poll.
+    auto take_id = [&](const ALooper::Pending& event) -> int {
+        ALooper::Registration r;
+        if (!l->lookup(event.key, event.batch, r)) return ALOOPER_POLL_WAKE;
+        if (fd) *fd = event_fd(event.key);
+        if (events) *events = android_events(event.events);
+        if (data) *data = r.data;
+        return r.ident;
+    };
     auto take_pending = [&]() -> int {
         while (!l->pending.empty()) {
             const auto event = l->pending[l->pending_head++];
@@ -423,12 +443,7 @@ static int poll_once(int timeout_ms, int* fd, int* events, void** data, bool pol
                 l->pending.clear();
                 l->pending_head = 0;
             }
-            ALooper::Registration r;
-            if (!l->lookup(event.key, event.batch, r)) continue;
-            if (fd) *fd = event_fd(event.key);
-            if (events) *events = android_events(event.events);
-            if (data) *data = r.data;
-            return r.ident;
+            if (int ident = take_id(event); ident >= 0) return ident;
         }
         return -1;
     };
@@ -441,6 +456,10 @@ static int poll_once(int timeout_ms, int* fd, int* events, void** data, bool pol
     profile::add(profile::Stage::Poll, count);
     bool callbacks = false, frame = false, woke = false;
     const auto batch = ++l->batch;
+    // With a lone identifier no callback can intervene. Return it directly
+    // without allocating a pending queue on the command worker.
+    if (count == 1 && (ready[0].data.u64 & id_flag))
+        return take_id({ready[0].data.u64, batch, ready[0].events});
     for (int i = 0; i < count; ++i) {
         uint64_t key = ready[i].data.u64;
         if (key == wake_key) {
@@ -496,6 +515,7 @@ static int activity_poll_once(int timeout_ms, int* fd, int* events, void** data)
     // 1 ms waits while the caller still fits the burst's per-probe budget.
     constexpr unsigned burst = 64, idle = burst + 16;
     constexpr int64_t burst_ns = 100'000;
+    bool timed_out = false;
     if (l->empty_probes >= burst) {
         const auto gap = now_ns() - l->probe_start;
         if (gap <= burst_ns && l->has_activity_source()) {
@@ -506,14 +526,26 @@ static int activity_poll_once(int timeout_ms, int* fd, int* events, void** data)
             pollfd source{l->epoll, POLLIN, 0};
             const timespec pause{0, l->empty_probes == idle ? 1'000'000L : 250'000L};
             const int rc = ppoll(&source, 1, &pause, nullptr);
-            if (rc != 0) l->empty_probes = burst;
+            timed_out = rc == 0;
+            if (!timed_out) l->empty_probes = burst;
             else if (l->empty_probes < idle) ++l->empty_probes;
             if (rc > 0) profile::add(profile::Stage::WorkerWait);
         } else {
             l->empty_probes = 0;
         }
     }
-    int result = ALooper_pollOnce(0, nullptr, events, data);
+    int result;
+    if (timed_out) {
+        // ppoll already checked the entire epoll set. Later arrivals stay
+        // ready for the next probe. Keep the poll count and clear outputs
+        // just as pollOnce would, without a second syscall.
+        profile::Scope poll(profile::poll_stage(0));
+        *events = 0;
+        *data = nullptr;
+        result = ALOOPER_POLL_TIMEOUT;
+    } else {
+        result = ALooper_pollOnce(0, nullptr, events, data);
+    }
     if (result == ALOOPER_POLL_TIMEOUT) {
         if (!l->empty_probes || l->empty_probes >= burst) l->probe_start = now_ns();
         if (l->empty_probes < burst) ++l->empty_probes;

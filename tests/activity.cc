@@ -803,7 +803,8 @@ void* stain_symbol(void*, const char* symbol) {
         "Java_com_roblox_universalapp_activitylifecyclecallbacks_JNIActivityLifecycleCallbacks_nativeOn";
     if (s.starts_with(prefix))
         return observer_symbol(s.substr(prefix.size()), std::make_index_sequence<std::size(stages)>{});
-    if (s.ends_with("_initializeNativeCode")) return reinterpret_cast<void*>(initialize);
+    if (s == "Java_com_google_androidgamesdk_GameActivity_initializeNativeCode")
+        return reinterpret_cast<void*>(initialize);
     if (s.ends_with("_nativePassText")) return reinterpret_cast<void*>(commit);
     if (s.ends_with("_syncTextboxTextAndCursorPosition2")) return reinterpret_cast<void*>(sync_text);
     if (s.ends_with("_nativePassKeyEvent"))
@@ -816,9 +817,12 @@ void* stain_symbol(void*, const char* symbol) {
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat, jfloat>);
     if (s.ends_with("_nativePassMouseWheel") && have_mouse_wheel)
         return reinterpret_cast<void*>(unexpected_input<jfloat, jfloat, jfloat>);
-    if (s.ends_with("_nativeRetryInit")) return reinterpret_cast<void*>(retry);
-    if (s.ends_with("_nativeCallMessagesFromMainThread")) return reinterpret_cast<void*>(messages);
-    if (s.ends_with("_nativeAppBridgeSetInitParams")) return reinterpret_cast<void*>(init_params);
+    if (s == "Java_com_roblox_client_startup_MainGameActivity_nativeRetryInit")
+        return reinterpret_cast<void*>(retry);
+    if (s == "Java_com_roblox_engine_jni_NativeGLInterface_nativeCallMessagesFromMainThread")
+        return reinterpret_cast<void*>(messages);
+    if (s == "Java_com_roblox_client_startup_MainGameActivity_nativeAppBridgeSetInitParams")
+        return reinterpret_cast<void*>(init_params);
     constexpr std::string_view settings = "Java_com_roblox_engine_jni_NativeSettingsInterface_";
     if (s.starts_with(settings)) {
         auto method = s.substr(settings.size());

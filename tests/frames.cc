@@ -3,6 +3,7 @@
 #include "platform.h"
 
 #include <atomic>
+#include <barrier>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -101,6 +102,46 @@ void check_concurrent_presents() {
     submit();
     worker.join();
     assert(stain_frames() == before + 2048);
+}
+
+constexpr int concurrent_swaps = 1024;
+void check_concurrent_meter(const fs::path& frames, const fs::path& game) {
+    // Checkpoint while both APIs are presenting. Even a partial batch must
+    // describe a single point in time in the live and archived reports.
+    const auto prior = stain_frames();
+    revision += 2;
+    present();
+    present();
+    std::barrier round(3);
+    constexpr int batches = 4;
+    auto submit = [&](StainPresenter api) {
+        const unsigned width = render_width - (api == StainPresenter::EGL);
+        for (int i = 0; i < batches; ++i) {
+            round.arrive_and_wait();
+            for (int j = 0; j < concurrent_swaps / batches; ++j)
+                stain_meter_present(revision, width, 720, api);
+            round.arrive_and_wait();
+        }
+    };
+    std::thread vulkan(submit, StainPresenter::Vulkan), egl(submit, StainPresenter::EGL);
+    for (int i = 0; i < batches; ++i) {
+        round.arrive_and_wait();
+        stain_checkpoint(true);
+        round.arrive_and_wait();
+        auto live = read_report(frames);
+        auto archived = read_report(game);
+        assert(number(live, "total_frames") == number(archived, "total_frames"));
+        assert(number(live, "elapsed_ms") == number(archived, "elapsed_ms"));
+        assert(number(live, "buffer_presents") == number(live, "total_frames") - prior);
+    }
+    vulkan.join();
+    egl.join();
+    stain_checkpoint(true);
+    assert(stain_frames() == prior + 2 + 2 * concurrent_swaps);
+    auto live = check(frames, "game", stain_frames(), 1024);
+    assert(number(live, "buffer_presents") == 2 + 2 * concurrent_swaps);
+    assert(number(live, "buffer_mismatches") == concurrent_swaps);
+    assert(number(live, "buffer_unknown") == 0);
 }
 
 void check_buffers(const fs::path& frames) {
@@ -319,8 +360,9 @@ int main(int argc, char** argv) {
     const auto before_present = Clock::now();
     present();
     const auto after_present = Clock::now();
-    // Smoke only needs one snapshot (two revision checks, rate and two sizes).
-    if (mode == "smoke") assert(display_reads <= 5);
+    // The meter already received the opening revision with the native
+    // extent. Smoke needs to read both revisions around the rate and sizes.
+    assert(display_reads <= (mode == "meter" ? 4u : 5u));
     stain_checkpoint(true);
     assert(stain_frames() == 1 && !fs::exists(frames));
     present();
@@ -545,6 +587,7 @@ int main(int argc, char** argv) {
         assert(read_report(frames).find("\"join_saved\":true") != std::string::npos);
         assert(number(read_report(game), "total_frames") == stain_frames());
         assert(number(read_report(game), "run_game_over_100ms") >= prior_gaps + 1);
+        check_concurrent_meter(frames, game);
         check_buffers(frames);
         // A join can finish while the UI reads the display. Its outcome
         // must accompany the completed profile span at this checkpoint.
@@ -578,7 +621,7 @@ int main(int argc, char** argv) {
             }
             assert(number(line, "first_present_ms") <= number(line, "elapsed_ms"));
         }
-        assert(total == stain_frames() && mismatches == 1 && egl == 2);
+        assert(total == stain_frames() && mismatches == 1 + concurrent_swaps && egl == 2 + concurrent_swaps);
         assert(last.find("\"join_status\":\"loaded\"") != std::string::npos);
         assert(last.find("\"join\":{\"count\":1,") != std::string::npos);
         fs::remove(trace);

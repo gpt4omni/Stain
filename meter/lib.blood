@@ -14,21 +14,43 @@ pub struct Summary {
     pub max_us: u32
 }
 
-// Find the smallest value with at most `above` larger samples. Counting
+// One host window per scan. Even with 1,024 saturated samples the local
+// counts fit in u32 and their sum fits in u64, so the inner loops can use
+// wrapping adds for vectorization. Totals across chunks remain checked.
+priv fn chunk_end(len: u64, start: u64) -> u64 {
+    start + std.num.min(len - start, 1024)
+}
+
+// Keep each comparison and count the same width for vectorized scans.
+priv fn count_at_least(intervals: [u32], threshold: u32) -> u64 {
+    let total: u64 = 0
+    let start: u64 = 0
+    while start < intervals.len() {
+        let end = chunk_end(intervals.len(), start)
+        let count: u32 = 0
+        for us in intervals[start..end] {
+            if us >= threshold { count = count.wrapping_add(1) }
+        }
+        total += count.to_u64()
+        start = end
+    }
+    total
+}
+
+// Find the largest value met by more than `above` samples. Counting
 // from the top ignores zero slots without copying or sorting the window.
 // Each pass halves the value range, so even a saturated stall takes at
 // most 32 passes per rank.
-priv fn rank(intervals: [u32], above: u64, lo: u32, hi: u32) -> u32 {
+@inline(never)
+priv fn rank(intervals: [u32], above: u64, lo: u32, hi: u32, remaining_us: u64) -> u32 {
     if above == 0 { return hi }
     let lower = lo
-    let upper = hi
+    // Remove one maximum. At least `above` remaining samples are still
+    // at or above the rank, so an isolated stall need not widen the search.
+    let upper = std.num.min(hi.to_u64(), remaining_us / above).to_u32()
     while lower < upper {
-        let mid = lower + (upper - lower) / 2
-        let bigger: u64 = 0
-        for us in intervals {
-            if us > mid { bigger += 1 }
-        }
-        if bigger > above { lower = mid + 1 } else { upper = mid }
+        let split = upper - (upper - lower) / 2
+        if count_at_least(intervals, split) > above { lower = split } else { upper = split - 1 }
     }
     lower
 }
@@ -48,16 +70,25 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
     let hi: u32 = 0
     let elapsed: u64 = 0
     let within: u64 = 0
-    for us in intervals {
-        if us > 0 {
-            elapsed += us.to_u64()
-            if us <= budget {
-                within += 1
+    let start: u64 = 0
+    while start < intervals.len() {
+        let end = chunk_end(intervals.len(), start)
+        let count: u32 = 0
+        let in_budget: u32 = 0
+        let sum: u64 = 0
+        for us in intervals[start..end] {
+            sum = sum.wrapping_add(us.to_u64())
+            if us > 0 {
+                count = count.wrapping_add(1)
+                if us <= budget { in_budget = in_budget.wrapping_add(1) }
+                if us < lo { lo = us }
             }
-            n += 1
-            if us < lo { lo = us }
             if us > hi { hi = us }
         }
+        elapsed += sum
+        n += count.to_u64()
+        within += in_budget.to_u64()
+        start = end
     }
     if n == 0 {
         return Summary {
@@ -67,14 +98,18 @@ pub fn summary(intervals: [u32], refresh_hz: f64) -> Summary {
         }
     }
     // Count from the top using n - ceil(0.99*n) == floor(n/100).
-    let median = rank(intervals, n / 2, lo, hi)
-    let p99 = rank(intervals, n / 100, median, hi)
+    let remaining_us = elapsed - hi.to_u64()
+    let median = rank(intervals, n / 2, lo, hi, remaining_us)
+    let p99 = rank(intervals, n / 100, median, hi, remaining_us)
     // At most floor(n/100) samples exceed p99. Fill the slowest 1% with
     // p99 first, then add each excess once to account for ties.
     let tail = (n - 1) / 100 + 1
     let slow_us = tail * p99.to_u64()
-    for us in intervals {
-        if us > p99 { slow_us += (us - p99).to_u64() }
+    // The checked elapsed time bounds this sum.
+    if p99 < hi {
+        for us in intervals {
+            if us > p99 { slow_us = slow_us.wrapping_add((us - p99).to_u64()) }
+        }
     }
     Summary {
         frames: n

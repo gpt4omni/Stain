@@ -1,0 +1,62 @@
+#!/usr/bin/python3 -I
+"""Pack an existing x86-64 bin/build output for native Stain updates."""
+
+import fcntl
+import gzip
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import sys
+import tarfile
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def build():
+    if len(sys.argv) != 1:
+        raise SystemExit("Usage: bin/build-native")
+    match = re.search(r"^project\(Stain VERSION (\d+\.\d+\.\d+) ", (ROOT / "CMakeLists.txt").read_text(), re.M)
+    if not match or os.uname().machine != "x86_64":
+        raise SystemExit("Expected an x86-64 build host and a version in CMakeLists.txt.")
+    version = match[1]
+    source = ROOT / "bin/install"
+    installer = runpy.run_path(str(source))
+    output = ROOT / "dist" / f"Stain-{version}-x86_64-native.tar.gz"
+    output.parent.mkdir(exist_ok=True)
+    with (ROOT / "build/.build.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=output.parent) as work:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # Publish a complete archive with stable metadata and no build-machine paths.
+        archive = Path(work) / output.name
+        with (archive.open("xb") as raw,
+              gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
+              tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as image):
+            for name in installer["NATIVE_FILES"]:
+                path = ROOT / name
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                    raise ValueError(f"Expected a nonempty regular file at {name}")
+                if name == "build/installer.py" and path.read_bytes() != source.read_bytes():
+                    raise ValueError("The built installer is out of date")
+                if name == "build/updates.py" and f'VERSION = "{version}"' not in path.read_text().splitlines():
+                    raise ValueError("The built updater version does not match CMakeLists.txt")
+                member = tarfile.TarInfo(name)
+                member.size = info.st_size
+                member.mode = 0o755 if path.name in installer["EXECUTABLES"] else 0o644
+                if image.offset + member.size + 2 * tarfile.RECORDSIZE > installer["MAX_NATIVE_TAR"]:
+                    raise ValueError("Native update archive exceeds its size limit")
+                with path.open("rb") as payload:
+                    image.addfile(member, payload)
+        archive.chmod(0o644)
+        archive.replace(output)
+    print(f"{output.stat().st_size} bytes  dist/{output.name}")
+
+
+if __name__ == "__main__":
+    try:
+        build()
+    except (OSError, ValueError, tarfile.TarError) as error:
+        raise SystemExit(f"Cannot package native Stain. Run bin/build first. {error}") from error

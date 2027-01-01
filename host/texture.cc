@@ -6,6 +6,7 @@
 #include <cstring>
 #include <emmintrin.h>
 #include <limits>
+#include <type_traits>
 
 namespace stain {
 namespace {
@@ -222,9 +223,33 @@ bool convert_block(const uint8_t* src, uint8_t* dst, unsigned width, unsigned he
     auto a = farthest(colors[origin]);
     return encode(colors, masks, a, farthest(a), dst);
 }
-} // namespace
 
-std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
+struct Layout {
+    size_t pos;
+    unsigned w, h, levels;
+};
+
+// Differential overflow is the only block-level error. Check it across
+// the whole mip chain before modifying any byte of a private image.
+bool valid_blocks(std::span<const uint8_t> blocks) {
+    uint32_t invalid = 0;
+    for (size_t pos = 0; pos < blocks.size(); pos += 8) {
+        uint32_t header;
+        std::memcpy(&header, blocks.data() + pos, 4);
+        // Check the RGB bytes in parallel. Flipping the three-bit sign
+        // adds four to each delta. Bias by another 28 so valid sums lie
+        // in [32, 63], with bit 5 set. All sums lie in [28, 66], so no
+        // carry can reach a neighboring channel.
+        constexpr uint32_t rgb = 0x010101;
+        auto base = (header >> 3) & (31 * rgb);
+        auto delta = (header & (7 * rgb)) ^ (4 * rgb);
+        auto biased = base + delta + 28 * rgb;
+        if (header & (2 << 24)) invalid |= ~biased;
+    }
+    return !(invalid & 0x202020);
+}
+
+Layout parse(std::span<const uint8_t> input, bool preflight) {
     static_assert(std::endian::native == std::endian::little);
     constexpr uint8_t ktx[] = {0xab, 'K','T','X',' ','1','1',0xbb,13,10,26,10};
     if (input.size() < 64 || input.size() > 16u << 20 ||
@@ -251,34 +276,40 @@ std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
         auto width = std::max(1u, w >> level), height = std::max(1u, h >> level);
         auto bytes = ((width + 3) / 4) * ((height + 3) / 4) * 8;
         if (input.size() - end < 4 + bytes || word(end) != bytes) return {};
+        if (preflight && !valid_blocks(input.subspan(end + 4, bytes))) return {};
         end += 4 + bytes;
     }
     if (end != input.size()) return {};
+    return {pos, w, h, levels};
+}
 
-    std::unique_ptr<uint8_t[]> result(new (std::nothrow) uint8_t[input.size()]);
-    if (!result) return {};
-    std::memcpy(result.get(), input.data(), pos);
+struct BlockPair { uint64_t source, result; };
+
+template<bool in_place>
+bool convert(std::span<const uint8_t> input, uint8_t* result, Layout layout) {
+    auto [pos, w, h, levels] = layout;
+    if constexpr (!in_place) std::memcpy(result, input.data(), pos);
     constexpr uint32_t bc1 = 0x83f0; // GL_COMPRESSED_RGB_S3TC_DXT1_EXT
-    std::memcpy(result.get() + 28, &bc1, 4);
+    std::memcpy(result + 28, &bc1, 4);
 
-    // Images often repeat exact blocks. Keep offsets into this image
-    // only. A miss, collision or allocation failure falls back to conversion.
-    // Scale the table down for smaller images. Its temporary storage is
-    // bounded by both 16 KiB and a quarter of the payload.
+    // For immutable images store offsets only (up to 16 KiB or 1/4 of
+    // the payload). In place we need both blocks, but the table still
+    // costs at most 64 KiB or half the payload. Allocation is optional.
+    using Slot = std::conditional_t<in_place, BlockPair, uint32_t>;
     constexpr unsigned hash_bits = 12;
     constexpr size_t max_slots = 1u << hash_bits;
-    auto capacity = (input.size() - pos) / (4 * sizeof(uint32_t));
+    auto capacity = (input.size() - pos) / (in_place ? 2 : 4) / sizeof(Slot);
     auto slots = std::min(max_slots, std::bit_floor(capacity));
-    std::unique_ptr<uint32_t[]> recent;
-    if (slots >= 32) recent.reset(new (std::nothrow) uint32_t[slots]());
+    std::unique_ptr<Slot[]> recent;
+    if (slots >= 32) recent.reset(new (std::nothrow) Slot[slots]());
 
     for (unsigned level = 0; level < levels; ++level) {
-        std::memcpy(result.get() + pos, input.data() + pos, 4);
+        if constexpr (!in_place) std::memcpy(result + pos, input.data() + pos, 4);
         pos += 4;
         for (unsigned y = 0; y < h; y += 4) {
             for (unsigned x = 0; x < w; x += 4, pos += 8) {
                 auto src = input.data() + pos;
-                auto dst = result.get() + pos;
+                auto dst = result + pos;
                 // Edge blocks depend on the visible dimensions as well.
                 if (recent && w - x >= 4 && h - y >= 4) {
                     uint64_t block;
@@ -286,18 +317,44 @@ std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
                     auto hash = (block * 0x9e3779b97f4a7c15ull) >> (64 - hash_bits);
                     auto slot = hash & (slots - 1);
                     auto& last = recent[slot];
-                    if (last && !std::memcmp(input.data() + last, src, 8)) {
-                        std::memcpy(dst, result.get() + last, 8);
+                    if constexpr (in_place) {
+                        // A zero ETC1 block quantizes to a zero BC1 block.
+                        if (last.source == block) {
+                            std::memcpy(dst, &last.result, 8);
+                        } else {
+                            if (!convert_block(src, dst, 4, 4)) return false;
+                            last.source = block;
+                            std::memcpy(&last.result, dst, 8);
+                        }
                         continue;
+                    } else {
+                        if (last && !std::memcmp(input.data() + last, src, 8)) {
+                            std::memcpy(dst, result + last, 8);
+                            continue;
+                        }
+                        last = pos;
                     }
-                    last = pos;
                 }
-                if (!convert_block(src, dst, w - x, h - y)) return {};
+                if (!convert_block(src, dst, w - x, h - y)) return false;
             }
         }
         w = std::max(w / 2, 1u);
         h = std::max(h / 2, 1u);
     }
+    return true;
+}
+} // namespace
+
+std::unique_ptr<uint8_t[]> etc1_to_bc1(std::span<const uint8_t> input) {
+    auto layout = parse(input, false);
+    if (!layout.pos) return {};
+    std::unique_ptr<uint8_t[]> result(new (std::nothrow) uint8_t[input.size()]);
+    if (!result || !convert<false>(input, result.get(), layout)) return {};
     return result;
+}
+
+bool etc1_to_bc1_in_place(std::span<uint8_t> input) {
+    auto layout = parse(input, true);
+    return layout.pos && convert<true>(input, input.data(), layout);
 }
 } // namespace stain

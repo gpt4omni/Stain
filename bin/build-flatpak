@@ -23,6 +23,7 @@ if [[ -z $version || -z $release ]]; then
 fi
 if [[ ! -x build/stain || ! -x build/stain-runtime || ! -f build/webview.py ||
       ! -f build/fastflags.py || ! -f build/flags_ui.py || ! -f build/shaders.py || ! -f build/diagnostics.py ||
+      ! -f build/updates.py || ! -f build/updates_ui.py || ! -f build/update_portal.py ||
       ! -x build/verify-android/bin/java ||
       ! -f build/verify-android/VerifyApk.class || ! -f build/verify-android/apksig.jar ]]; then
     echo "Run bin/build and bin/build-verifier before packaging Stain." >&2
@@ -39,7 +40,7 @@ bundle=Stain-$version-x86_64.flatpak
 # The native executables are already built. Only the Platform needs to be installed.
 flatpak build-init --arch=x86_64 "$build" "$id" "$platform" "$platform" "$branch"
 install -Dm755 build/{stain,stain-runtime} -t "$app/bin"
-install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py,webview.py,fastflags.py,flags_ui.py,shaders.py,diagnostics.py} -t "$app/bin"
+install -m644 build/{packages.py,launcher.py,launcher.svg,analyze.py,webview.py,fastflags.py,flags_ui.py,shaders.py,diagnostics.py,updates.py,updates_ui.py,update_portal.py} -t "$app/bin"
 bin/pack-verifier "$app/bin/verify-android"
 install -Dm644 LICENSE packaging/SOURCES.md host/{NOTICE,THIRD-PARTY-NOTICES.md} -t "$app/share/licenses/stain"
 
@@ -90,8 +91,60 @@ flatpak build-finish --sdk="org.gnome.Sdk/x86_64/$branch" --command=stain \
     --share=network --share=ipc --device=dri --socket=wayland --socket=fallback-x11 \
     --socket=pulseaudio --talk-name=org.freedesktop.secrets "$build"
 epoch=${SOURCE_DATE_EPOCH:-$(date -u -d "$release" +%s)}
-flatpak build-export --disable-fsync --timestamp="@$epoch" "$work/repo" "$build" stable
-flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+runtime_repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+origin=()
+if [[ -v STAIN_FLATPAK_SIGN || -v STAIN_FLATPAK_GNUPGHOME ]]; then
+    # Explicit release mode. Use the same dedicated signer for the commit,
+    # repository metadata and public certificate embedded in both installers.
+    fingerprint=${STAIN_FLATPAK_SIGN:-}
+    key_home=${STAIN_FLATPAK_GNUPGHOME:-}
+    if [[ ! $fingerprint =~ ^[0-9a-fA-F]{40}([0-9a-fA-F]{24})?$ || ! -d $key_home ]]; then
+        echo "Set STAIN_FLATPAK_SIGN to a full fingerprint and STAIN_FLATPAK_GNUPGHOME to its signing directory." >&2
+        exit 1
+    fi
+    key_home=$(realpath -e -- "$key_home")
+    repo_url=https://raw.githubusercontent.com/gpt4omni/Stain/flatpak/
+    output=dist/flatpak-repo-$version
+    if [[ -e $output || -L $output ]]; then
+        echo "Move the existing repository out of $output before rebuilding." >&2
+        exit 1
+    fi
+    gpg --no-options --batch --homedir "$key_home" --export "$fingerprint" > "$work/public.gpg"
+    if [[ ! -s $work/public.gpg ]]; then
+        echo "The Flatpak signing certificate was not found." >&2
+        exit 1
+    fi
+    sign=(--gpg-homedir="$key_home" --gpg-sign="$fingerprint")
+    flatpak build-export --timestamp="@$epoch" --collection-id="$id" --no-update-summary \
+        "${sign[@]}" "$work/repo" "$build" stable
+    flatpak build-update-repo --title=Stain --default-branch=stable \
+        --generate-static-deltas --static-delta-jobs=1 "${sign[@]}" "$work/repo"
+    if [[ ! -s $work/repo/summary || ! -s $work/repo/summary.sig ]]; then
+        echo "Missing signed Flatpak repository summary." >&2
+        exit 1
+    fi
+    public_key=$(base64 --wrap=0 < "$work/public.gpg")
+    cat > "$work/$id.flatpakref" <<EOF
+[Flatpak Ref]
+Name=$id
+Title=Stain
+Branch=stable
+Url=$repo_url
+SuggestRemoteName=stain
+DeploySideloadCollectionID=$id
+RuntimeRepo=$runtime_repo
+GPGKey=$public_key
+EOF
+    cp "$work/$id.flatpakref" "$work/repo/"
+    origin=(--repo-url="$repo_url" --gpg-keys="$work/public.gpg")
+else
+    flatpak build-export --disable-fsync --timestamp="@$epoch" "$work/repo" "$build" stable
+fi
+flatpak build-bundle --runtime-repo="$runtime_repo" "${origin[@]}" \
     "$work/repo" "$work/$bundle" "$id" stable
+if (( ${#origin[@]} )); then
+    mv -T "$work/repo" "$output"
+    mv -fT "$work/$id.flatpakref" "dist/$id.flatpakref"
+fi
 mv -fT "$work/$bundle" "dist/$bundle"
 stat --format='%s bytes  %n' "dist/$bundle"

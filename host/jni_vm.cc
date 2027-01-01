@@ -371,10 +371,17 @@ struct Calls {
     }
 };
 
+jobject constructed(JNIEnv* env, jobject obj) {
+    if (!pending()) return obj;
+    // A failed constructor never returns its local reference to the caller.
+    env->DeleteLocalRef(obj);
+    return nullptr;
+}
+
 jobject construct_v(JNIEnv* e, jclass c, jmethodID m, va_list args) {
     auto obj = e->AllocObject(c);
     invoke_v(e, obj, m, args);
-    return pending() ? nullptr : obj;
+    return constructed(e, obj);
 }
 
 jobject construct(JNIEnv* e, jclass c, jmethodID m, ...) {
@@ -843,13 +850,20 @@ JNINativeInterface_ build_table() {
         std::fprintf(stderr, "JNI fatal error %s\n", msg ? msg : "");
         std::abort();
     };
-    t.AllocObject = [](JNIEnv*, jclass c) { return stain_object(stain_class(c)); };
+    // AllocObject and NewObject return locals. The audio adapter also
+    // uses each mixer handle as the key for a long-lived device, including
+    // during an asynchronous close. Those identities must stay unique.
+    t.AllocObject = [](JNIEnv*, jclass c) {
+        auto name = stain_class(c);
+        if (std::string_view(name) == "org/fmod/AudioDevice") return stain_object(name);
+        return stain_local_object(name);
+    };
     t.NewObject = construct;
     t.NewObjectV = construct_v;
     t.NewObjectA = [](JNIEnv* e, jclass c, jmethodID m, const jvalue* args) {
         auto o = e->AllocObject(c);
         invoke(e, o, m, args);
-        return pending() ? nullptr : o;
+        return constructed(e, o);
     };
     t.GetMethodID = [](JNIEnv*, jclass c, const char* name, const char* sig) {
         return member_id<jmethodID>(c, name, sig, false);
